@@ -1,7 +1,7 @@
-import { ArrowUpLeft, Calendar, MapPin, Search, Sparkles, Ticket } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import { ArrowUpLeft, Flame, MapPin, Search, Ticket } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest, formatNumberFa, formatToman, statusLabelFa } from '../lib/api';
-import type { BrandSettings, Category, EventItem, HomepageSection } from '../types/tikama';
+import type { BestsellerItem, BrandSettings, Category, EventItem, HomepageSection } from '../types/tikama';
 
 interface PublicStorefrontProps {
   brand: BrandSettings;
@@ -14,9 +14,11 @@ interface PublicStorefrontProps {
   selectedCategory: string;
   onSelectCategory: (slug: string) => void;
   onOpenEvent: (event: EventItem) => void;
+  onOpenEventSlug?: (slug: string) => void;
   onOpenCmsPage: (slug: string) => void;
   onSearchQuery: (q: string) => void;
   searchQuery: string;
+  bestsellersRefreshKey?: number;
 }
 
 export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
@@ -30,15 +32,31 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   selectedCategory,
   onSelectCategory,
   onOpenEvent,
+  onOpenEventSlug,
   onOpenCmsPage,
   onSearchQuery,
   searchQuery,
+  bestsellersRefreshKey = 0,
 }) => {
   const [selectedCity, setSelectedCity] = useState<string>('all');
   const [sortFilter, setSortFilter] = useState<'all' | 'bestseller' | 'featured' | 'special'>('all');
   const [newsletterEmail, setNewsletterEmail] = useState('');
   const [newsletterStatus, setNewsletterStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [submittingNews, setSubmittingNews] = useState(false);
+  const [bestsellers, setBestsellers] = useState<{
+    enabled: boolean;
+    mode: 'events' | 'sessions';
+    title: string;
+    showImage: boolean;
+    showCount: boolean;
+    items: BestsellerItem[];
+  } | null>(null);
+
+  useEffect(() => {
+    apiRequest<any>('/api/bestsellers')
+      .then((res) => setBestsellers(res))
+      .catch(() => {});
+  }, [bestsellersRefreshKey]);
 
   const isSectionActive = (key: string) => {
     const found = sections.find((s) => s.section_key === key);
@@ -417,6 +435,89 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 </p>
               )}
             </div>
+          </div>
+        </section>
+      )}
+
+      {/* 3.5. Top 10 Online Verified Bestsellers Section (Strictly Online Gateway Paid Tickets Only) */}
+      {bestsellers?.enabled && (
+        <section className="border-t border-slate-200 dark:border-white/10 bg-white dark:bg-[#090B14]">
+          <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-14 space-y-6">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div className="space-y-1">
+                <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <Flame className="w-5 h-5 text-amber-500" />
+                  <span>{bestsellers.title || 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)'}</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  رتبه‌بندی واقعی صرفاً بر اساس بلیت‌های فروخته‌شده از طریق درگاه پرداخت اینترنتی (بدون احتساب بلیت‌های مهمان، حضوری و لغوشده)
+                </p>
+              </div>
+            </div>
+
+            {bestsellers.items.length === 0 ? (
+              <div className="p-8 rounded-2xl border border-dashed border-slate-200 dark:border-white/15 text-center text-xs text-slate-500 dark:text-slate-400">
+                هنوز سفارش پرداخت‌شده اینترنتی ثبت نشده است؛ به محض تکمیل اولین خرید آنلاین از درگاه، رتبه‌بندی ۱۰ رویداد پرفروش به‌صورت خودکار نمایش داده می‌شود.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                {bestsellers.items.map((item, idx) => (
+                  <button
+                    key={`${item.event_id}-${item.session_id || 'ev'}`}
+                    type="button"
+                    onClick={() => {
+                      if (onOpenEventSlug) onOpenEventSlug(item.event_slug);
+                      else {
+                        const found = events.find((e) => e.id === item.event_id || e.slug === item.event_slug);
+                        if (found) onOpenEvent(found);
+                      }
+                    }}
+                    className="group text-right rounded-2xl overflow-hidden border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#121524] hover:border-[var(--tikama-primary)] transition cursor-pointer flex flex-col"
+                  >
+                    {bestsellers.showImage && (
+                      <div className="relative aspect-[16/10] bg-slate-900 overflow-hidden">
+                        <img
+                          src={item.cover_image}
+                          alt={item.event_title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                        <span className="absolute top-2 right-2 w-7 h-7 rounded-lg bg-black/75 text-amber-400 font-data font-black text-xs flex items-center justify-center">
+                          {formatNumberFa(idx + 1)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="p-3.5 flex-1 flex flex-col justify-between gap-2">
+                      <div>
+                        {!bestsellers.showImage && (
+                          <span className="inline-block mb-1 font-data text-xs font-black text-amber-500">
+                            رتبه #{formatNumberFa(idx + 1)}
+                          </span>
+                        )}
+                        <h3 className="text-xs font-bold text-slate-900 dark:text-white line-clamp-2 leading-5">
+                          {bestsellers.mode === 'sessions' && item.session_title
+                            ? `${item.event_title} — ${item.session_title}`
+                            : item.event_title}
+                        </h3>
+                        <p className="text-[11px] text-slate-500 mt-1 font-data">
+                          {item.jalali_date
+                            ? `${item.jalali_date} · ${item.start_time}`
+                            : item.next_session_label || item.jalali_date_label}
+                        </p>
+                      </div>
+                      {bestsellers.showCount && (
+                        <div className="pt-2 border-t border-slate-200/70 dark:border-white/10 flex items-center justify-between text-[11px]">
+                          <span className="text-slate-400">فروش اینترنتی:</span>
+                          <strong className="font-data text-emerald-600 dark:text-emerald-400">
+                            {formatNumberFa(item.online_tickets_sold)} بلیت
+                          </strong>
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       )}

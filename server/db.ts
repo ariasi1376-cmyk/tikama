@@ -52,15 +52,165 @@ export function toJalaliDate(dateInput: Date | string = new Date()): string {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (Number.isNaN(d.getTime())) return '1405/09/12';
   try {
-    const formatted = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
+    return new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
     }).format(d);
-    return formatted;
   } catch {
     return d.toISOString().slice(0, 10);
   }
+}
+
+// Non-destructive helper: adds a column only if missing
+function ensureColumn(table: string, column: string, definition: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+export interface HallMapSeatSpec {
+  seat_code: string;
+  section_id: string;
+  section_name: string;
+  section_color: string;
+  row_label: string;
+  seat_number: number;
+  price_toman: number;
+  x: number;
+  y: number;
+  disabled?: boolean;
+  zone_type?: 'standard' | 'vip' | 'guest' | 'balcony';
+}
+
+export interface HallMapSectionSpec {
+  id: string;
+  name: string;
+  color: string;
+  price_toman: number;
+  zone_type: 'standard' | 'vip' | 'guest' | 'balcony';
+  x: number;
+  y: number;
+  rows: number;
+  cols: number;
+  row_gap: number;
+  seat_gap: number;
+  start_row_label: string;
+  aisle_after_col?: number;
+  numbering_mode: 'auto' | 'reverse' | 'custom';
+}
+
+export function buildSeatsFromHallMapLayout(sections: HallMapSectionSpec[], disabledCodes: string[] = []): HallMapSeatSpec[] {
+  const seats: HallMapSeatSpec[] = [];
+  const disabledSet = new Set(disabledCodes);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+  for (const sec of sections) {
+    const startIdx = Math.max(0, alphabet.indexOf((sec.start_row_label || 'A').toUpperCase()));
+    for (let r = 0; r < sec.rows; r++) {
+      const rowLabel = alphabet[startIdx + r] || `${sec.start_row_label}${r + 1}`;
+      for (let c = 1; c <= sec.cols; c++) {
+        const seatNum = sec.numbering_mode === 'reverse' ? sec.cols - c + 1 : c;
+        const seatCode = `${rowLabel}-${seatNum}`;
+        const aisleOffset = sec.aisle_after_col && c > sec.aisle_after_col ? 28 : 0;
+        seats.push({
+          seat_code: seatCode,
+          section_id: sec.id,
+          section_name: sec.name,
+          section_color: sec.color,
+          row_label: rowLabel,
+          seat_number: seatNum,
+          price_toman: Number(sec.price_toman || (sec as any).base_price_toman || 350000),
+          x: Math.round((sec.x ?? 60) + (c - 1) * (36 + (sec.seat_gap || 6)) + aisleOffset),
+          y: Math.round((sec.y ?? 80) + r * (36 + (sec.row_gap || 10))),
+          disabled: disabledSet.has(seatCode),
+          zone_type: sec.zone_type,
+        });
+      }
+    }
+  }
+  return seats;
+}
+
+export function instantiateSessionSeatsFromSnapshot(
+  sessionId: number,
+  seatsSpec: HallMapSeatSpec[],
+  priceOverrides?: Record<string, number>,
+  disabledCodes: string[] = []
+) {
+  const existing = db.prepare('SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ?').get(sessionId) as { c: number };
+  if (existing.c > 0) return;
+
+  const disabledSet = new Set(disabledCodes);
+  const insertSeat = db.prepare(`
+    INSERT INTO hall_seats (
+      session_id, section_name, row_label, seat_number, seat_code, price_toman, status,
+      pos_x, pos_y, section_color, is_guest_zone
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  let activeCount = 0;
+  const tx = db.transaction(() => {
+    for (const s of seatsSpec) {
+      const isBlocked = Boolean(s.disabled || disabledSet.has(s.seat_code));
+      const rawPrice = priceOverrides && priceOverrides[s.section_name] != null ? priceOverrides[s.section_name] : s.price_toman;
+      const price = Math.max(0, Number(rawPrice || 350000));
+      insertSeat.run(
+        sessionId,
+        s.section_name,
+        s.row_label,
+        s.seat_number,
+        s.seat_code,
+        price,
+        isBlocked ? 'blocked' : 'available',
+        s.x || 0,
+        s.y || 0,
+        s.section_color || '#7C3AED',
+        s.zone_type === 'guest' ? 1 : 0
+      );
+      if (!isBlocked) activeCount += 1;
+    }
+    db.prepare('UPDATE event_sessions SET capacity = ? WHERE id = ?').run(activeCount, sessionId);
+  });
+  tx();
+}
+
+export function generateSeatsForSession(sessionId: number, basePrice: number, rows = 6, cols = 10) {
+  const existing = db.prepare('SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ?').get(sessionId) as { c: number };
+  if (existing.c > 0) return;
+
+  const insertSeat = db.prepare(`
+    INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone)
+    VALUES (?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, 0)
+  `);
+
+  const rowLabels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+  const insertBatch = db.transaction(() => {
+    for (let r = 0; r < rows; r++) {
+      const rowLabel = rowLabels[r] || `R${r + 1}`;
+      let sectionName = 'همکف استاندارد';
+      let sectionColor = '#38BDF8';
+      let multiplier = 1;
+      if (r < 2) {
+        sectionName = 'جایگاه ویژه VIP';
+        sectionColor = '#7C3AED';
+        multiplier = 1.45;
+      } else if (r >= rows - 1) {
+        sectionName = 'بالکن دید پانوراما';
+        sectionColor = '#10B981';
+        multiplier = 0.8;
+      }
+      const price = Math.round((basePrice * multiplier) / 10000) * 10000;
+      for (let c = 1; c <= cols; c++) {
+        const seatCode = `${rowLabel}-${c}`;
+        const x = 60 + (c - 1) * 44 + (c > 5 ? 24 : 0);
+        const y = 80 + r * 48;
+        insertSeat.run(sessionId, sectionName, rowLabel, c, seatCode, price, x, y, sectionColor);
+      }
+    }
+  });
+  insertBatch();
 }
 
 export function initDatabase() {
@@ -166,6 +316,25 @@ export function initDatabase() {
       is_active INTEGER NOT NULL DEFAULT 1
     );
 
+    CREATE TABLE IF NOT EXISTS hall_maps (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      venue_name TEXT NOT NULL DEFAULT '',
+      city TEXT DEFAULT 'تهران',
+      canvas_width INTEGER NOT NULL DEFAULT 880,
+      canvas_height INTEGER NOT NULL DEFAULT 540,
+      stage_label TEXT NOT NULL DEFAULT 'صحنه اجرا / STAGE',
+      sections_json TEXT NOT NULL DEFAULT '[]',
+      disabled_seats_json TEXT NOT NULL DEFAULT '[]',
+      custom_seats_json TEXT NOT NULL DEFAULT '[]',
+      total_seats INTEGER NOT NULL DEFAULT 0,
+      version INTEGER NOT NULL DEFAULT 1,
+      parent_map_id INTEGER,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL,
@@ -175,6 +344,7 @@ export function initDatabase() {
       director TEXT DEFAULT '',
       artists TEXT DEFAULT '',
       cover_image TEXT NOT NULL,
+      poster_image TEXT DEFAULT '',
       gallery_json TEXT NOT NULL DEFAULT '[]',
       promo_video_url TEXT DEFAULT '',
       summary TEXT DEFAULT '',
@@ -200,9 +370,18 @@ export function initDatabase() {
       is_bestseller INTEGER NOT NULL DEFAULT 0,
       is_recommended INTEGER NOT NULL DEFAULT 0,
       is_special_offer INTEGER NOT NULL DEFAULT 0,
+      exclude_from_bestsellers INTEGER NOT NULL DEFAULT 0,
       seo_title TEXT DEFAULT '',
       seo_description TEXT DEFAULT '',
       created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS event_drafts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      author_user_id INTEGER NOT NULL,
+      current_step INTEGER NOT NULL DEFAULT 1,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS event_sessions (
@@ -212,12 +391,22 @@ export function initDatabase() {
       session_date TEXT NOT NULL,
       jalali_date TEXT NOT NULL,
       start_time TEXT NOT NULL,
+      end_time TEXT DEFAULT '',
       capacity INTEGER NOT NULL DEFAULT 60,
       sold_count INTEGER NOT NULL DEFAULT 0,
+      guest_count INTEGER NOT NULL DEFAULT 0,
       price_toman INTEGER NOT NULL,
+      sale_type TEXT NOT NULL DEFAULT 'seated',
+      hall_map_id INTEGER,
+      hall_map_snapshot_json TEXT DEFAULT '',
+      site_commission_percent REAL NOT NULL DEFAULT 5.0,
       sale_starts_at TEXT,
       sale_ends_at TEXT,
-      status TEXT NOT NULL DEFAULT 'on_sale' CHECK (status IN ('on_sale', 'paused', 'sold_out', 'cancelled'))
+      badge_text TEXT DEFAULT '',
+      badge_color TEXT DEFAULT 'violet',
+      badge_active INTEGER NOT NULL DEFAULT 0,
+      allow_late_rep_sale INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'on_sale' CHECK (status IN ('on_sale', 'paused', 'sold_out', 'cancelled', 'scheduled', 'closed'))
     );
 
     CREATE TABLE IF NOT EXISTS hall_seats (
@@ -228,11 +417,56 @@ export function initDatabase() {
       seat_number INTEGER NOT NULL,
       seat_code TEXT NOT NULL,
       price_toman INTEGER NOT NULL,
-      status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'held', 'sold', 'blocked')),
+      status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'held', 'sold', 'blocked', 'guest', 'locked')),
       held_by_session TEXT,
       held_until TEXT,
       order_id INTEGER,
+      pos_x INTEGER DEFAULT 0,
+      pos_y INTEGER DEFAULT 0,
+      section_color TEXT DEFAULT '#7C3AED',
+      is_guest_zone INTEGER DEFAULT 0,
+      guest_ticket_id INTEGER,
+      issued_by_rep_id INTEGER,
+      lock_id INTEGER,
       UNIQUE(session_id, seat_code)
+    );
+
+    CREATE TABLE IF NOT EXISTS seat_locks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
+      seat_id INTEGER NOT NULL REFERENCES hall_seats(id) ON DELETE CASCADE,
+      seat_code TEXT NOT NULL,
+      rep_id INTEGER NOT NULL REFERENCES sales_representatives(id) ON DELETE CASCADE,
+      created_by_user_id INTEGER NOT NULL,
+      duration_minutes INTEGER NOT NULL DEFAULT 30,
+      expires_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'released')),
+      note TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now')),
+      released_at TEXT,
+      released_by_user_id INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS seat_status_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL,
+      seat_id INTEGER,
+      seat_code TEXT DEFAULT '',
+      from_status TEXT DEFAULT '',
+      to_status TEXT NOT NULL,
+      actor_user_id INTEGER,
+      note TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS capacity_change_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL,
+      delta INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      actor_user_id INTEGER,
+      created_at TEXT DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS discounts (
@@ -262,15 +496,17 @@ export function initDatabase() {
       buyer_name TEXT NOT NULL,
       buyer_mobile TEXT NOT NULL,
       buyer_email TEXT DEFAULT '',
-      channel TEXT NOT NULL DEFAULT 'online' CHECK (channel IN ('online', 'representative', 'box_office')),
-      payment_method TEXT NOT NULL DEFAULT 'online_gateway' CHECK (payment_method IN ('online_gateway', 'cash', 'pos_terminal', 'rep_credit')),
+      channel TEXT NOT NULL DEFAULT 'online' CHECK (channel IN ('online', 'representative', 'box_office', 'guest')),
+      payment_method TEXT NOT NULL DEFAULT 'online_gateway' CHECK (payment_method IN ('online_gateway', 'cash', 'pos_terminal', 'rep_credit', 'complimentary')),
       gateway_id INTEGER,
       subtotal_toman INTEGER NOT NULL,
       discount_code TEXT DEFAULT '',
       discount_toman INTEGER NOT NULL DEFAULT 0,
+      site_fee_toman INTEGER NOT NULL DEFAULT 0,
       total_toman INTEGER NOT NULL,
       currency TEXT NOT NULL DEFAULT 'TOMAN',
       ticket_count INTEGER NOT NULL DEFAULT 1,
+      is_guest INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'pending_payment' CHECK (status IN ('pending_payment', 'paid', 'failed', 'cancelled', 'refunded', 'completed')),
       payment_ref TEXT DEFAULT '',
       created_at TEXT DEFAULT (datetime('now')),
@@ -300,7 +536,7 @@ export function initDatabase() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ticket_code TEXT UNIQUE NOT NULL,
       qr_token TEXT UNIQUE NOT NULL,
-      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE,
       event_id INTEGER NOT NULL REFERENCES events(id),
       session_id INTEGER NOT NULL REFERENCES event_sessions(id),
       seat_label TEXT NOT NULL,
@@ -308,6 +544,8 @@ export function initDatabase() {
       buyer_name TEXT NOT NULL,
       buyer_mobile TEXT NOT NULL,
       price_toman INTEGER NOT NULL,
+      is_guest INTEGER NOT NULL DEFAULT 0,
+      issued_by_rep_id INTEGER REFERENCES sales_representatives(id) ON DELETE SET NULL,
       status TEXT NOT NULL DEFAULT 'valid' CHECK (status IN ('valid', 'used', 'cancelled', 'refunded')),
       used_at TEXT,
       scanned_by_user_id INTEGER,
@@ -436,6 +674,15 @@ export function initDatabase() {
       updated_at TEXT DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS media_library (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      url TEXT NOT NULL,
+      mime_type TEXT DEFAULT 'image/jpeg',
+      size_bytes INTEGER DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS header_menus (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       label TEXT NOT NULL,
@@ -458,6 +705,11 @@ export function initDatabase() {
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
       comment TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+      rejection_reason TEXT DEFAULT '',
+      is_verified_buyer INTEGER NOT NULL DEFAULT 0,
+      moderated_by_user_id INTEGER,
+      moderated_at TEXT,
       created_at TEXT DEFAULT (datetime('now'))
     );
 
@@ -498,60 +750,196 @@ export function initDatabase() {
       created_at TEXT DEFAULT (datetime('now'))
     );
 
+  `);
+
+  runNonDestructiveMigrations();
+
+  db.exec(`
     CREATE INDEX IF NOT EXISTS idx_hall_seats_session ON hall_seats(session_id, status);
     CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at);
     CREATE INDEX IF NOT EXISTS idx_orders_rep ON orders(rep_id);
     CREATE INDEX IF NOT EXISTS idx_tickets_qr ON tickets(qr_token);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_seat_locks_active ON seat_locks(session_id, status, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_reviews_event_status ON event_reviews(event_id, status);
   `);
 
   seedInitialDefaults();
 }
 
-export function generateSeatsForSession(sessionId: number, basePrice: number, rows = 6, cols = 10) {
-  const existing = db.prepare('SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ?').get(sessionId) as { c: number };
-  if (existing.c > 0) return;
+// Upgrade any existing v1.0 SQLite database in place without losing a single row!
+function runNonDestructiveMigrations() {
+  ensureColumn('events', 'poster_image', "TEXT DEFAULT ''");
+  ensureColumn('events', 'exclude_from_bestsellers', 'INTEGER NOT NULL DEFAULT 0');
 
-  const insertSeat = db.prepare(`
-    INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status)
-    VALUES (?, ?, ?, ?, ?, ?, 'available')
+  ensureColumn('event_sessions', 'end_time', "TEXT DEFAULT ''");
+  ensureColumn('event_sessions', 'guest_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('event_sessions', 'sale_type', "TEXT NOT NULL DEFAULT 'seated'");
+  ensureColumn('event_sessions', 'hall_map_id', 'INTEGER');
+  ensureColumn('event_sessions', 'hall_map_snapshot_json', "TEXT DEFAULT ''");
+  ensureColumn('event_sessions', 'site_commission_percent', 'REAL NOT NULL DEFAULT 5.0');
+  ensureColumn('event_sessions', 'badge_text', "TEXT DEFAULT ''");
+  ensureColumn('event_sessions', 'badge_color', "TEXT DEFAULT 'violet'");
+  ensureColumn('event_sessions', 'badge_active', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('event_sessions', 'allow_late_rep_sale', 'INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumn('orders', 'site_fee_toman', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('orders', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumn('tickets', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('tickets', 'issued_by_rep_id', 'INTEGER');
+
+  ensureColumn('event_reviews', 'status', "TEXT NOT NULL DEFAULT 'pending'");
+  ensureColumn('event_reviews', 'rejection_reason', "TEXT DEFAULT ''");
+  ensureColumn('event_reviews', 'is_verified_buyer', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('event_reviews', 'moderated_by_user_id', 'INTEGER');
+  ensureColumn('event_reviews', 'moderated_at', 'TEXT');
+
+  // Safely upgrade hall_seats if old CHECK constraint lacked 'guest' and 'locked'
+  const hallSeatsMeta = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='hall_seats'`).get() as { sql: string } | undefined;
+  if (hallSeatsMeta && !hallSeatsMeta.sql.includes("'guest'")) {
+    db.pragma('foreign_keys = OFF');
+    const migrateSeats = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE hall_seats_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
+          section_name TEXT NOT NULL,
+          row_label TEXT NOT NULL,
+          seat_number INTEGER NOT NULL,
+          seat_code TEXT NOT NULL,
+          price_toman INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'held', 'sold', 'blocked', 'guest', 'locked')),
+          held_by_session TEXT,
+          held_until TEXT,
+          order_id INTEGER,
+          pos_x INTEGER DEFAULT 0,
+          pos_y INTEGER DEFAULT 0,
+          section_color TEXT DEFAULT '#7C3AED',
+          is_guest_zone INTEGER DEFAULT 0,
+          guest_ticket_id INTEGER,
+          issued_by_rep_id INTEGER,
+          lock_id INTEGER,
+          UNIQUE(session_id, seat_code)
+        );
+        INSERT INTO hall_seats_v2 (id, session_id, section_name, row_label, seat_number, seat_code, price_toman, status, held_by_session, held_until, order_id)
+        SELECT id, session_id, section_name, row_label, seat_number, seat_code, price_toman, status, held_by_session, held_until, order_id FROM hall_seats;
+        DROP TABLE hall_seats;
+        ALTER TABLE hall_seats_v2 RENAME TO hall_seats;
+        CREATE INDEX IF NOT EXISTS idx_hall_seats_session ON hall_seats(session_id, status);
+      `);
+    });
+    migrateSeats();
+    db.pragma('foreign_keys = ON');
+  } else {
+    ensureColumn('hall_seats', 'pos_x', 'INTEGER DEFAULT 0');
+    ensureColumn('hall_seats', 'pos_y', 'INTEGER DEFAULT 0');
+    ensureColumn('hall_seats', 'section_color', "TEXT DEFAULT '#7C3AED'");
+    ensureColumn('hall_seats', 'is_guest_zone', 'INTEGER DEFAULT 0');
+    ensureColumn('hall_seats', 'guest_ticket_id', 'INTEGER');
+    ensureColumn('hall_seats', 'issued_by_rep_id', 'INTEGER');
+    ensureColumn('hall_seats', 'lock_id', 'INTEGER');
+  }
+
+  // Safely upgrade tickets table if order_id was NOT NULL (guest tickets don't require payment orders)
+  const ticketsMeta = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='tickets'`).get() as { sql: string } | undefined;
+  if (ticketsMeta && ticketsMeta.sql.includes('order_id INTEGER NOT NULL')) {
+    db.pragma('foreign_keys = OFF');
+    const migrateTickets = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE tickets_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ticket_code TEXT UNIQUE NOT NULL,
+          qr_token TEXT UNIQUE NOT NULL,
+          order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE,
+          event_id INTEGER NOT NULL REFERENCES events(id),
+          session_id INTEGER NOT NULL REFERENCES event_sessions(id),
+          seat_label TEXT NOT NULL,
+          section_name TEXT NOT NULL,
+          buyer_name TEXT NOT NULL,
+          buyer_mobile TEXT NOT NULL,
+          price_toman INTEGER NOT NULL,
+          is_guest INTEGER NOT NULL DEFAULT 0,
+          issued_by_rep_id INTEGER REFERENCES sales_representatives(id) ON DELETE SET NULL,
+          status TEXT NOT NULL DEFAULT 'valid' CHECK (status IN ('valid', 'used', 'cancelled', 'refunded')),
+          used_at TEXT,
+          scanned_by_user_id INTEGER,
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+        INSERT INTO tickets_v2 (id, ticket_code, qr_token, order_id, event_id, session_id, seat_label, section_name, buyer_name, buyer_mobile, price_toman, status, used_at, scanned_by_user_id, created_at)
+        SELECT id, ticket_code, qr_token, order_id, event_id, session_id, seat_label, section_name, buyer_name, buyer_mobile, price_toman, status, used_at, scanned_by_user_id, created_at FROM tickets;
+        DROP TABLE tickets;
+        ALTER TABLE tickets_v2 RENAME TO tickets;
+        CREATE INDEX IF NOT EXISTS idx_tickets_qr ON tickets(qr_token);
+      `);
+    });
+    migrateTickets();
+    db.pragma('foreign_keys = ON');
+  }
+
+  // Ensure existing capacity-only events have sale_type='capacity' on their sessions
+  db.exec(`
+    UPDATE event_sessions
+    SET sale_type = 'capacity'
+    WHERE event_id IN (SELECT id FROM events WHERE has_seat_map = 0) AND sale_type = 'seated'
   `);
-
-  const rowLabels = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
-  const insertBatch = db.transaction(() => {
-    for (let r = 0; r < rows; r++) {
-      const rowLabel = rowLabels[r] || `R${r + 1}`;
-      let sectionName = 'همکف استاندارد';
-      let multiplier = 1;
-      if (r < 2) {
-        sectionName = 'جایگاه ویژه VIP';
-        multiplier = 1.45;
-      } else if (r >= rows - 1) {
-        sectionName = 'بالکن دید پانوراما';
-        multiplier = 0.8;
-      }
-      const price = Math.round((basePrice * multiplier) / 10000) * 10000;
-      for (let c = 1; c <= cols; c++) {
-        const seatCode = `${rowLabel}-${c}`;
-        insertSeat.run(sessionId, sectionName, rowLabel, c, seatCode, price);
-      }
-    }
-  });
-  insertBatch();
 }
 
 function seedInitialDefaults() {
-  // System version & installer lock flag
   const setCfg = db.prepare('INSERT OR IGNORE INTO system_config (key, value) VALUES (?, ?)');
-  setCfg.run('app_version', '1.0.0');
-  setCfg.run('schema_version', '2026.12.01');
+  setCfg.run('app_version', '2.0.0');
+  setCfg.run('schema_version', '2026.12.03');
   setCfg.run('installation_locked', '0');
+  setCfg.run('seat_color_available', '#10B981');
+  setCfg.run('seat_color_sold', '#EF4444');
+  setCfg.run('seat_color_guest', '#8B5CF6');
+  setCfg.run('seat_color_locked', '#F97316');
+  setCfg.run('seat_color_held', '#EAB308');
+  setCfg.run('max_rep_lock_minutes', '120');
+  setCfg.run('cutoff_minutes', '20');
+  setCfg.run('default_site_fee_percent', '5');
+  setCfg.run('timezone', 'Asia/Tehran');
+  setCfg.run('bestsellers_enabled', '1');
+  setCfg.run('bestsellers_title', 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)');
+  setCfg.run('bestsellers_limit', '10');
+  setCfg.run('bestsellers_mode', 'events');
+  setCfg.run('bestsellers_show_image', '1');
+  setCfg.run('bestsellers_show_count', '1');
 
-  // Brand defaults
   db.prepare(`INSERT OR IGNORE INTO brand_settings (id) VALUES (1)`).run();
-
-  // WordPress Bridge defaults
   db.prepare(`INSERT OR IGNORE INTO wp_bridge_config (id) VALUES (1)`).run();
+
+  // Seed reusable Hall Maps if empty
+  const hmCount = (db.prepare('SELECT COUNT(*) as c FROM hall_maps').get() as { c: number }).c;
+  if (hmCount === 0) {
+    const vahdatSections: HallMapSectionSpec[] = [
+      { id: 'sec-vip', name: 'جایگاه ویژه VIP', color: '#7C3AED', price_toman: 980000, zone_type: 'vip', x: 110, y: 90, rows: 2, cols: 10, row_gap: 10, seat_gap: 6, start_row_label: 'A', aisle_after_col: 5, numbering_mode: 'auto' },
+      { id: 'sec-main', name: 'همکف استاندارد', color: '#38BDF8', price_toman: 720000, zone_type: 'standard', x: 110, y: 205, rows: 3, cols: 10, row_gap: 10, seat_gap: 6, start_row_label: 'C', aisle_after_col: 5, numbering_mode: 'auto' },
+      { id: 'sec-guest', name: 'جایگاه مهمانان ویژه', color: '#A855F7', price_toman: 0, zone_type: 'guest', x: 110, y: 365, rows: 1, cols: 8, row_gap: 10, seat_gap: 8, start_row_label: 'G', aisle_after_col: 4, numbering_mode: 'auto' },
+    ];
+    const blackboxSections: HallMapSectionSpec[] = [
+      { id: 'sec-front', name: 'ردیف‌های جلو صحنه', color: '#7C3AED', price_toman: 420000, zone_type: 'vip', x: 130, y: 100, rows: 2, cols: 8, row_gap: 12, seat_gap: 8, start_row_label: 'A', aisle_after_col: 4, numbering_mode: 'auto' },
+      { id: 'sec-balcony', name: 'پشت و بالکن', color: '#10B981', price_toman: 300000, zone_type: 'balcony', x: 130, y: 220, rows: 3, cols: 8, row_gap: 12, seat_gap: 8, start_row_label: 'C', aisle_after_col: 4, numbering_mode: 'auto' },
+    ];
+    const insMap = db.prepare(`
+      INSERT INTO hall_maps (name, venue_name, city, canvas_width, canvas_height, stage_label, sections_json, disabled_seats_json, total_seats, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 1)
+    `);
+    insMap.run('تالار وحدت — چیدمان ارکسترال', 'تالار وحدت تهران', 'تهران', 760, 460, 'صحنه اصلی ارکستر / STAGE', JSON.stringify(vahdatSections), buildSeatsFromHallMapLayout(vahdatSections).length);
+    insMap.run('تماشاخانه ایرانشهر — سالن بلک‌باکس', 'تماشاخانه ایرانشهر', 'تهران', 680, 420, 'صحنه تئاتر / STAGE', JSON.stringify(blackboxSections), buildSeatsFromHallMapLayout(blackboxSections).length);
+  }
+
+  // Seed Media Library with our generated editorial imagery
+  const medCount = (db.prepare('SELECT COUNT(*) as c FROM media_library').get() as { c: number }).c;
+  if (medCount === 0) {
+    const insMedia = db.prepare(`INSERT INTO media_library (title, url, mime_type, size_bytes) VALUES (?, ?, 'image/jpeg', 240000)`);
+    insMedia.run('کنسرت سمفونیک تالار وحدت', '/src/assets/images/hero_concert_stage_1796331385306.jpg');
+    insMedia.run('صحنه تئاتر معاصر', '/src/assets/images/event_theater_stage_1796331389055.jpg');
+    insMedia.run('رسیتال پیانو و ویولن‌سل', '/src/assets/images/event_music_festival_1796331387736.jpg');
+    insMedia.run('نمایشگاه نور و هنر دیجیتال', '/src/assets/images/event_art_exhibition_1796331389056.jpg');
+    insMedia.run('اکران جشنواره سینما', '/src/assets/images/event_cinema_premiere_1796331387288.jpg');
+    insMedia.run('همایش و کارگاه معماری', '/src/assets/images/event_workshop_summit_1796331390681.jpg');
+  }
 
   // Categories
   const catCount = (db.prepare('SELECT COUNT(*) as c FROM categories').get() as { c: number }).c;
@@ -580,20 +968,20 @@ function seedInitialDefaults() {
       [
         'نماینده عادی',
         'standard_rep',
-        'فروش بلیت رویدادهای منتخب و مشاهده سفارش‌ها و پورسانت خود',
-        JSON.stringify(['view_selected_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'view_own_orders', 'view_sales', 'view_commissions']),
+        'فروش بلیت رویدادهای منتخب، صدور بلیت مهمان و قفل صندلی',
+        JSON.stringify(['view_selected_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'issue_guest_ticket', 'lock_seats', 'view_own_orders', 'view_sales', 'view_commissions']),
       ],
       [
         'نماینده ویژه',
         'vip_rep',
-        'دسترسی به تمام رویدادها، مدیریت مشتریان و گزارش مالی شخصی',
-        JSON.stringify(['view_all_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'cancel_order', 'view_own_orders', 'view_sales', 'view_commissions', 'view_financial_reports', 'manage_customers', 'view_customer_contacts']),
+        'دسترسی به تمام رویدادها، صدور بلیت مهمان، قفل صندلی و گزارش مالی شخصی',
+        JSON.stringify(['view_all_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'issue_guest_ticket', 'lock_seats', 'cancel_order', 'view_own_orders', 'view_sales', 'view_commissions', 'view_financial_reports', 'manage_customers', 'view_customer_contacts']),
       ],
       [
         'مدیر فروش',
         'sales_manager',
         'نظارت کامل بر سفارش‌ها، فروش همه کانال‌ها و گزارش‌های مالی',
-        JSON.stringify(['view_all_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'cancel_order', 'view_own_orders', 'view_other_orders', 'view_sales', 'view_commissions', 'view_financial_reports', 'manage_customers', 'view_customer_contacts']),
+        JSON.stringify(['view_all_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'issue_guest_ticket', 'lock_seats', 'cancel_order', 'view_own_orders', 'view_other_orders', 'view_sales', 'view_commissions', 'view_financial_reports', 'manage_customers', 'view_customer_contacts']),
       ],
       [
         'اپراتور فروش',
@@ -626,7 +1014,7 @@ function seedInitialDefaults() {
     for (const m of menus) stmt.run(...m);
   }
 
-  // Homepage Sections (controllable from Super Admin)
+  // Homepage Sections
   const hsCount = (db.prepare('SELECT COUNT(*) as c FROM homepage_sections').get() as { c: number }).c;
   if (hsCount === 0) {
     const sections = [
@@ -640,7 +1028,7 @@ function seedInitialDefaults() {
     for (const s of sections) stmt.run(...s);
   }
 
-  // Payment Gateways (configurable adapters — credentials left blank until admin configures)
+  // Payment & SMS Gateways
   const pgwCount = (db.prepare('SELECT COUNT(*) as c FROM payment_gateways').get() as { c: number }).c;
   if (pgwCount === 0) {
     const stmt = db.prepare(`
@@ -653,7 +1041,6 @@ function seedInitialDefaults() {
     stmt.run('پل پرداخت وردپرس (WP Bridge)', 'wp_payment_bridge', 'wp_bridge', '/api/payments/callback/wp-bridge', '', 0, 0, 'bridge_disabled');
   }
 
-  // SMS Gateways & Templates
   const sgwCount = (db.prepare('SELECT COUNT(*) as c FROM sms_gateways').get() as { c: number }).c;
   if (sgwCount === 0) {
     const stmt = db.prepare(`
@@ -696,7 +1083,7 @@ function seedInitialDefaults() {
     for (const p of pages) stmt.run(...p);
   }
 
-  // Seed initial real relational catalog events & sessions (only if DB is brand new)
+  // Seed initial catalog events only if DB is brand new
   const evCount = (db.prepare('SELECT COUNT(*) as c FROM events').get() as { c: number }).c;
   if (evCount === 0) {
     const getCat = (slug: string) => (db.prepare('SELECT id FROM categories WHERE slug = ?').get(slug) as { id: number }).id;
@@ -728,9 +1115,9 @@ function seedInitialDefaults() {
         is_recommended: 1,
         is_special_offer: 0,
         sessions: [
-          { title: 'سانس اول — پنج‌شنبه ۲۷ آذر', date: '2026-12-18', jalali: '۱۴۰۵/۰۹/۲۷', time: '۱۹:۰۰', price: 780000 },
-          { title: 'سانس دوم — پنج‌شنبه ۲۷ آذر', date: '2026-12-18', jalali: '۱۴۰۵/۰۹/۲۷', time: '۲۱:۴۵', price: 850000 },
-          { title: 'سانس ویژه — جمعه ۲۸ آذر', date: '2026-12-19', jalali: '۱۴۰۵/۰۹/۲۸', time: '۲۰:۳۰', price: 920000 },
+          { title: 'سانس اول — پنج‌شنبه ۲۷ آذر', date: '2026-12-18', jalali: '۱۴۰۵/۰۹/۲۷', time: '19:00', end: '21:00', price: 780000, badge: 'سانس ویژه', color: 'violet' },
+          { title: 'سانس دوم — پنج‌شنبه ۲۷ آذر', date: '2026-12-18', jalali: '۱۴۰۵/۰۹/۲۷', time: '21:45', end: '23:30', price: 850000, badge: 'تمدید شد', color: 'emerald' },
+          { title: 'سانس ویژه — جمعه ۲۸ آذر', date: '2026-12-19', jalali: '۱۴۰۵/۰۹/۲۸', time: '20:30', end: '22:30', price: 920000, badge: 'ظرفیت محدود', color: 'amber' },
         ],
       },
       {
@@ -759,8 +1146,8 @@ function seedInitialDefaults() {
         is_recommended: 1,
         is_special_offer: 1,
         sessions: [
-          { title: 'اجرای عصر — سه‌شنبه ۲۵ آذر', date: '2026-12-16', jalali: '۱۴۰۵/۰۹/۲۵', time: '۱۸:۳۰', price: 320000 },
-          { title: 'اجرای شب — چهارشنبه ۲۶ آذر', date: '2026-12-17', jalali: '۱۴۰۵/۰۹/۲۶', time: '۲۰:۳۰', price: 350000 },
+          { title: 'اجرای عصر — سه‌شنبه ۲۵ آذر', date: '2026-12-16', jalali: '۱۴۰۵/۰۹/۲۵', time: '18:30', end: '20:00', price: 320000, badge: 'آخرین فرصت', color: 'rose' },
+          { title: 'اجرای شب — چهارشنبه ۲۶ آذر', date: '2026-12-17', jalali: '۱۴۰۵/۰۹/۲۶', time: '20:30', end: '22:00', price: 350000, badge: '', color: 'violet' },
         ],
       },
       {
@@ -789,8 +1176,8 @@ function seedInitialDefaults() {
         is_recommended: 1,
         is_special_offer: 0,
         sessions: [
-          { title: 'سانس شب یلدا — ۳۰ آذر', date: '2026-12-21', jalali: '۱۴۰۵/۰۹/۳۰', time: '۲۰:۰۰', price: 580000 },
-          { title: 'سانس دوم — ۱ دی', date: '2026-12-22', jalali: '۱۴۰۵/۱۰/۰۱', time: '۱۹:۳۰', price: 540000 },
+          { title: 'سانس شب یلدا — ۳۰ آذر', date: '2026-12-21', jalali: '۱۴۰۵/۰۹/۳۰', time: '20:00', end: '21:40', price: 580000, badge: 'سانس فوق‌العاده', color: 'sky' },
+          { title: 'سانس دوم — ۱ دی', date: '2026-12-22', jalali: '۱۴۰۵/۱۰/۰۱', time: '19:30', end: '21:10', price: 540000, badge: '', color: 'violet' },
         ],
       },
       {
@@ -819,8 +1206,8 @@ function seedInitialDefaults() {
         is_recommended: 1,
         is_special_offer: 1,
         sessions: [
-          { title: 'بازه بازدید عصر — ۱۶:۰۰ تا ۱۸:۰۰', date: '2026-12-15', jalali: '۱۴۰۵/۰۹/۲۴', time: '۱۶:۰۰', price: 180000 },
-          { title: 'بازه بازدید شب — ۱۸:۳۰ تا ۲۰:۳۰', date: '2026-12-15', jalali: '۱۴۰۵/۰۹/۲۴', time: '۱۸:۳۰', price: 210000 },
+          { title: 'بازه بازدید عصر — ۱۶:۰۰ تا ۱۸:۰۰', date: '2026-12-15', jalali: '۱۴۰۵/۰۹/۲۴', time: '16:00', end: '18:00', price: 180000, badge: 'فروش ویژه', color: 'emerald' },
+          { title: 'بازه بازدید شب — ۱۸:۳۰ تا ۲۰:۳۰', date: '2026-12-15', jalali: '۱۴۰۵/۰۹/۲۴', time: '18:30', end: '20:30', price: 210000, badge: '', color: 'violet' },
         ],
       },
       {
@@ -849,8 +1236,8 @@ function seedInitialDefaults() {
         is_recommended: 1,
         is_special_offer: 0,
         sessions: [
-          { title: 'افتتاحیه و اکران اول — ۲۸ آذر', date: '2026-12-19', jalali: '۱۴۰۵/۰۹/۲۸', time: '۱۷:۳۰', price: 240000 },
-          { title: 'بخش مسابقه شب — ۲۹ آذر', date: '2026-12-20', jalali: '۱۴۰۵/۰۹/۲۹', time: '۲۰:۰۰', price: 240000 },
+          { title: 'افتتاحیه و اکران اول — ۲۸ آذر', date: '2026-12-19', jalali: '۱۴۰۵/۰۹/۲۸', time: '17:30', end: '19:40', price: 240000, badge: '', color: 'violet' },
+          { title: 'بخش مسابقه شب — ۲۹ آذر', date: '2026-12-20', jalali: '۱۴۰۵/۰۹/۲۹', time: '20:00', end: '22:10', price: 240000, badge: '', color: 'violet' },
         ],
       },
       {
@@ -879,7 +1266,7 @@ function seedInitialDefaults() {
         is_recommended: 0,
         is_special_offer: 1,
         sessions: [
-          { title: 'ثبت‌نام کامل همایش + کارگاه عصر', date: '2026-12-24', jalali: '۱۴۰۵/۱۰/۰۳', time: '۰۹:۰۰', price: 650000 },
+          { title: 'ثبت‌نام کامل همایش + کارگاه عصر', date: '2026-12-24', jalali: '۱۴۰۵/۱۰/۰۳', time: '09:00', end: '15:00', price: 650000, badge: 'ظرفیت محدود', color: 'amber' },
         ],
       },
     ];
@@ -898,8 +1285,10 @@ function seedInitialDefaults() {
       )
     `);
     const insSession = db.prepare(`
-      INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'on_sale')
+      INSERT INTO event_sessions (
+        event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
+        sale_type, badge_text, badge_color, badge_active, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'on_sale')
     `);
 
     for (const ev of initialEvents) {
@@ -911,7 +1300,20 @@ function seedInitialDefaults() {
       const eventId = Number(info.lastInsertRowid);
       for (const s of ev.sessions) {
         const cap = ev.has_seat_map ? 60 : ev.total_capacity;
-        const sInfo = insSession.run(eventId, s.title, s.date, s.jalali, s.time, cap, s.price);
+        const sInfo = insSession.run(
+          eventId,
+          s.title,
+          s.date,
+          s.jalali,
+          s.time,
+          s.end,
+          cap,
+          s.price,
+          ev.has_seat_map ? 'seated' : 'capacity',
+          s.badge || '',
+          s.color || 'violet',
+          s.badge ? 1 : 0
+        );
         if (ev.has_seat_map) {
           generateSeatsForSession(Number(sInfo.lastInsertRowid), s.price, 6, 10);
         }
@@ -919,7 +1321,6 @@ function seedInitialDefaults() {
     }
   }
 
-  // Initial discount code
   const discCount = (db.prepare('SELECT COUNT(*) as c FROM discounts').get() as { c: number }).c;
   if (discCount === 0) {
     db.prepare(`
@@ -942,4 +1343,11 @@ export function writeAuditLog(
     INSERT INTO audit_logs (actor_user_id, actor_name, action, entity_type, entity_id, details_json, ip_address)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(actorUserId, actorName || 'سیستم', action, entityType, String(entityId), JSON.stringify(details), ip);
+}
+
+export function getSystemSettingsMap(): Record<string, string> {
+  const rows = db.prepare('SELECT key, value FROM system_config').all() as { key: string; value: string }[];
+  const out: Record<string, string> = {};
+  for (const r of rows) out[r.key] = r.value;
+  return out;
 }

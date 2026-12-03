@@ -222,6 +222,8 @@ export const ALL_REP_PERMISSIONS: { key: string; label: string; group: string }[
   { key: 'create_order', label: 'ثبت سفارش جدید', group: 'فروش و بلیت' },
   { key: 'sell_ticket', label: 'فروش بلیت حضوری / نمایندگی', group: 'فروش و بلیت' },
   { key: 'issue_ticket', label: 'صدور بلیت دیجیتال', group: 'فروش و بلیت' },
+  { key: 'issue_guest_ticket', label: 'صدور بلیت مهمان', group: 'فروش و بلیت' },
+  { key: 'lock_seats', label: 'قفل موقت صندلی بدون بلیت', group: 'فروش و بلیت' },
   { key: 'cancel_order', label: 'لغو سفارش', group: 'فروش و بلیت' },
   { key: 'view_own_orders', label: 'مشاهده سفارش‌های خود', group: 'گزارش و سفارش' },
   { key: 'view_other_orders', label: 'مشاهده سفارش سایر نمایندگان', group: 'گزارش و سفارش' },

@@ -27,11 +27,18 @@ import {
   decryptSecret,
   encryptSecret,
   generateSeatsForSession,
+  getSystemSettingsMap,
   initDatabase,
   maskSecret,
   toJalaliDate,
   writeAuditLog,
 } from './server/db.ts';
+import {
+  createExtensionsRouter,
+  evaluateSessionAvailability,
+  sanitizeSeatsForCaller,
+  syncExpiredHoldsAndLocks,
+} from './server/extensions.ts';
 
 dotenv.config();
 initDatabase();
@@ -69,13 +76,11 @@ const upload = multer({
   },
 });
 
-// Helper: release expired seat holds (runs automatically before seat queries & checkout)
+app.use(createExtensionsRouter(upload));
+
+// Helper: release expired seat holds & expired rep locks (runs automatically before seat queries & checkout)
 function releaseExpiredSeatHolds() {
-  db.prepare(`
-    UPDATE hall_seats
-    SET status = 'available', held_by_session = NULL, held_until = NULL
-    WHERE status = 'held' AND held_until IS NOT NULL AND held_until < datetime('now')
-  `).run();
+  syncExpiredHoldsAndLocks();
 }
 
 // Helper: dispatch SMS log using active template
@@ -421,7 +426,7 @@ app.get('/api/catalog', (req, res) => {
   let sql = `
     SELECT e.*, c.name as category_name, c.slug as category_slug,
            (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id AND s.status = 'on_sale') as active_sessions_count,
-           (SELECT COALESCE(SUM(s.capacity - s.sold_count), 0) FROM event_sessions s WHERE s.event_id = e.id AND s.status = 'on_sale') as remaining_capacity
+           (SELECT COALESCE(SUM(MAX(0, s.capacity - s.sold_count - COALESCE(s.guest_count, 0))), 0) FROM event_sessions s WHERE s.event_id = e.id AND s.status = 'on_sale') as remaining_capacity
     FROM events e
     JOIN categories c ON c.id = e.category_id
     WHERE e.sale_status != 'draft'
@@ -475,19 +480,25 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     return;
   }
 
-  const sessions = db
+  const sessionsRaw = db
     .prepare(
       `SELECT s.*,
               (SELECT COUNT(*) FROM hall_seats hs WHERE hs.session_id = s.id AND hs.status = 'available') as available_seats
        FROM event_sessions s WHERE s.event_id = ? ORDER BY s.session_date ASC, s.start_time ASC`
     )
-    .all(event.id);
+    .all(event.id) as any[];
+
+  const sessions = sessionsRaw.map((s) => ({
+    ...s,
+    availability: evaluateSessionAvailability(s, req.authUser),
+  }));
 
   const reviews = db
     .prepare(
       `SELECT r.*, u.full_name as author_name
        FROM event_reviews r JOIN users u ON u.id = r.user_id
-       WHERE r.event_id = ? ORDER BY r.created_at DESC`
+       WHERE r.event_id = ? AND r.status = 'approved'
+       ORDER BY r.created_at DESC`
     )
     .all(event.id);
 
@@ -502,13 +513,32 @@ app.post('/api/events/:id/reviews', requireAuth, (req, res) => {
     res.status(400).json({ error: 'متن دیدگاه باید حداقل ۳ کاراکتر باشد.' });
     return;
   }
-  db.prepare(`INSERT INTO event_reviews (event_id, user_id, rating, comment) VALUES (?, ?, ?, ?)`).run(
-    eventId,
-    req.authUser!.id,
-    rating,
-    comment
-  );
-  res.json({ ok: true });
+
+  // Server-authoritative verified buyer check (unforgeable — checks real paid non-guest orders)
+  const paidOrder = db
+    .prepare(
+      `SELECT id FROM orders
+       WHERE event_id = ? AND (user_id = ? OR buyer_mobile = ?)
+         AND status IN ('paid', 'completed') AND COALESCE(is_guest, 0) = 0
+       LIMIT 1`
+    )
+    .get(eventId, req.authUser!.id, req.authUser!.mobile);
+
+  const isVerifiedBuyer = paidOrder ? 1 : 0;
+
+  db.prepare(
+    `INSERT INTO event_reviews (event_id, user_id, rating, comment, status, is_verified_buyer)
+     VALUES (?, ?, ?, ?, 'pending', ?)`
+  ).run(eventId, req.authUser!.id, rating, comment, isVerifiedBuyer);
+
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'review_submitted_pending', 'event', eventId, { isVerifiedBuyer }, req.ip);
+
+  res.json({
+    ok: true,
+    pendingModeration: true,
+    isVerifiedBuyer: Boolean(isVerifiedBuyer),
+    message: 'دیدگاه شما با موفقیت ثبت شد و پس از تأیید مدیر سایت نمایش داده خواهد شد.',
+  });
 });
 
 app.get('/api/cms/:slug', (req, res) => {
@@ -535,27 +565,35 @@ app.post('/api/newsletter', (req, res) => {
 // =========================================================================
 
 app.get('/api/sessions/:id/seats', (req, res) => {
-  releaseExpiredSeatHolds();
+  syncExpiredHoldsAndLocks();
   const sessionId = Number(req.params.id);
-  const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(sessionId) as
-    | { id: number; event_id: number; price_toman: number; capacity: number; sold_count: number; status: string }
-    | undefined;
+  const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(sessionId) as any;
   if (!session) {
     res.status(404).json({ error: 'سانس یافت نشد.' });
     return;
   }
   const event = db.prepare('SELECT has_seat_map FROM events WHERE id = ?').get(session.event_id) as { has_seat_map: number };
-  if (event.has_seat_map) {
+  const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event.has_seat_map);
+  if (isSeated) {
     generateSeatsForSession(sessionId, session.price_toman, 6, 10);
   }
-  const seats = db
-    .prepare(
-      `SELECT id, section_name, row_label, seat_number, seat_code, price_toman, status, held_by_session, held_until
-       FROM hall_seats WHERE session_id = ? ORDER BY row_label ASC, seat_number ASC`
-    )
-    .all(sessionId);
+  const seats = sanitizeSeatsForCaller(sessionId, req.authUser);
+  const availability = evaluateSessionAvailability(session, req.authUser);
+  const cfg = getSystemSettingsMap();
 
-  res.json({ session, hasSeatMap: Boolean(event.has_seat_map), seats });
+  res.json({
+    session,
+    hasSeatMap: isSeated,
+    seats,
+    availability,
+    seatColors: {
+      available: cfg.seat_color_available || '#10B981',
+      sold: cfg.seat_color_sold || '#EF4444',
+      guest: cfg.seat_color_guest || '#8B5CF6',
+      locked: cfg.seat_color_locked || '#F97316',
+      held: cfg.seat_color_held || '#EAB308',
+    },
+  });
 });
 
 app.post('/api/sessions/:id/hold', (req, res) => {
@@ -570,10 +608,14 @@ app.post('/api/sessions/:id/hold', (req, res) => {
 
   try {
     const holdTx = db.transaction(() => {
-      releaseExpiredSeatHolds();
-      const session = db.prepare(`SELECT status FROM event_sessions WHERE id = ?`).get(sessionId) as { status: string } | undefined;
-      if (!session || session.status !== 'on_sale') {
-        throw new Error('فروش بلیت این سانس در حال حاضر فعال نیست.');
+      syncExpiredHoldsAndLocks();
+      const session = db.prepare(`SELECT * FROM event_sessions WHERE id = ?`).get(sessionId) as any;
+      if (!session) {
+        throw new Error('سانس یافت نشد.');
+      }
+      const avail = evaluateSessionAvailability(session, req.authUser);
+      if (!avail.can_buy) {
+        throw new Error(avail.reason || 'فروش بلیت این سانس در حال حاضر فعال نیست.');
       }
 
       const placeholders = seatIds.map(() => '?').join(',');
@@ -586,8 +628,8 @@ app.post('/api/sessions/:id/hold', (req, res) => {
       }
 
       for (const s of seats) {
-        if (s.status === 'sold' || s.status === 'blocked') {
-          throw new Error(`صندلی ${s.seat_code} قبلاً فروخته شده است.`);
+        if (s.status === 'sold' || s.status === 'blocked' || s.status === 'guest' || s.status === 'locked') {
+          throw new Error(`صندلی ${s.seat_code} در دسترس نیست.`);
         }
         if (s.status === 'held' && s.held_by_session !== clientHoldKey) {
           throw new Error(`صندلی ${s.seat_code} در حال حاضر توسط کاربر دیگری در حال رزرو است.`);
@@ -735,12 +777,14 @@ app.post('/api/orders', (req, res) => {
 
   try {
     const createOrderTx = db.transaction(() => {
-      releaseExpiredSeatHolds();
-      const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(Number(sessionId)) as
-        | { id: number; event_id: number; capacity: number; sold_count: number; price_toman: number; status: string }
-        | undefined;
-      if (!session || session.status !== 'on_sale') {
-        throw new Error('فروش این سانس فعال نیست.');
+      syncExpiredHoldsAndLocks();
+      const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(Number(sessionId)) as any;
+      if (!session) {
+        throw new Error('سانس یافت نشد.');
+      }
+      const avail = evaluateSessionAvailability(session, req.authUser);
+      if (!avail.can_buy) {
+        throw new Error(avail.reason || 'فروش این سانس فعال نیست.');
       }
 
       const event = db.prepare('SELECT * FROM events WHERE id = ?').get(session.event_id) as {
@@ -748,11 +792,12 @@ app.post('/api/orders', (req, res) => {
         title: string;
         has_seat_map: number;
       };
+      const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event.has_seat_map);
 
       const items: { seat_id: number | null; seat_label: string; section_name: string; unit_price_toman: number }[] = [];
       let subtotal = 0;
 
-      if (event.has_seat_map) {
+      if (isSeated) {
         const ids: number[] = Array.isArray(seatIds) ? seatIds.map(Number) : [];
         if (ids.length === 0) throw new Error('حداقل یک صندلی انتخاب کنید.');
         const placeholders = ids.map(() => '?').join(',');
@@ -769,8 +814,8 @@ app.post('/api/orders', (req, res) => {
 
         if (seats.length !== ids.length) throw new Error('صندلی‌های انتخاب‌شده معتبر نیستند.');
         for (const s of seats) {
-          if (s.status === 'sold' || s.status === 'blocked') {
-            throw new Error(`صندلی ${s.seat_code} قبلاً فروخته شده است.`);
+          if (s.status === 'sold' || s.status === 'blocked' || s.status === 'guest' || s.status === 'locked') {
+            throw new Error(`صندلی ${s.seat_code} در دسترس نیست.`);
           }
           if (s.status === 'held' && holdKey && s.held_by_session !== holdKey) {
             throw new Error(`صندلی ${s.seat_code} توسط کاربر دیگری رزرو شده است.`);
@@ -780,14 +825,15 @@ app.post('/api/orders', (req, res) => {
         }
       } else {
         const qty = Math.max(1, Math.min(20, Number(quantity || 1)));
-        if (session.sold_count + qty > session.capacity) {
-          throw new Error(`ظرفیت باقی‌مانده سانس (${session.capacity - session.sold_count} بلیت) کافی نیست.`);
+        const usedCap = session.sold_count + (session.guest_count || 0);
+        if (usedCap + qty > session.capacity) {
+          throw new Error(`ظرفیت باقی‌مانده سانس (${Math.max(0, session.capacity - usedCap)} بلیت) کافی نیست.`);
         }
         subtotal = session.price_toman * qty;
         for (let i = 1; i <= qty; i++) {
           items.push({
             seat_id: null,
-            seat_label: `بلیت عمومی #${session.sold_count + i}`,
+            seat_label: `بلیت عمومی #${usedCap + i}`,
             section_name: 'ورودی آزاد (بدون صندلی)',
             unit_price_toman: session.price_toman,
           });
@@ -811,6 +857,8 @@ app.post('/api/orders', (req, res) => {
       }
 
       const totalToman = Math.max(0, subtotal - discountToman);
+      const feePercent = Number(session.site_commission_percent ?? 5);
+      const siteFeeToman = Math.round((totalToman * feePercent) / 100);
       const orderNumber = `TK-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
 
       const ordInfo = db
@@ -818,8 +866,8 @@ app.post('/api/orders', (req, res) => {
           `INSERT INTO orders (
             order_number, idempotency_key, user_id, rep_id, event_id, session_id,
             buyer_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id,
-            subtotal_toman, discount_code, discount_toman, total_toman, ticket_count, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
+            subtotal_toman, discount_code, discount_toman, site_fee_toman, total_toman, ticket_count, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
         )
         .run(
           orderNumber,
@@ -837,6 +885,7 @@ app.post('/api/orders', (req, res) => {
           subtotal,
           cleanCode,
           discountToman,
+          siteFeeToman,
           totalToman,
           items.length
         );
@@ -947,6 +996,8 @@ app.post('/api/orders/:id/pay', async (req, res) => {
         id: number;
         capacity: number;
         sold_count: number;
+        guest_count?: number;
+        sale_type?: string;
         jalali_date: string;
         start_time: string;
       };
@@ -954,20 +1005,21 @@ app.post('/api/orders/:id/pay', async (req, res) => {
         title: string;
         has_seat_map: number;
       };
+      const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event.has_seat_map);
 
-      if (event.has_seat_map) {
+      if (isSeated) {
         for (const it of items) {
           if (it.seat_id) {
             const seat = db.prepare('SELECT status, seat_code FROM hall_seats WHERE id = ?').get(it.seat_id) as {
               status: string;
               seat_code: string;
             };
-            if (seat.status === 'sold') {
-              throw new Error(`صندلی ${seat.seat_code} قبلاً قطعی فروخته شده است.`);
+            if (seat.status === 'sold' || seat.status === 'guest' || seat.status === 'locked') {
+              throw new Error(`صندلی ${seat.seat_code} قبلاً اشغال شده است.`);
             }
           }
         }
-      } else if (session.sold_count + order.ticket_count > session.capacity) {
+      } else if (session.sold_count + (session.guest_count || 0) + order.ticket_count > session.capacity) {
         throw new Error('ظرفیت سانس تکمیل شده است.');
       }
 
@@ -1015,9 +1067,10 @@ app.post('/api/orders/:id/pay', async (req, res) => {
       }
 
       const newSold = session.sold_count + items.length;
+      const totalOccupied = newSold + (session.guest_count || 0);
       db.prepare(`UPDATE event_sessions SET sold_count = ?, status = CASE WHEN ? >= capacity THEN 'sold_out' ELSE status END WHERE id = ?`).run(
         newSold,
-        newSold,
+        totalOccupied,
         session.id
       );
 
@@ -1120,7 +1173,7 @@ app.post('/api/scanner/verify', requireAuth, (req, res) => {
        FROM tickets t
        JOIN events e ON e.id = t.event_id
        JOIN event_sessions s ON s.id = t.session_id
-       JOIN orders o ON o.id = t.order_id
+       LEFT JOIN orders o ON o.id = t.order_id
        WHERE t.qr_token = ? OR t.ticket_code = ?`
     )
     .get(code, code.toUpperCase()) as Record<string, unknown> | undefined;
@@ -1184,7 +1237,7 @@ app.get('/api/customer/dashboard', requireAuth, async (req, res) => {
     .prepare(
       `SELECT t.*, e.title as event_title, e.venue_name, e.address, s.title as session_title, s.jalali_date, s.start_time, o.order_number
        FROM tickets t
-       JOIN orders o ON o.id = t.order_id
+       LEFT JOIN orders o ON o.id = t.order_id
        JOIN events e ON e.id = t.event_id
        JOIN event_sessions s ON s.id = t.session_id
        WHERE o.user_id = ? OR t.buyer_mobile = ?
@@ -1312,16 +1365,32 @@ app.get('/api/rep/dashboard', requireAuth, (req, res) => {
     buyer_email: hideContacts ? '••••' : o.buyer_email,
   }));
 
-  // Filter events by RBAC allowed_event_ids unless view_all_events
-  let events: unknown[] = [];
+  // Filter events by RBAC allowed_event_ids unless view_all_events, and attach sessions
+  let eventsRaw: any[] = [];
   if (perms.includes('view_all_events')) {
-    events = db.prepare(`SELECT e.*, c.name as category_name FROM events e JOIN categories c ON c.id = e.category_id WHERE e.sale_status = 'on_sale'`).all();
+    eventsRaw = db.prepare(`SELECT e.*, c.name as category_name FROM events e JOIN categories c ON c.id = e.category_id WHERE e.sale_status = 'on_sale'`).all();
   } else if (req.authUser!.allowed_event_ids.length > 0) {
     const ph = req.authUser!.allowed_event_ids.map(() => '?').join(',');
-    events = db
+    eventsRaw = db
       .prepare(`SELECT e.*, c.name as category_name FROM events e JOIN categories c ON c.id = e.category_id WHERE e.sale_status = 'on_sale' AND e.id IN (${ph})`)
       .all(...req.authUser!.allowed_event_ids);
   }
+  const events = eventsRaw.map((ev) => {
+    const sess = db
+      .prepare(`SELECT * FROM event_sessions WHERE event_id = ? ORDER BY session_date ASC, start_time ASC`)
+      .all(ev.id) as any[];
+    return {
+      ...ev,
+      sessions: sess.map((s) => ({ ...s, availability: evaluateSessionAvailability(s, req.authUser) })),
+    };
+  });
+
+  const guestTicketsCount = (
+    db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE is_guest = 1 AND issued_by_rep_id = ? AND status != 'cancelled'`).get(repId) as { c: number }
+  ).c;
+  const activeLocksCount = (
+    db.prepare(`SELECT COUNT(*) as c FROM seat_locks WHERE rep_id = ? AND status = 'active'`).get(repId) as { c: number }
+  ).c;
 
   const commissions = perms.includes('view_commissions')
     ? db
@@ -1336,7 +1405,7 @@ app.get('/api/rep/dashboard', requireAuth, (req, res) => {
   res.json({
     repCode: req.authUser!.rep_code,
     permissions: perms,
-    stats,
+    stats: { ...(stats as Record<string, unknown>), guest_tickets: guestTicketsCount, active_locks: activeLocksCount },
     commStats,
     orders,
     events,

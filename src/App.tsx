@@ -8,7 +8,7 @@ import { PublicStorefront } from './components/PublicStorefront';
 import { SalesRepPanel } from './components/SalesRepPanel';
 import { SuperAdminPanel } from './components/admin/SuperAdminPanel';
 import { apiRequest, applyBrandIdentityToDocument, brandAssetUrl, setAuthToken } from './lib/api';
-import type { AuthUser, BrandSettings, Category, EventItem, HeaderMenu, HomepageSection, SystemStatus } from './types/tikama';
+import type { AuthUser, BrandSettings, Category, EventItem, HeaderMenu, HomepageSection, PublicSettings, SystemStatus } from './types/tikama';
 
 type ActiveView =
   | { type: 'home' }
@@ -76,6 +76,9 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'otp' | 'register' | 'setup_admin'>('login');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [publicSettings, setPublicSettings] = useState<PublicSettings | null>(null);
+  const [bestsellersRefreshKey, setBestsellersRefreshKey] = useState(0);
+  const [postLoginReturnView, setPostLoginReturnView] = useState<ActiveView | null>(null);
 
   // Sync HTML .dark class with theme state
   useEffect(() => {
@@ -84,13 +87,21 @@ export default function App() {
     else root.classList.remove('dark');
   }, [theme]);
 
+  async function loadPublicSettings() {
+    const res = await apiRequest<PublicSettings>('/api/settings/public');
+    setPublicSettings(res);
+    setBestsellersRefreshKey((k) => k + 1);
+  }
+
   async function loadInitialData() {
-    const [statusRes, brandRes, catalogRes] = await Promise.all([
+    const [statusRes, brandRes, catalogRes, pubRes] = await Promise.all([
       apiRequest<SystemStatus>('/api/system/status'),
       apiRequest<{ brand: BrandSettings; menus: HeaderMenu[]; sections: HomepageSection[] }>('/api/brand'),
       apiRequest<any>('/api/catalog'),
+      apiRequest<PublicSettings>('/api/settings/public'),
     ]);
     setSystemStatus(statusRes);
+    setPublicSettings(pubRes);
     if (brandRes.brand) {
       setBrand(brandRes.brand);
       applyBrandIdentityToDocument(brandRes.brand);
@@ -106,6 +117,11 @@ export default function App() {
 
   useEffect(() => {
     loadInitialData().catch(() => {});
+    // Respect /login route if navigated directly
+    if (window.location.pathname === '/login') {
+      setAuthModalMode('login');
+      setAuthModalOpen(true);
+    }
   }, []);
 
   async function openCmsPage(slug: string) {
@@ -318,11 +334,18 @@ export default function App() {
           onSelectCategory={setSelectedCategory}
           onOpenEvent={(ev) => {
             setView({ type: 'event', slugOrId: ev.slug });
+            window.history.pushState({}, '', `/?event=${encodeURIComponent(ev.slug)}`);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onOpenEventSlug={(slug) => {
+            setView({ type: 'event', slugOrId: slug });
+            window.history.pushState({}, '', `/?event=${encodeURIComponent(slug)}`);
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           onOpenCmsPage={openCmsPage}
           onSearchQuery={setSearchQuery}
           searchQuery={searchQuery}
+          bestsellersRefreshKey={bestsellersRefreshKey}
         />
       )}
 
@@ -331,8 +354,17 @@ export default function App() {
           eventSlugOrId={view.slugOrId}
           brand={brand}
           user={user}
-          onBack={() => setView({ type: 'home' })}
-          onRequireAuth={() => {
+          seatColors={publicSettings?.seatColors}
+          onBack={() => {
+            setView({ type: 'home' });
+            window.history.pushState({}, '', '/');
+            setBestsellersRefreshKey((k) => k + 1);
+          }}
+          onRequireAuth={(fromReview) => {
+            if (fromReview) {
+              setPostLoginReturnView(view);
+              window.history.pushState({}, '', `/login?redirect=${encodeURIComponent(`/?event=${view.slugOrId}`)}`);
+            }
             setAuthModalMode('login');
             setAuthModalOpen(true);
           }}
@@ -355,11 +387,14 @@ export default function App() {
             applyBrandIdentityToDocument(b);
           }}
           onCatalogChanged={() => loadInitialData().catch(() => {})}
+          onPublicSettingsChanged={() => loadPublicSettings().catch(() => {})}
         />
       )}
 
       {view.type === 'rep' && (user?.role === 'sales_rep' || user?.role === 'super_admin') && (
         <SalesRepPanel
+          seatColors={publicSettings?.seatColors}
+          maxRepLockMinutes={publicSettings?.maxRepLockMinutes}
           onOpenEvent={(ev) => setView({ type: 'event', slugOrId: ev.slug })}
         />
       )}
@@ -388,11 +423,28 @@ export default function App() {
         isOpen={authModalOpen}
         initialMode={authModalMode}
         systemStatus={systemStatus}
-        onClose={() => setAuthModalOpen(false)}
+        onClose={() => {
+          setAuthModalOpen(false);
+          if (window.location.pathname === '/login') {
+            window.history.pushState({}, '', '/');
+          }
+        }}
         onAuthenticated={(u, installedNow) => {
           setUser(u);
           if (installedNow) {
             loadInitialData().catch(() => {});
+          }
+          if (postLoginReturnView) {
+            const ret = postLoginReturnView;
+            setPostLoginReturnView(null);
+            setView(ret);
+            if (ret.type === 'event') {
+              window.history.pushState({}, '', `/?event=${encodeURIComponent(String(ret.slugOrId))}`);
+            }
+            return;
+          }
+          if (window.location.pathname === '/login') {
+            window.history.pushState({}, '', '/');
           }
           if (u.role === 'super_admin') setView({ type: 'admin' });
           else if (u.role === 'sales_rep') setView({ type: 'rep' });
