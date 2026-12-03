@@ -1,0 +1,6 @@
+{
+  "name": "TIKAMA | تیکاما",
+  "description": "پلتفرم جامع فروش بلیت و مدیریت رویدادهای فرهنگی، هنری و سرگرمی — تیکاما؛ بلیت تجربه‌های تازه",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

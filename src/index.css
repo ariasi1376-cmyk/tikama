@@ -1,0 +1,45 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --tikama-primary: #7c3aed;
+  --tikama-secondary: #38bdf8;
+  --tikama-accent: #a855f7;
+  --tikama-button: #7c3aed;
+  --tikama-font: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, sans-serif;
+}
+
+@layer base {
+  html {
+    font-family: var(--tikama-font);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-feature-settings: "ss01" on, "tnum" on;
+  }
+}
+
+.font-latin {
+  font-family: 'Plus Jakarta Sans', var(--tikama-font), sans-serif;
+}
+
+.font-data {
+  font-family: 'JetBrains Mono', 'Vazirmatn', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
