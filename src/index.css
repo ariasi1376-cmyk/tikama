@@ -2,21 +2,40 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --tikama-primary: #7c3aed;
-  --tikama-secondary: #38bdf8;
-  --tikama-accent: #a855f7;
-  --tikama-button: #7c3aed;
+  --tikama-primary: #3b6bff;
+  --tikama-secondary: #2754e6;
+  --tikama-accent: #e6a23c;
+  --tikama-button: #3b6bff;
+  --tikama-canvas: #f9fafc;
+  --tikama-surface: #ffffff;
+  --tikama-surface-muted: #f1f4f9;
+  --tikama-border: rgba(14, 19, 32, 0.09);
+  --tikama-text: #0e1320;
+  --tikama-text-muted: #5a6478;
   --tikama-font: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, sans-serif;
+}
+
+.dark {
+  --tikama-canvas: #090b10;
+  --tikama-surface: #121620;
+  --tikama-surface-muted: #181d2b;
+  --tikama-border: rgba(244, 246, 250, 0.09);
+  --tikama-text: #f4f6fa;
+  --tikama-text-muted: #8f99ad;
 }
 
 @layer base {
   html {
     font-family: var(--tikama-font);
     scroll-behavior: smooth;
+    overflow-x: clip;
   }
 
   body {
     font-feature-settings: "ss01" on, "tnum" on;
+    background-color: var(--tikama-canvas);
+    color: var(--tikama-text);
+    overflow-x: clip;
   }
 }
 
@@ -35,6 +54,15 @@
 
 .text-balance {
   text-wrap: balance;
+}
+
+/* Hide noisy scrollbars on horizontal filter rails while keeping touch scroll smooth */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

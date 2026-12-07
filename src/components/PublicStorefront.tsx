@@ -1,12 +1,22 @@
-import { ArrowUpLeft, Flame, MapPin, Search, Ticket } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
-import { apiRequest, formatNumberFa, formatToman, statusLabelFa } from '../lib/api';
-import type { BestsellerItem, BrandSettings, Category, EventItem, HomepageSection } from '../types/tikama';
+import { ArrowLeft, Calendar, Flame, MapPin, Search, Ticket, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { apiRequest, formatNumberFa } from '../lib/api';
+import type {
+  BestsellerItem,
+  BrandSettings,
+  Category,
+  EventItem,
+  HomepageIntroSettings,
+  HomepageSection,
+} from '../types/tikama';
+import { HeroBannerSlider } from './HeroBannerSlider';
 
 interface PublicStorefrontProps {
   brand: BrandSettings;
   categories: Category[];
   events: EventItem[];
+  archivePreview: EventItem[];
+  archiveTotalCount: number;
   cities: { city: string; count: number }[];
   organizers: { organizer: string; event_count: number }[];
   sections: HomepageSection[];
@@ -15,6 +25,7 @@ interface PublicStorefrontProps {
   onSelectCategory: (slug: string) => void;
   onOpenEvent: (event: EventItem) => void;
   onOpenEventSlug?: (slug: string) => void;
+  onOpenArchive: () => void;
   onOpenCmsPage: (slug: string) => void;
   onSearchQuery: (q: string) => void;
   searchQuery: string;
@@ -25,14 +36,16 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   brand,
   categories,
   events,
+  archivePreview,
+  archiveTotalCount,
   cities,
-  organizers,
   sections,
   cmsPages,
   selectedCategory,
   onSelectCategory,
   onOpenEvent,
   onOpenEventSlug,
+  onOpenArchive,
   onOpenCmsPage,
   onSearchQuery,
   searchQuery,
@@ -43,6 +56,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [newsletterEmail, setNewsletterEmail] = useState('');
   const [newsletterStatus, setNewsletterStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [submittingNews, setSubmittingNews] = useState(false);
+
   const [bestsellers, setBestsellers] = useState<{
     enabled: boolean;
     mode: 'events' | 'sessions';
@@ -52,36 +66,96 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     items: BestsellerItem[];
   } | null>(null);
 
+  const [introSettings, setIntroSettings] = useState<HomepageIntroSettings | null>(null);
+  const [introLoaded, setIntroLoaded] = useState(false);
+
+  // Real DB Live Search state
+  const [liveResults, setLiveResults] = useState<EventItem[] | null>(null);
+  const [searchingDb, setSearchingDb] = useState(false);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const searchWrapperRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     apiRequest<any>('/api/bestsellers')
       .then((res) => setBestsellers(res))
       .catch(() => {});
+    apiRequest<{ intro: HomepageIntroSettings }>('/api/homepage-intro')
+      .then((res) => setIntroSettings(res.intro || null))
+      .catch(() => {})
+      .finally(() => setIntroLoaded(true));
   }, [bestsellersRefreshKey]);
+
+  // Close search dropdown on outside click
+  useEffect(() => {
+    const handleDocClick = (e: MouseEvent) => {
+      if (searchWrapperRef.current && !searchWrapperRef.current.contains(e.target as Node)) {
+        setSearchFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', handleDocClick);
+    return () => document.removeEventListener('mousedown', handleDocClick);
+  }, []);
+
+  // Debounced real DB search (/api/events/search)
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setLiveResults(null);
+      setSearchingDb(false);
+      return;
+    }
+
+    let active = true;
+    setSearchingDb(true);
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        q: trimmed,
+        category: selectedCategory,
+        city: selectedCity,
+        limit: '24',
+      });
+      apiRequest<{ items: EventItem[] }>(`/api/events/search?${params.toString()}`)
+        .then((res) => {
+          if (active) setLiveResults(Array.isArray(res.items) ? res.items : []);
+        })
+        .catch(() => {
+          if (active) setLiveResults(null);
+        })
+        .finally(() => {
+          if (active) setSearchingDb(false);
+        });
+    }, 180);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, selectedCategory, selectedCity]);
 
   const isSectionActive = (key: string) => {
     const found = sections.find((s) => s.section_key === key);
     return found ? Boolean(found.is_active) : true;
   };
 
-  const heroEvent = useMemo(() => {
-    return events.find((e) => e.is_featured === 1) || events[0] || null;
-  }, [events]);
+  const showIntroSection = isSectionActive('hero') && (!introLoaded || (introSettings ? Boolean(introSettings.is_active) : true));
+  const showIntroSearch = showIntroSection && (introSettings ? Boolean(introSettings.search_enabled) : true);
 
   const filteredEvents = useMemo(() => {
-    return events.filter((ev) => {
+    const source = searchQuery.trim() && liveResults !== null ? liveResults : events;
+    return source.filter((ev) => {
       if (selectedCategory !== 'all' && ev.category_slug !== selectedCategory) return false;
       if (selectedCity !== 'all' && ev.city !== selectedCity) return false;
       if (sortFilter === 'bestseller' && !ev.is_bestseller) return false;
       if (sortFilter === 'featured' && !ev.is_featured) return false;
       if (sortFilter === 'special' && !ev.is_special_offer) return false;
-      if (searchQuery.trim()) {
+      if (searchQuery.trim() && liveResults === null) {
         const q = searchQuery.trim().toLowerCase();
-        const hay = `${ev.title} ${ev.venue_name} ${ev.city} ${ev.organizer} ${ev.artists}`.toLowerCase();
+        const hay = `${ev.title} ${ev.venue_name} ${ev.city} ${ev.category_name || ''} ${ev.summary || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [events, selectedCategory, selectedCity, sortFilter, searchQuery]);
+  }, [events, liveResults, selectedCategory, selectedCity, sortFilter, searchQuery]);
 
   async function handleNewsletter(e: React.FormEvent) {
     e.preventDefault();
@@ -101,133 +175,229 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     }
   }
 
-  return (
-    <div className="min-h-screen">
-      {/* 1. Editorial Hero Showcase */}
-      {isSectionActive('hero') && heroEvent && (
-        <section className="relative overflow-hidden border-b border-slate-200 dark:border-white/10">
-          <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-10 lg:py-16">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch">
-              {/* Text Focal Column */}
-              <div className="lg:col-span-5 flex flex-col justify-between gap-8">
-                <div className="space-y-5">
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
-                    <span>{heroEvent.category_name || 'رویداد برگزیده'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{heroEvent.city}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">{heroEvent.jalali_date_label}</span>
-                  </div>
+  const renderSearchBar = (customStyle?: {
+    bg?: string;
+    text?: string;
+    fontSize?: number;
+    radius?: number;
+    placeholder?: string;
+    buttonBg?: string;
+    buttonTextColor?: string;
+    buttonText?: string;
+  }) => {
+    const showDropdown = searchFocused && searchQuery.trim().length > 0;
+    const dropdownItems = (liveResults ?? filteredEvents).slice(0, 6);
 
-                  <h1 className="text-3xl sm:text-4xl lg:text-[42px] font-bold leading-[1.22] tracking-tight text-slate-900 dark:text-white text-balance">
-                    {brand.slogan || 'تیکاما؛ بلیت تجربه‌های تازه'}
-                  </h1>
+    return (
+      <div ref={searchWrapperRef} className="relative w-full lg:max-w-xl">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setSearchFocused(false);
+            document.getElementById('events-catalog')?.scrollIntoView({ behavior: 'smooth' });
+          }}
+          className="w-full flex items-center gap-2 p-1.5 bg-white dark:bg-[#121620] border border-slate-200/90 dark:border-white/[0.11] focus-within:border-[#3B6BFF] shadow-sm transition-colors"
+          style={{
+            backgroundColor: customStyle?.bg || undefined,
+            borderRadius: `${customStyle?.radius ?? 14}px`,
+          }}
+        >
+          <Search
+            className="w-4 h-4 mr-2.5 shrink-0 text-[#8F99AD] pointer-events-none"
+            style={customStyle?.text ? { color: customStyle.text, opacity: 0.55 } : undefined}
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onFocus={() => setSearchFocused(true)}
+            onChange={(e) => {
+              onSearchQuery(e.target.value);
+              setSearchFocused(true);
+            }}
+            placeholder={customStyle?.placeholder || 'جست‌وجوی رویداد، کنسرت، تئاتر، شهر یا دسته‌بندی...'}
+            aria-label="جست‌وجوی رویدادها"
+            style={{
+              color: customStyle?.text || undefined,
+              fontSize: `${customStyle?.fontSize || 14}px`,
+            }}
+            className="flex-1 bg-transparent py-2 px-1 text-[#0E1320] dark:text-[#F4F6FA] placeholder:text-[#8F99AD] focus:outline-none min-w-0"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                onSearchQuery('');
+                setLiveResults(null);
+              }}
+              aria-label="پاک کردن جست‌وجو"
+              className="p-1.5 rounded-lg text-[#8F99AD] hover:text-[#0E1320] dark:hover:text-white transition cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="submit"
+            style={{
+              backgroundColor: customStyle?.buttonBg || 'var(--tikama-primary)',
+              color: customStyle?.buttonTextColor || '#ffffff',
+              borderRadius: `${Math.max(8, (customStyle?.radius ?? 14) - 4)}px`,
+              fontSize: `${customStyle?.fontSize ? Math.max(12, customStyle.fontSize - 1) : 13}px`,
+            }}
+            className="px-4 py-2 font-semibold shrink-0 cursor-pointer hover:opacity-95 transition whitespace-nowrap"
+          >
+            {customStyle?.buttonText || 'جست‌وجو'}
+          </button>
+        </form>
 
-                  <p className="text-[15px] leading-7 text-slate-600 dark:text-slate-300 max-w-xl">
-                    کشف و خرید آنلاین بلیت تئاتر، کنسرت، سینما، نمایشگاه و جشنواره‌های برگزیده با انتخاب تعاملی صندلی و صدور آنی بلیت دیجیتال.
-                  </p>
-                </div>
-
-                {/* Integrated Quick Event Search */}
-                <div className="space-y-4">
-                  <div className="relative">
-                    <Search className="w-4 h-4 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="search"
-                      value={searchQuery}
-                      onChange={(e) => onSearchQuery(e.target.value)}
-                      placeholder="جست‌وجوی رویداد، هنرمند، سالن یا شهر..."
-                      className="w-full pr-11 pl-4 py-3.5 rounded-xl bg-slate-100 dark:bg-[#121524] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[var(--tikama-primary)] transition"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-3">
+        {/* Live Search Results Dropdown */}
+        {showDropdown && (
+          <div className="absolute z-30 inset-x-0 mt-2 rounded-2xl overflow-hidden bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/[0.1] shadow-2xl">
+            {searchingDb ? (
+              <div className="px-4 py-4 text-xs text-[#8F99AD]">در حال جست‌وجو در رویدادها...</div>
+            ) : dropdownItems.length === 0 ? (
+              <div className="px-4 py-4 text-xs text-[#8F99AD]">
+                نتیجه‌ای برای «{searchQuery.trim()}» یافت نشد.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+                {dropdownItems.map((item) => {
+                  const thumb = item.poster_image || item.cover_image;
+                  return (
                     <button
-                      onClick={() => onOpenEvent(heroEvent)}
-                      style={{ backgroundColor: 'var(--tikama-button)' }}
-                      className="inline-flex items-center gap-2 px-6 py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition whitespace-nowrap shrink-0 cursor-pointer"
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setSearchFocused(false);
+                        onOpenEvent(item);
+                      }}
+                      className="w-full px-3.5 py-2.5 flex items-center gap-3 text-right hover:bg-slate-50 dark:hover:bg-white/[0.04] transition cursor-pointer"
                     >
-                      <Ticket className="w-4 h-4" />
-                      <span>خرید بلیت اجرای ویژه</span>
+                      <div className="w-10 h-13 rounded-lg overflow-hidden bg-[#181D2B] shrink-0">
+                        {thumb ? (
+                          <img src={thumb} alt={item.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-[#8F99AD]">
+                            <Ticket className="w-4 h-4" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-xs font-bold text-[#0E1320] dark:text-[#F4F6FA] truncate">{item.title}</div>
+                        <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD] truncate">
+                          {item.category_name} · {item.venue_name}
+                          {item.city ? ` · ${item.city}` : ''}
+                        </div>
+                      </div>
+                      <ArrowLeft className="w-3.5 h-3.5 text-[#8F99AD] shrink-0" />
                     </button>
-                    <a
-                      href="#events-catalog"
-                      className="inline-flex items-center gap-1.5 px-5 py-3 rounded-xl text-sm font-medium text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/5 transition whitespace-nowrap shrink-0"
-                    >
-                      <span>مشاهده همه رویدادها</span>
-                      <ArrowUpLeft className="w-4 h-4" />
-                    </a>
-                  </div>
-                </div>
+                  );
+                })}
               </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
-              {/* Cinematic Featured Event Visual */}
-              <div
-                onClick={() => onOpenEvent(heroEvent)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => e.key === 'Enter' && onOpenEvent(heroEvent)}
-                className="lg:col-span-7 group relative rounded-2xl overflow-hidden bg-slate-900 min-h-[320px] lg:min-h-[420px] cursor-pointer border border-slate-200/60 dark:border-white/10"
+  return (
+    <div className="min-h-screen bg-[#F9FAFC] dark:bg-[#090B10] transition-colors">
+      {/* 1. Dynamic Hero Banner Slider (real DB banners only) */}
+      <HeroBannerSlider onOpenEventSlug={onOpenEventSlug} refreshKey={bestsellersRefreshKey} />
+
+      {/* 2. Minimal Editorial Intro & Real Live Search Bar */}
+      {showIntroSection && (
+        <section
+          className="border-b border-slate-200/80 dark:border-white/[0.08] transition-all"
+          style={{
+            backgroundColor: introSettings?.bg_color || undefined,
+            backgroundImage: introSettings?.bg_image_url ? `url(${introSettings.bg_image_url})` : undefined,
+            backgroundSize: 'cover',
+            backgroundPosition: 'center',
+            paddingTop: `${introSettings?.padding_y ?? 40}px`,
+            paddingBottom: `${introSettings?.padding_y ?? 40}px`,
+            minHeight: introSettings && introSettings.min_height > 0 ? `${introSettings.min_height}px` : undefined,
+            fontFamily: introSettings?.font_family || 'Vazirmatn, sans-serif',
+          }}
+        >
+          <div
+            className={`mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 flex flex-col gap-5 ${
+              introSettings?.text_align === 'center'
+                ? 'items-center text-center'
+                : introSettings?.text_align === 'left'
+                  ? 'items-end text-left'
+                  : 'lg:flex-row lg:items-center justify-between text-right'
+            }`}
+          >
+            <div className="space-y-2 max-w-2xl">
+              <h1
+                className="font-extrabold tracking-tight leading-tight text-[#0E1320] dark:text-[#F4F6FA] text-balance"
+                style={{
+                  color: introSettings?.title_color || undefined,
+                  fontSize: `clamp(22px, 3vw, ${introSettings?.title_size || 34}px)`,
+                }}
               >
-                <img
-                  src={heroEvent.cover_image}
-                  alt={heroEvent.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#090B14] via-[#090B14]/45 to-transparent" />
-                <div className="absolute bottom-0 inset-x-0 p-6 sm:p-8 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-                  <div className="space-y-2 max-w-xl">
-                    <div className="flex items-center gap-2 text-xs text-slate-300">
-                      <span>{heroEvent.venue_name}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{heroEvent.jalali_date_label}</span>
-                    </div>
-                    <h2 className="text-xl sm:text-2xl font-bold text-white leading-snug">
-                      {heroEvent.title}
-                    </h2>
-                    <p className="text-xs sm:text-sm text-slate-300 line-clamp-2">{heroEvent.summary}</p>
-                  </div>
-                  <div className="shrink-0 text-left sm:text-left">
-                    <div className="text-xs text-slate-400">شروع قیمت از</div>
-                    <div className="text-lg font-bold text-white tabular-nums">
-                      {formatToman(heroEvent.base_price_toman)}
-                    </div>
-                  </div>
-                </div>
-              </div>
+                {introSettings?.title || brand.slogan || 'تیکاما؛ بلیت تجربه‌های تازه'}
+              </h1>
+              {introSettings?.description && (
+                <p
+                  className="leading-relaxed text-[#5A6478] dark:text-[#8F99AD]"
+                  style={{
+                    color: introSettings.text_color || undefined,
+                    fontSize: `${introSettings.text_size || 15}px`,
+                  }}
+                >
+                  {introSettings.description}
+                </p>
+              )}
             </div>
+
+            {showIntroSearch &&
+              renderSearchBar(
+                introSettings
+                  ? {
+                      bg: introSettings.search_bg_color || undefined,
+                      text: introSettings.search_text_color || undefined,
+                      fontSize: introSettings.search_font_size || 14,
+                      radius: introSettings.search_radius ?? 14,
+                      placeholder: introSettings.search_placeholder || undefined,
+                      buttonBg: introSettings.search_button_bg || undefined,
+                      buttonTextColor: introSettings.search_button_text_color || undefined,
+                      buttonText: introSettings.search_button_text || undefined,
+                    }
+                  : undefined
+              )}
           </div>
         </section>
       )}
 
-      {/* 2. Event Discovery Catalog (Categories, Cities, Tabs, 3-Column Editorial Grid) */}
-      <section id="events-catalog" className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-14 space-y-8">
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
-          <div className="space-y-1.5">
-            <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
-              تقویم رویدادهای در حال فروش
+      {/* 3. Active Event Posters Showcase (2-Column Mobile, Adaptive Desktop, Pure Clickable Poster Cards) */}
+      <section id="events-catalog" className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-10 sm:py-14 space-y-7">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-xl sm:text-3xl font-extrabold tracking-tight text-[#0E1320] dark:text-[#F4F6FA]">
+              برنامه اجراها و رویدادها
             </h2>
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              انتخاب صندلی آنلاین، صدور آنی بلیت با QR اختصاصی و تضمین اصالت برگزارکننده
+            <p className="text-xs sm:text-sm text-[#5A6478] dark:text-[#8F99AD]">
+              برای انتخاب سانس و صندلی، پوستر هر رویداد را انتخاب کنید
             </p>
           </div>
 
-          {/* Interactive Collection Tabs */}
-          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#121524] border border-slate-200 dark:border-white/10 overflow-x-auto">
+          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-[#121620] border border-slate-200/80 dark:border-white/[0.08] overflow-x-auto no-scrollbar">
             {[
-              { id: 'all', label: 'همه رویدادها' },
-              { id: 'bestseller', label: 'پرفروش‌ترین‌ها' },
-              { id: 'featured', label: 'ویژه تیکاما' },
+              { id: 'all', label: 'همه اجراها' },
+              { id: 'featured', label: 'برگزیده‌ها' },
+              { id: 'bestseller', label: 'پرمخاطب' },
               { id: 'special', label: 'پیشنهاد ویژه' },
             ].map((tab) => (
               <button
                 key={tab.id}
+                type="button"
                 onClick={() => setSortFilter(tab.id as any)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
                   sortFilter === tab.id
-                    ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-white dark:bg-[#1C2233] text-[#0E1320] dark:text-[#F4F6FA] shadow-xs'
+                    : 'text-[#5A6478] dark:text-[#8F99AD] hover:text-[#0E1320] dark:hover:text-white'
                 }`}
               >
                 {tab.label}
@@ -236,15 +406,16 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           </div>
         </div>
 
-        {/* Category & City Filter Bar */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-white/10">
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {/* Category & City Minimal Filter Bar */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3.5 pb-4 border-b border-slate-200/80 dark:border-white/[0.08]">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
             <button
+              type="button"
               onClick={() => onSelectCategory('all')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
                 selectedCategory === 'all'
-                  ? 'text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                  ? 'text-white shadow-xs'
+                  : 'text-[#5A6478] dark:text-[#8F99AD] hover:bg-slate-100 dark:hover:bg-white/[0.05]'
               }`}
               style={selectedCategory === 'all' ? { backgroundColor: 'var(--tikama-primary)' } : undefined}
             >
@@ -253,11 +424,12 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             {categories.map((cat) => (
               <button
                 key={cat.id}
+                type="button"
                 onClick={() => onSelectCategory(cat.slug)}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
                   selectedCategory === cat.slug
-                    ? 'text-white'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                    ? 'text-white shadow-xs'
+                    : 'text-[#5A6478] dark:text-[#8F99AD] hover:bg-slate-100 dark:hover:bg-white/[0.05]'
                 }`}
                 style={selectedCategory === cat.slug ? { backgroundColor: 'var(--tikama-primary)' } : undefined}
               >
@@ -266,151 +438,286 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
-            <select
-              aria-label="فیلتر بر اساس شهر"
-              value={selectedCity}
-              onChange={(e) => setSelectedCity(e.target.value)}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-100 dark:bg-[#121524] border border-slate-200 dark:border-white/10 text-slate-800 dark:text-slate-200 focus:outline-none"
-            >
-              <option value="all">همه شهرها ({formatNumberFa(events.length)})</option>
-              {cities.map((c) => (
-                <option key={c.city} value={c.city}>
-                  {c.city} ({formatNumberFa(c.count)})
-                </option>
-              ))}
-            </select>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {!showIntroSearch && (
+              <div className="w-full sm:w-64">{renderSearchBar()}</div>
+            )}
+            <div className="inline-flex items-center gap-2">
+              <MapPin className="w-4 h-4 text-[#8F99AD] shrink-0" />
+              <select
+                aria-label="فیلتر بر اساس شهر"
+                value={selectedCity}
+                onChange={(e) => setSelectedCity(e.target.value)}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/[0.09] text-[#0E1320] dark:text-[#F4F6FA] focus:outline-none focus:border-[#3B6BFF]"
+              >
+                <option value="all">همه شهرها ({formatNumberFa(events.length)})</option>
+                {cities.map((c) => (
+                  <option key={c.city} value={c.city}>
+                    {c.city} ({formatNumberFa(c.count)})
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 
-        {/* 3-Column Event Grid */}
-        {filteredEvents.length === 0 ? (
-          <div className="py-16 text-center rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#121524]/60 space-y-3">
-            <p className="text-base font-semibold text-slate-900 dark:text-white">
-              رویدادی با این فیلتر یافت نشد
+        {/* Poster Grid — STRICTLY 2 Columns on Mobile, Adaptive 3–4 Columns on Desktop */}
+        {events.length === 0 ? (
+          <div className="py-20 px-6 text-center rounded-2xl border border-dashed border-slate-200 dark:border-white/10 bg-white dark:bg-[#121620]/50 space-y-3">
+            <Ticket className="w-10 h-10 text-[#8F99AD] mx-auto" />
+            <p className="text-base font-bold text-[#0E1320] dark:text-[#F4F6FA]">
+              در حال حاضر رویداد فعالی منتشر نشده است
             </p>
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              فیلتر شهر یا دسته‌بندی را تغییر دهید تا تمام اجراهای فعال نمایش داده شوند.
+            <p className="text-sm text-[#5A6478] dark:text-[#8F99AD] max-w-md mx-auto">
+              به‌محض انتشار اولین رویداد از پنل مدیریت تیکاما، پوستر و اطلاعات آن در این بخش نمایش داده خواهد شد.
+            </p>
+          </div>
+        ) : filteredEvents.length === 0 ? (
+          <div className="py-16 text-center rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#121620]/60 space-y-3">
+            <p className="text-base font-semibold text-[#0E1320] dark:text-[#F4F6FA]">
+              رویدادی با این جست‌وجو یا فیلتر یافت نشد
+            </p>
+            <p className="text-sm text-[#5A6478] dark:text-[#8F99AD]">
+              عبارت جست‌وجو یا فیلتر شهر و دسته‌بندی را تغییر دهید.
             </p>
             <button
+              type="button"
               onClick={() => {
                 onSelectCategory('all');
                 setSelectedCity('all');
                 setSortFilter('all');
                 onSearchQuery('');
+                setLiveResults(null);
               }}
-              className="mt-2 px-4 py-2 rounded-lg text-xs font-medium text-white cursor-pointer"
+              className="mt-2 px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer"
               style={{ backgroundColor: 'var(--tikama-primary)' }}
             >
               نمایش همه رویدادها
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-7">
-            {filteredEvents.map((ev) => (
-              <article
-                key={ev.id}
-                onClick={() => onOpenEvent(ev)}
-                className="group flex flex-col rounded-2xl overflow-hidden bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 transition-transform duration-200 hover:-translate-y-0.5 cursor-pointer"
-              >
-                <div className="relative aspect-[4/3] bg-slate-900 overflow-hidden">
-                  <img
-                    src={ev.cover_image}
-                    alt={ev.title}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.04]"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
-                  <div className="absolute bottom-3 right-4 left-4 flex items-center justify-between text-xs text-slate-200">
-                    <span>{ev.city} · {ev.venue_name}</span>
-                    <span className="tabular-nums">{statusLabelFa(ev.sale_status)}</span>
-                  </div>
-                </div>
-
-                <div className="flex-1 p-5 flex flex-col justify-between gap-4">
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      <span>{ev.category_name}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{ev.jalali_date_label}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{ev.has_seat_map ? 'انتخاب صندلی' : 'ظرفیت آزاد'}</span>
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-5 lg:gap-6">
+            {filteredEvents.map((ev) => {
+              const posterSrc = ev.poster_image || ev.cover_image;
+              return (
+                <button
+                  key={ev.id}
+                  type="button"
+                  onClick={() => onOpenEvent(ev)}
+                  className="group relative aspect-[3/4] w-full rounded-2xl overflow-hidden bg-[#121620] text-right transition-all duration-200 hover:-translate-y-0.5 hover:shadow-2xl focus-visible:outline-2 focus-visible:outline-[#3B6BFF] cursor-pointer"
+                >
+                  {/* Full-bleed proportional portrait poster */}
+                  {posterSrc ? (
+                    <img
+                      src={posterSrc}
+                      alt={ev.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.035]"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#181E2E] to-[#090B10] text-[#8F99AD]">
+                      <Ticket className="w-10 h-10" />
                     </div>
+                  )}
 
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug line-clamp-2 group-hover:text-[var(--tikama-primary)] transition-colors">
+                  {/* Measured Contrast Scrim Gradient at Bottom */}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#05070B]/95 via-[#05070B]/45 to-transparent" />
+
+                  {/* Event Title & Venue Overlay Directly on Gradient */}
+                  <div className="absolute inset-x-0 bottom-0 p-3 sm:p-4 lg:p-5 space-y-1">
+                    {ev.category_name && (
+                      <div className="text-[10px] sm:text-[11px] font-medium text-[#93B4FF] truncate">
+                        {ev.category_name}
+                        {ev.city ? ` · ${ev.city}` : ''}
+                      </div>
+                    )}
+                    <h3 className="text-xs sm:text-sm lg:text-[15px] font-bold text-white leading-snug line-clamp-2 group-hover:text-[#D5E2FF] transition-colors">
                       {ev.title}
                     </h3>
-
-                    <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-6">
-                      {ev.summary}
+                    <p className="text-[10px] sm:text-xs text-slate-300/85 truncate">
+                      {ev.venue_name}
                     </p>
                   </div>
-
-                  <div className="pt-4 border-t border-slate-100 dark:border-white/10 flex items-center justify-between gap-3">
-                    <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">شروع قیمت</div>
-                      <div className="text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-                        {formatToman(ev.base_price_toman)}
-                      </div>
-                    </div>
-                    <span
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white whitespace-nowrap shrink-0"
-                      style={{ backgroundColor: 'var(--tikama-button)' }}
-                    >
-                      <span>انتخاب سانس</span>
-                      <ArrowUpLeft className="w-3.5 h-3.5" />
-                    </span>
-                  </div>
-                </div>
-              </article>
-            ))}
+                </button>
+              );
+            })}
           </div>
         )}
       </section>
 
-      {/* 3. Selected Organizers & Newsletter */}
-      {isSectionActive('organizers_newsletter') && (
-        <section className="border-t border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#0D101D]">
-          <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-14 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
-            <div className="lg:col-span-7 space-y-5">
-              <div className="space-y-1">
-                <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                  برگزارکنندگان و مؤسسات فرهنگی منتخب
-                </h2>
-                <p className="text-sm text-slate-500 dark:text-slate-400">
-                  تمامی اجراهای منتشرشده در تیکاما دارای مجوز رسمی و ظرفیت یکپارچه سالن هستند.
-                </p>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {organizers.map((org) => (
-                  <button
-                    key={org.organizer}
-                    onClick={() => {
-                      onSearchQuery(org.organizer);
-                      document.getElementById('events-catalog')?.scrollIntoView({ behavior: 'smooth' });
-                    }}
-                    className="flex items-center justify-between p-4 rounded-xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 hover:border-[var(--tikama-primary)] transition text-right cursor-pointer"
-                  >
-                    <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">{org.organizer}</span>
-                    <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums shrink-0 mr-3">
-                      {formatNumberFa(org.event_count)} رویداد فعال
-                    </span>
-                  </button>
-                ))}
-              </div>
+      {/* 4. Online Bestsellers (Optional Admin-Configured Section) */}
+      {bestsellers?.enabled && bestsellers.items.length > 0 && (
+        <section className="border-t border-slate-200/80 dark:border-white/[0.08] bg-slate-100/60 dark:bg-[#0D1017]">
+          <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-12 space-y-6">
+            <div className="space-y-1">
+              <h2 className="text-xl sm:text-2xl font-extrabold text-[#0E1320] dark:text-[#F4F6FA] flex items-center gap-2">
+                <Flame className="w-5 h-5 text-[#E6A23C]" />
+                <span>{bestsellers.title || 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)'}</span>
+              </h2>
+              <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
+                بر اساس بلیت‌های واقعی فروخته‌شده از طریق درگاه پرداخت اینترنتی
+              </p>
             </div>
 
-            <div className="lg:col-span-5 p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
-              <div className="space-y-1.5">
-                <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5 sm:gap-4">
+              {bestsellers.items.map((item, idx) => (
+                <button
+                  key={`${item.event_id}-${item.session_id || 'ev'}`}
+                  type="button"
+                  onClick={() => {
+                    if (onOpenEventSlug) onOpenEventSlug(item.event_slug);
+                    else {
+                      const found = events.find((e) => e.id === item.event_id || e.slug === item.event_slug);
+                      if (found) onOpenEvent(found);
+                    }
+                  }}
+                  className="group text-right rounded-2xl overflow-hidden border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#121620] hover:border-[#3B6BFF]/60 transition cursor-pointer flex flex-col"
+                >
+                  {bestsellers.showImage && (
+                    <div className="relative aspect-[16/10] bg-[#121620] overflow-hidden">
+                      <img
+                        src={item.cover_image}
+                        alt={item.event_title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                      <span className="absolute top-2 right-2 w-6 h-6 rounded-lg bg-black/80 text-[#E6A23C] font-extrabold text-[11px] flex items-center justify-center tabular-nums">
+                        {formatNumberFa(idx + 1)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="p-3.5 flex-1 flex flex-col justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold text-[#0E1320] dark:text-[#F4F6FA] line-clamp-2 leading-5">
+                        {bestsellers.mode === 'sessions' && item.session_title
+                          ? `${item.event_title} — ${item.session_title}`
+                          : item.event_title}
+                      </h3>
+                      <p className="text-[11px] text-[#5A6478] dark:text-[#8F99AD] mt-1 truncate">
+                        {item.venue_name} · {item.city}
+                      </p>
+                    </div>
+                    {bestsellers.showCount && (
+                      <div className="pt-2 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between text-[11px]">
+                        <span className="text-[#8F99AD]">فروش اینترنتی:</span>
+                        <strong className="text-emerald-600 dark:text-emerald-400 tabular-nums">
+                          {formatNumberFa(item.online_tickets_sold)} بلیت
+                        </strong>
+                      </div>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 5. Archive Section («آرشیو» / «رویدادهای برگزارشده» — Strictly Last 3 Completed Events + View All) */}
+      <section className="border-t border-slate-200/80 dark:border-white/[0.08] bg-[#F4F6FA] dark:bg-[#0C0F16]">
+        <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-12 sm:py-14 space-y-7">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-baseline gap-2.5">
+                <h2 className="text-xl sm:text-3xl font-extrabold tracking-tight text-[#0E1320] dark:text-[#F4F6FA]">
+                  آرشیو
+                </h2>
+                <span className="text-xs sm:text-sm font-medium text-[#5A6478] dark:text-[#8F99AD]">
+                  رویدادهای برگزارشده
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm text-[#5A6478] dark:text-[#8F99AD]">
+                مروری بر جدیدترین اجراها و رویدادهای به‌پایان‌رسیده
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenArchive}
+              className="inline-flex items-center gap-2 self-start sm:self-auto px-4 py-2.5 rounded-xl text-xs font-semibold bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/[0.1] text-[#0E1320] dark:text-[#F4F6FA] hover:border-[#3B6BFF] hover:text-[#3B6BFF] dark:hover:text-[#93B4FF] transition cursor-pointer whitespace-nowrap"
+            >
+              <span>مشاهده همه</span>
+              {archiveTotalCount > 0 && (
+                <span className="text-[11px] opacity-70 tabular-nums">({formatNumberFa(archiveTotalCount)})</span>
+              )}
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {archivePreview.length === 0 ? (
+            <div className="py-10 px-6 rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-white/70 dark:bg-[#121620]/50 flex flex-col sm:flex-row items-center justify-between gap-4 text-center sm:text-right">
+              <p className="text-xs sm:text-sm text-[#5A6478] dark:text-[#8F99AD]">
+                رویدادهایی که تمام سانس‌های آن‌ها به پایان برسد، به‌صورت خودکار در این آرشیو ثبت می‌شوند.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenArchive}
+                className="text-xs font-semibold text-[#3B6BFF] hover:underline cursor-pointer shrink-0"
+              >
+                ورود به صفحه آرشیو
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 sm:gap-5 lg:gap-6">
+              {archivePreview.slice(0, 3).map((ev) => {
+                const posterSrc = ev.poster_image || ev.cover_image;
+                return (
+                  <button
+                    key={ev.id}
+                    type="button"
+                    onClick={() => onOpenEvent(ev)}
+                    className="group relative aspect-[3/4] w-full rounded-2xl overflow-hidden bg-[#121620] text-right transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl cursor-pointer"
+                  >
+                    {posterSrc ? (
+                      <img
+                        src={posterSrc}
+                        alt={ev.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover grayscale-[25%] group-hover:grayscale-0 transition-all duration-500 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#161B28] to-[#090B10] text-[#8F99AD]">
+                        <Ticket className="w-9 h-9" />
+                      </div>
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#05070B]/95 via-[#05070B]/45 to-transparent" />
+                    <div className="absolute inset-x-0 bottom-0 p-3 sm:p-4 lg:p-5 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px] sm:text-[11px] font-medium text-slate-300/80">
+                        <span className="text-[#E6A23C]">برگزارشده</span>
+                        {(ev.last_session_jalali || ev.jalali_date_label) && (
+                          <span className="inline-flex items-center gap-1 tabular-nums truncate">
+                            <Calendar className="w-3 h-3 shrink-0" />
+                            {ev.last_session_jalali || ev.jalali_date_label}
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="text-xs sm:text-sm lg:text-base font-bold text-white leading-snug line-clamp-2 group-hover:text-[#93B4FF] transition-colors">
+                        {ev.title}
+                      </h3>
+                      <p className="text-[10px] sm:text-xs text-slate-300/80 truncate">{ev.venue_name}</p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 6. Minimal Newsletter */}
+      {isSectionActive('organizers_newsletter') && (
+        <section className="border-t border-slate-200/80 dark:border-white/[0.08] bg-[#F9FAFC] dark:bg-[#090B10]">
+          <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-12">
+            <div className="max-w-2xl mx-auto p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200/90 dark:border-white/[0.08] space-y-4">
+              <div className="space-y-1.5 text-center">
+                <h3 className="text-lg font-extrabold text-[#0E1320] dark:text-[#F4F6FA]">
                   خبرنامه اجراها و پیش‌فروش بلیت
                 </h3>
-                <p className="text-xs leading-6 text-slate-500 dark:text-slate-400">
+                <p className="text-xs leading-6 text-[#5A6478] dark:text-[#8F99AD]">
                   پیش از آغاز بلیت‌فروشی کنسرت‌ها، نمایش‌های ویژه و جشنواره‌های فصلی مطلع شوید.
                 </p>
               </div>
-              <form onSubmit={handleNewsletter} className="space-y-3">
+              <form onSubmit={handleNewsletter} className="flex flex-col sm:flex-row gap-3">
                 <input
                   type="email"
                   required
@@ -418,19 +725,19 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   onChange={(e) => setNewsletterEmail(e.target.value)}
                   placeholder="name@example.com"
                   dir="ltr"
-                  className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[var(--tikama-primary)]"
+                  className="flex-1 px-4 py-3 rounded-xl bg-[#F9FAFC] dark:bg-[#090B10] border border-slate-200 dark:border-white/[0.1] text-sm text-[#0E1320] dark:text-[#F4F6FA] focus:outline-none focus:border-[#3B6BFF]"
                 />
                 <button
                   type="submit"
                   disabled={submittingNews}
                   style={{ backgroundColor: 'var(--tikama-button)' }}
-                  className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition disabled:opacity-50 cursor-pointer"
+                  className="px-6 py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition disabled:opacity-50 cursor-pointer shrink-0"
                 >
                   {submittingNews ? 'در حال ثبت...' : 'عضویت در خبرنامه'}
                 </button>
               </form>
               {newsletterStatus && (
-                <p className={`text-xs ${newsletterStatus.type === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                <p className={`text-xs text-center ${newsletterStatus.type === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                   {newsletterStatus.msg}
                 </p>
               )}
@@ -439,114 +746,39 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         </section>
       )}
 
-      {/* 3.5. Top 10 Online Verified Bestsellers Section (Strictly Online Gateway Paid Tickets Only) */}
-      {bestsellers?.enabled && (
-        <section className="border-t border-slate-200 dark:border-white/10 bg-white dark:bg-[#090B14]">
-          <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-14 space-y-6">
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div className="space-y-1">
-                <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white flex items-center gap-2">
-                  <Flame className="w-5 h-5 text-amber-500" />
-                  <span>{bestsellers.title || 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)'}</span>
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  رتبه‌بندی واقعی صرفاً بر اساس بلیت‌های فروخته‌شده از طریق درگاه پرداخت اینترنتی (بدون احتساب بلیت‌های مهمان، حضوری و لغوشده)
-                </p>
-              </div>
-            </div>
-
-            {bestsellers.items.length === 0 ? (
-              <div className="p-8 rounded-2xl border border-dashed border-slate-200 dark:border-white/15 text-center text-xs text-slate-500 dark:text-slate-400">
-                هنوز سفارش پرداخت‌شده اینترنتی ثبت نشده است؛ به محض تکمیل اولین خرید آنلاین از درگاه، رتبه‌بندی ۱۰ رویداد پرفروش به‌صورت خودکار نمایش داده می‌شود.
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-                {bestsellers.items.map((item, idx) => (
-                  <button
-                    key={`${item.event_id}-${item.session_id || 'ev'}`}
-                    type="button"
-                    onClick={() => {
-                      if (onOpenEventSlug) onOpenEventSlug(item.event_slug);
-                      else {
-                        const found = events.find((e) => e.id === item.event_id || e.slug === item.event_slug);
-                        if (found) onOpenEvent(found);
-                      }
-                    }}
-                    className="group text-right rounded-2xl overflow-hidden border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#121524] hover:border-[var(--tikama-primary)] transition cursor-pointer flex flex-col"
-                  >
-                    {bestsellers.showImage && (
-                      <div className="relative aspect-[16/10] bg-slate-900 overflow-hidden">
-                        <img
-                          src={item.cover_image}
-                          alt={item.event_title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        />
-                        <span className="absolute top-2 right-2 w-7 h-7 rounded-lg bg-black/75 text-amber-400 font-data font-black text-xs flex items-center justify-center">
-                          {formatNumberFa(idx + 1)}
-                        </span>
-                      </div>
-                    )}
-                    <div className="p-3.5 flex-1 flex flex-col justify-between gap-2">
-                      <div>
-                        {!bestsellers.showImage && (
-                          <span className="inline-block mb-1 font-data text-xs font-black text-amber-500">
-                            رتبه #{formatNumberFa(idx + 1)}
-                          </span>
-                        )}
-                        <h3 className="text-xs font-bold text-slate-900 dark:text-white line-clamp-2 leading-5">
-                          {bestsellers.mode === 'sessions' && item.session_title
-                            ? `${item.event_title} — ${item.session_title}`
-                            : item.event_title}
-                        </h3>
-                        <p className="text-[11px] text-slate-500 mt-1 font-data">
-                          {item.jalali_date
-                            ? `${item.jalali_date} · ${item.start_time}`
-                            : item.next_session_label || item.jalali_date_label}
-                        </p>
-                      </div>
-                      {bestsellers.showCount && (
-                        <div className="pt-2 border-t border-slate-200/70 dark:border-white/10 flex items-center justify-between text-[11px]">
-                          <span className="text-slate-400">فروش اینترنتی:</span>
-                          <strong className="font-data text-emerald-600 dark:text-emerald-400">
-                            {formatNumberFa(item.online_tickets_sold)} بلیت
-                          </strong>
-                        </div>
-                      )}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* 4. Editorial Footer */}
-      <footer className="border-t border-slate-200 dark:border-white/10 bg-white dark:bg-[#090B14]">
+      {/* 7. Clean Editorial Footer */}
+      <footer className="border-t border-slate-200/80 dark:border-white/[0.08] bg-[#F9FAFC] dark:bg-[#090B10]">
         <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-10 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
           <div className="space-y-1.5">
-            <div className="text-base font-bold text-slate-900 dark:text-white">
+            <div className="text-base font-extrabold text-[#0E1320] dark:text-[#F4F6FA]">
               {brand.brand_name}
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
               {brand.slogan} · {brand.contact_phone} · {brand.contact_email}
             </p>
-            <p className="text-xs text-slate-400 dark:text-slate-500">
+            <p className="text-xs text-[#8F99AD] dark:text-[#667085]">
               {brand.contact_address}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-5 text-xs font-medium text-slate-600 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-5 text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">
+            <button
+              type="button"
+              onClick={onOpenArchive}
+              className="hover:text-[#0E1320] dark:hover:text-white transition cursor-pointer whitespace-nowrap"
+            >
+              آرشیو رویدادها
+            </button>
             {cmsPages.map((p) => (
               <button
                 key={p.slug}
+                type="button"
                 onClick={() => onOpenCmsPage(p.slug)}
-                className="hover:text-slate-900 dark:hover:text-white transition cursor-pointer whitespace-nowrap"
+                className="hover:text-[#0E1320] dark:hover:text-white transition cursor-pointer whitespace-nowrap"
               >
                 {p.title}
               </button>
             ))}
-            <a href="/sitemap.xml" target="_blank" rel="noreferrer" className="hover:text-slate-900 dark:hover:text-white transition whitespace-nowrap">
+            <a href="/sitemap.xml" target="_blank" rel="noreferrer" className="hover:text-[#0E1320] dark:hover:text-white transition whitespace-nowrap">
               نقشه سایت (XML)
             </a>
           </div>

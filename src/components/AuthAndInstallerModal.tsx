@@ -1,11 +1,11 @@
-import { KeyRound, ShieldAlert, Smartphone, UserPlus, X } from 'lucide-react';
+import { KeyRound, ShieldAlert, Smartphone, X } from 'lucide-react';
 import React, { useState } from 'react';
 import { apiRequest, setAuthToken } from '../lib/api';
 import type { AuthUser, SystemStatus } from '../types/tikama';
 
 interface AuthAndInstallerModalProps {
   isOpen: boolean;
-  initialMode?: 'login' | 'otp' | 'register' | 'setup_admin';
+  initialMode?: 'login' | 'otp' | 'setup_admin';
   systemStatus: SystemStatus | null;
   onClose: () => void;
   onAuthenticated: (user: AuthUser, installedNow?: boolean) => void;
@@ -13,34 +13,29 @@ interface AuthAndInstallerModalProps {
 
 export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
   isOpen,
-  initialMode = 'login',
+  initialMode = 'otp',
   systemStatus,
   onClose,
   onAuthenticated,
 }) => {
-  const [mode, setMode] = useState<'login' | 'otp' | 'register' | 'setup_admin'>(
+  const [mode, setMode] = useState<'login' | 'otp' | 'setup_admin'>(
     systemStatus?.needsSuperAdminSetup && initialMode === 'setup_admin' ? 'setup_admin' : initialMode
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  // Login fields
+  // Staff/Admin Password Login fields
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
 
-  // OTP fields
+  // Mobile-Only OTP Customer Login / Auto-Account fields
   const [otpMobile, setOtpMobile] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [otpCode, setOtpCode] = useState('');
-  const [otpName, setOtpName] = useState('');
+  const [otpFirstName, setOtpFirstName] = useState('');
+  const [otpLastName, setOtpLastName] = useState('');
   const [previewOtp, setPreviewOtp] = useState('');
-
-  // Register fields
-  const [regName, setRegName] = useState('');
-  const [regMobile, setRegMobile] = useState('');
-  const [regEmail, setRegEmail] = useState('');
-  const [regPassword, setRegPassword] = useState('');
 
   // First-Run Super Admin Installer fields
   const [adminName, setAdminName] = useState('');
@@ -87,13 +82,14 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
     setError('');
     setNotice('');
     try {
-      const res = await apiRequest<{ message: string; previewOtpCode?: string }>('/api/auth/otp-request', {
+      const res = await apiRequest<{ message: string; mobile?: string; previewOtpCode?: string }>('/api/auth/otp-request', {
         method: 'POST',
         body: JSON.stringify({ mobile: otpMobile }),
       });
+      if (res.mobile) setOtpMobile(res.mobile);
       setOtpSent(true);
       setNotice(res.message);
-      if (res.previewOtpCode) setPreviewOtp(res.previewOtpCode);
+      setPreviewOtp(res.previewOtpCode || '');
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -108,28 +104,17 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
     try {
       const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/otp-verify', {
         method: 'POST',
-        body: JSON.stringify({ mobile: otpMobile, code: otpCode, full_name: otpName }),
+        body: JSON.stringify({
+          mobile: otpMobile,
+          code: otpCode,
+          first_name: otpFirstName.trim() || undefined,
+          last_name: otpLastName.trim() || undefined,
+        }),
       });
       setAuthToken(res.token);
-      onAuthenticated(res.user);
-      onClose();
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleRegister(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError('');
-    try {
-      const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify({ full_name: regName, mobile: regMobile, email: regEmail, password: regPassword }),
-      });
-      setAuthToken(res.token);
+      setOtpSent(false);
+      setOtpCode('');
+      setPreviewOtp('');
       onAuthenticated(res.user);
       onClose();
     } catch (err: any) {
@@ -176,12 +161,12 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
         <div className="flex items-center justify-between gap-4">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-              {mode === 'setup_admin' ? 'راه‌اندازی مدیر اصلی تیکاما (نصب اولیه)' : 'ورود و عضویت در تیکاما'}
+              {mode === 'setup_admin' ? 'راه‌اندازی مدیر اصلی تیکاما (نصب اولیه)' : 'ورود به حساب کاربری تیکاما'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               {mode === 'setup_admin'
                 ? 'حساب Super Admin فقط یک‌بار ایجاد شده و پس از آن نصب قفل می‌شود.'
-                : 'احراز هویت امن برای مشتریان، نمایندگان فروش و مدیر سیستم'}
+                : 'ورود مشتریان فقط از طریق شماره موبایل و کد یک‌بارمصرف (OTP) انجام می‌شود.'}
             </p>
           </div>
           <button
@@ -193,42 +178,39 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
           </button>
         </div>
 
-        {/* Mode Tabs */}
-        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-xs">
-          <button
-            type="button"
-            onClick={() => { setMode('login'); setError(''); }}
-            className={`py-2 rounded-lg font-medium transition cursor-pointer ${
-              mode === 'login' ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white' : 'text-slate-500'
-            }`}
-          >
-            ورود با رمز
-          </button>
-          <button
-            type="button"
-            onClick={() => { setMode('otp'); setError(''); }}
-            className={`py-2 rounded-lg font-medium transition cursor-pointer ${
-              mode === 'otp' ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white' : 'text-slate-500'
-            }`}
-          >
-            ورود با OTP
-          </button>
-          <button
-            type="button"
-            onClick={() => { setMode('register'); setError(''); }}
-            className={`py-2 rounded-lg font-medium transition cursor-pointer ${
-              mode === 'register' ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white' : 'text-slate-500'
-            }`}
-          >
-            ثبت‌نام مشتری
-          </button>
-        </div>
+        {/* Clean 2-Tab Mode Switch (No Google/Social Login) */}
+        {mode !== 'setup_admin' && (
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('otp');
+                setError('');
+              }}
+              className={`py-2.5 rounded-lg font-semibold transition cursor-pointer ${
+                mode === 'otp' ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
+              }`}
+            >
+              ورود با شماره موبایل (OTP)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setError('');
+              }}
+              className={`py-2.5 rounded-lg font-semibold transition cursor-pointer ${
+                mode === 'login' ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
+              }`}
+            >
+              ورود مدیر / نماینده
+            </button>
+          </div>
+        )}
 
         {systemStatus?.needsSuperAdminSetup && mode !== 'setup_admin' && (
           <div className="p-3.5 rounded-xl bg-violet-500/10 border border-violet-500/30 flex items-center justify-between gap-3 text-xs">
-            <span className="text-violet-700 dark:text-violet-300">
-              مدیر اصلی سیستم هنوز ایجاد نشده است.
-            </span>
+            <span className="text-violet-700 dark:text-violet-300">مدیر اصلی سیستم هنوز ایجاد نشده است.</span>
             <button
               type="button"
               onClick={() => setMode('setup_admin')}
@@ -247,13 +229,95 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
         {notice && (
           <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-600 dark:text-emerald-300 space-y-1">
             <div>{notice}</div>
-            {previewOtp && (
-              <div className="font-data font-bold text-sm">کد ورود تولیدشده: {previewOtp}</div>
-            )}
+            {previewOtp && <div className="font-data font-bold text-sm">کد ورود تولیدشده: {previewOtp}</div>}
           </div>
         )}
 
-        {/* Password Login */}
+        {/* Mobile-Only OTP Login (Auto-creates account for new mobiles, logs into existing) */}
+        {mode === 'otp' && (
+          <form onSubmit={otpSent ? handleOtpVerify : handleOtpRequest} className="space-y-4">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="text-xs text-slate-500 dark:text-slate-400">شماره تلفن همراه</label>
+                {otpSent && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOtpSent(false);
+                      setOtpCode('');
+                      setPreviewOtp('');
+                      setNotice('');
+                    }}
+                    className="text-[11px] font-semibold text-[var(--tikama-primary)] cursor-pointer"
+                  >
+                    تغییر شماره
+                  </button>
+                )}
+              </div>
+              <input
+                required
+                dir="ltr"
+                type="tel"
+                inputMode="numeric"
+                value={otpMobile}
+                onChange={(e) => setOtpMobile(e.target.value)}
+                placeholder="09123456789"
+                disabled={otpSent}
+                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm font-data text-slate-900 dark:text-white disabled:opacity-60"
+              />
+            </div>
+
+            {otpSent && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-xs text-slate-500 dark:text-slate-400">کد تأیید ۶ رقمی پیامک‌شده</label>
+                  <input
+                    required
+                    dir="ltr"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value)}
+                    placeholder="123456"
+                    className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm font-data tracking-widest text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-xs text-slate-500 dark:text-slate-400">نام (برای کاربران جدید)</label>
+                    <input
+                      value={otpFirstName}
+                      onChange={(e) => setOtpFirstName(e.target.value)}
+                      placeholder="اختیاری برای اعضای فعلی"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs text-slate-500 dark:text-slate-400">نام خانوادگی (کاربران جدید)</label>
+                    <input
+                      value={otpLastName}
+                      onChange={(e) => setOtpLastName(e.target.value)}
+                      placeholder="اختیاری برای اعضای فعلی"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            <button
+              type="submit"
+              disabled={busy}
+              style={{ backgroundColor: 'var(--tikama-button)' }}
+              className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition cursor-pointer inline-flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              <Smartphone className="w-4 h-4" />
+              <span>{busy ? 'لطفاً صبر کنید...' : otpSent ? 'تأیید کد و ورود به حساب' : 'دریافت کد یک‌بارمصرف'}</span>
+            </button>
+          </form>
+        )}
+
+        {/* Staff / Admin Password Login */}
         {mode === 'login' && (
           <form onSubmit={handleLogin} className="space-y-4">
             <div className="space-y-1">
@@ -285,117 +349,7 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
               className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition cursor-pointer inline-flex items-center justify-center gap-2"
             >
               <KeyRound className="w-4 h-4" />
-              <span>{busy ? 'در حال بررسی...' : 'ورود به حساب کاربری'}</span>
-            </button>
-          </form>
-        )}
-
-        {/* Mobile OTP Login */}
-        {mode === 'otp' && (
-          <form onSubmit={otpSent ? handleOtpVerify : handleOtpRequest} className="space-y-4">
-            <div className="space-y-1">
-              <label className="text-xs text-slate-500 dark:text-slate-400">شماره موبایل</label>
-              <input
-                required
-                dir="ltr"
-                value={otpMobile}
-                onChange={(e) => setOtpMobile(e.target.value)}
-                placeholder="09123456789"
-                disabled={otpSent}
-                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm font-data text-slate-900 dark:text-white"
-              />
-            </div>
-            {otpSent && (
-              <>
-                <div className="space-y-1">
-                  <label className="text-xs text-slate-500 dark:text-slate-400">کد ۶ رقمی پیامک‌شده</label>
-                  <input
-                    required
-                    dir="ltr"
-                    value={otpCode}
-                    onChange={(e) => setOtpCode(e.target.value)}
-                    placeholder="123456"
-                    className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm font-data tracking-widest text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs text-slate-500 dark:text-slate-400">نام و نام خانوادگی (برای کاربران جدید)</label>
-                  <input
-                    value={otpName}
-                    onChange={(e) => setOtpName(e.target.value)}
-                    placeholder="اختیاری برای اعضای فعلی"
-                    className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-              </>
-            )}
-            <button
-              type="submit"
-              disabled={busy}
-              style={{ backgroundColor: 'var(--tikama-button)' }}
-              className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition cursor-pointer inline-flex items-center justify-center gap-2"
-            >
-              <Smartphone className="w-4 h-4" />
-              <span>{otpSent ? 'تأیید کد و ورود' : 'ارسال کد یک‌بارمصرف'}</span>
-            </button>
-          </form>
-        )}
-
-        {/* Customer Registration */}
-        {mode === 'register' && (
-          <form onSubmit={handleRegister} className="space-y-3.5">
-            <div className="space-y-1">
-              <label className="text-xs text-slate-500 dark:text-slate-400">نام و نام خانوادگی</label>
-              <input
-                required
-                value={regName}
-                onChange={(e) => setRegName(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs text-slate-500 dark:text-slate-400">شماره موبایل</label>
-                <input
-                  required
-                  dir="ltr"
-                  value={regMobile}
-                  onChange={(e) => setRegMobile(e.target.value)}
-                  placeholder="09123456789"
-                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm font-data text-slate-900 dark:text-white"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-slate-500 dark:text-slate-400">ایمیل (اختیاری)</label>
-                <input
-                  type="email"
-                  dir="ltr"
-                  value={regEmail}
-                  onChange={(e) => setRegEmail(e.target.value)}
-                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
-                />
-              </div>
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs text-slate-500 dark:text-slate-400">رمز عبور (حداقل ۶ کاراکتر)</label>
-              <input
-                required
-                minLength={6}
-                type="password"
-                dir="ltr"
-                value={regPassword}
-                onChange={(e) => setRegPassword(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={busy}
-              style={{ backgroundColor: 'var(--tikama-button)' }}
-              className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition cursor-pointer inline-flex items-center justify-center gap-2"
-            >
-              <UserPlus className="w-4 h-4" />
-              <span>ایجاد حساب کاربری</span>
+              <span>{busy ? 'در حال بررسی...' : 'ورود به پنل مدیریت / نماینده'}</span>
             </button>
           </form>
         )}

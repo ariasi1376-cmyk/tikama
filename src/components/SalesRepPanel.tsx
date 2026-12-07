@@ -1,126 +1,300 @@
 import {
   AlertCircle,
-  ArrowUpLeft,
+  BarChart3,
   CheckCircle2,
-  Gift,
+  ClipboardList,
+  Download,
   Lock,
-  Printer,
-  ShieldCheck,
+  MapPin,
+  Maximize2,
+  Navigation,
+  QrCode,
+  RefreshCw,
+  Search,
+  ShieldAlert,
   Ticket,
-  Unlock,
-  Wallet,
+  Timer,
+  Trash2,
+  UserCheck,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
-import { apiRequest, formatJalaliFromIso, formatNumberFa, formatToman, statusLabelFa } from '../lib/api';
-import type { EventItem, EventSession, HallSeat, IssuedTicket, SeatColors, SeatLockRecord } from '../types/tikama';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  apiRequest,
+  downloadAuthPdf,
+  formatNumberFa,
+  formatToman,
+  getRepAllowedSections,
+  hasSellerSectionAccess,
+  resolveSafeNeshanUrl,
+  toPersianDigits,
+} from '../lib/api';
+import type {
+  AuthUser,
+  EventItem,
+  EventSession,
+  HallMapAisle,
+  HallSeat,
+  RepIssuedTicket,
+  RepOnlineReportResponse,
+  SeatColors,
+  SellerPanelSection,
+} from '../types/tikama';
+import { EntryScannerView } from './EntryScannerView';
 
 interface SalesRepPanelProps {
-  onOpenEvent: (ev: EventItem) => void;
+  user: AuthUser;
+  activeSubRoute: SellerPanelSection | null;
   seatColors?: SeatColors;
-  maxRepLockMinutes?: number;
+  onNavigateSection: (sec: SellerPanelSection) => void;
 }
 
 const DEFAULT_COLORS: SeatColors = {
   available: '#10B981',
   sold: '#EF4444',
   guest: '#8B5CF6',
-  locked: '#F97316',
-  held: '#EAB308',
+  permanent_locked: '#09090B',
 };
 
+const SECTION_META: {
+  id: SellerPanelSection;
+  label: string;
+  shortLabel: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'issue', label: 'صدور بلیت', shortLabel: 'صدور بلیت', icon: Ticket },
+  { id: 'tickets', label: 'بلیت‌های صادرشده', shortLabel: 'بلیت‌ها', icon: ClipboardList },
+  { id: 'online_report', label: 'گزارش فروش اینترنتی', shortLabel: 'فروش آنلاین', icon: BarChart3 },
+  { id: 'check_in', label: 'چک بلیت', shortLabel: 'چک بلیت', icon: QrCode },
+];
+
+function normalizeIranMobileClient(raw: string): string {
+  const ascii = String(raw || '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\s\-()]/g, '');
+  let n = ascii;
+  if (n.startsWith('+98')) n = '0' + n.slice(3);
+  else if (n.startsWith('0098')) n = '0' + n.slice(4);
+  else if (n.startsWith('98') && n.length === 12) n = '0' + n.slice(2);
+  else if (n.startsWith('9') && n.length === 10) n = '0' + n;
+  return /^09\d{9}$/.test(n) ? n : '';
+}
+
 export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
-  onOpenEvent,
+  user,
+  activeSubRoute,
   seatColors = DEFAULT_COLORS,
-  maxRepLockMinutes = 120,
+  onNavigateSection,
 }) => {
-  const [tab, setTab] = useState<'overview' | 'guest' | 'locks'>('overview');
-  const [data, setData] = useState<any>(null);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const allowedSections = useMemo(() => getRepAllowedSections(user), [user]);
+  const currentSection: SellerPanelSection | null = activeSubRoute || allowedSections[0] || null;
+  const isSectionPermitted = currentSection ? hasSellerSectionAccess(user, currentSection) : false;
 
-  // Guest ticket & seat locking workspace state
-  const [selectedEventId, setSelectedEventId] = useState<number>(0);
-  const [selectedSessionId, setSelectedSessionId] = useState<number>(0);
+  const [events, setEvents] = useState<EventItem[]>([]);
+  const [reportEvents, setReportEvents] = useState<EventItem[]>([]);
+  const [repCode, setRepCode] = useState<string>(user.rep_code || '');
+  const [loadingEvents, setLoadingEvents] = useState(true);
+  const [bannerMsg, setBannerMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Section 1: Issue Ticket State
+  const [issueEventId, setIssueEventId] = useState<number>(0);
+  const [issueSessionId, setIssueSessionId] = useState<number>(0);
   const [seats, setSeats] = useState<HallSeat[]>([]);
+  const [aisles, setAisles] = useState<HallMapAisle[]>([]);
+  const [hallMeta, setHallMeta] = useState<{ stage_label: string; canvas_width: number; canvas_height: number }>({
+    stage_label: 'صحنه اجرا / STAGE',
+    canvas_width: 960,
+    canvas_height: 620,
+  });
   const [hasSeatMap, setHasSeatMap] = useState(true);
+  const [seatsLoading, setSeatsLoading] = useState(false);
   const [selectedSeatIds, setSelectedSeatIds] = useState<number[]>([]);
-  const [guestQty, setGuestQty] = useState(1);
-  const [guestName, setGuestName] = useState('');
-  const [guestMobile, setGuestMobile] = useState('');
-  const [lockDuration, setLockDuration] = useState(Math.min(30, maxRepLockMinutes));
-  const [lockNote, setLockNote] = useState('');
-  const [myGuestTickets, setMyGuestTickets] = useState<IssuedTicket[]>([]);
-  const [myLocks, setMyLocks] = useState<SeatLockRecord[]>([]);
-  const [justIssuedGuests, setJustIssuedGuests] = useState<IssuedTicket[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [capacityQty, setCapacityQty] = useState<number>(1);
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [issuingBusy, setIssuingBusy] = useState(false);
+  const [justIssued, setJustIssued] = useState<RepIssuedTicket[]>([]);
 
-  const loadDashboard = async () => {
-    setLoading(true);
+  // Seat Map Pan & Zoom
+  const [mapZoom, setMapZoom] = useState<number>(1);
+  const mapViewportRef = useRef<HTMLDivElement | null>(null);
+  const panStateRef = useRef<{ active: boolean; startX: number; startY: number; scrollLeft: number; scrollTop: number }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    scrollLeft: 0,
+    scrollTop: 0,
+  });
+
+  // Section 2: Issued Tickets List State
+  const [ticketsEventId, setTicketsEventId] = useState<string>('');
+  const [ticketsSessionId, setTicketsSessionId] = useState<string>('');
+  const [ticketsSearch, setTicketsSearch] = useState<string>('');
+  const [issuedTickets, setIssuedTickets] = useState<RepIssuedTicket[]>([]);
+  const [totalInSession, setTotalInSession] = useState<number>(0);
+  const [ticketsLoading, setTicketsLoading] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<RepIssuedTicket | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  // Section 3: Online Sales Report State
+  const [repReportEventId, setRepReportEventId] = useState<string>('');
+  const [repReportSessionId, setRepReportSessionId] = useState<string>('');
+  const [repFromDate, setRepFromDate] = useState<string>('');
+  const [repToDate, setRepToDate] = useState<string>('');
+  const [repReportMode, setRepReportMode] = useState<'overall' | 'session'>('overall');
+  const [onlineReport, setOnlineReport] = useState<RepOnlineReportResponse | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+
+  const loadRepEvents = useCallback(async () => {
+    setLoadingEvents(true);
     try {
-      const res = await apiRequest<any>('/api/rep/dashboard');
-      setData(res);
-      if (res.events?.[0] && !selectedEventId) {
-        setSelectedEventId(res.events[0].id);
-        if (res.events[0].sessions?.[0]) {
-          setSelectedSessionId(res.events[0].sessions[0].id);
+      const res = await apiRequest<{
+        repCode: string | null;
+        allowedSections: SellerPanelSection[];
+        events: EventItem[];
+        reportEvents: EventItem[];
+      }>('/api/rep/events');
+      setRepCode(res.repCode || user.rep_code || '');
+      const activeList = res.events || [];
+      const allRepList = res.reportEvents || activeList;
+      setEvents(activeList);
+      setReportEvents(allRepList);
+
+      if (activeList[0] && !issueEventId) {
+        setIssueEventId(activeList[0].id);
+        if (activeList[0].sessions?.[0]) {
+          setIssueSessionId(activeList[0].sessions[0].id);
+        }
+      }
+      if (allRepList[0] && !ticketsEventId) {
+        setTicketsEventId(String(allRepList[0].id));
+        if (allRepList[0].sessions?.[0]) {
+          setTicketsSessionId(String(allRepList[0].sessions[0].id));
         }
       }
     } catch (err: any) {
-      setError(err.message);
+      setBannerMsg({ type: 'err', text: err?.message || 'خطا در دریافت لیست رویدادها' });
     } finally {
-      setLoading(false);
+      setLoadingEvents(false);
     }
-  };
-
-  const loadSeats = async (sid: number) => {
-    if (!sid) return;
-    setSelectedSeatIds([]);
-    try {
-      const res = await apiRequest<{ seats: HallSeat[]; hasSeatMap: boolean }>(`/api/sessions/${sid}/seats`);
-      setSeats(res.seats || []);
-      setHasSeatMap(Boolean(res.hasSeatMap));
-    } catch (err: any) {
-      setActionMsg({ type: 'err', text: err.message });
-    }
-  };
-
-  const loadGuestTickets = async () => {
-    try {
-      const res = await apiRequest<{ tickets: IssuedTicket[] }>('/api/rep/guest-tickets');
-      setMyGuestTickets(res.tickets || []);
-    } catch {
-      // ignore if permission not granted
-    }
-  };
-
-  const loadLocks = async () => {
-    try {
-      const res = await apiRequest<{ locks: SeatLockRecord[] }>('/api/rep/seat-locks');
-      setMyLocks(res.locks || []);
-    } catch {
-      // ignore
-    }
-  };
+  }, [issueEventId, ticketsEventId, user.rep_code]);
 
   useEffect(() => {
-    loadDashboard();
+    loadRepEvents();
+  }, [loadRepEvents]);
+
+  const loadSessionSeats = useCallback(async (sid: number) => {
+    if (!sid) return;
+    setSeatsLoading(true);
+    setSelectedSeatIds([]);
+    try {
+      const res = await apiRequest<{
+        seats: HallSeat[];
+        hasSeatMap: boolean;
+        aisles?: HallMapAisle[];
+        hallMapLayout?: { stage_label?: string; canvas_width?: number; canvas_height?: number };
+      }>(`/api/sessions/${sid}/seats`);
+      setSeats(res.seats || []);
+      setHasSeatMap(Boolean(res.hasSeatMap));
+      setAisles(Array.isArray(res.aisles) ? res.aisles : []);
+      if (res.hallMapLayout) {
+        setHallMeta({
+          stage_label: res.hallMapLayout.stage_label || 'صحنه اجرا / STAGE',
+          canvas_width: Number(res.hallMapLayout.canvas_width || 960),
+          canvas_height: Number(res.hallMapLayout.canvas_height || 620),
+        });
+      }
+    } catch (err: any) {
+      setBannerMsg({ type: 'err', text: err?.message || 'خطا در بارگذاری نقشه صندلی‌ها' });
+    } finally {
+      setSeatsLoading(false);
+    }
   }, []);
 
   useEffect(() => {
-    if (tab === 'guest') loadGuestTickets();
-    if (tab === 'locks') loadLocks();
-    if ((tab === 'guest' || tab === 'locks') && selectedSessionId) {
-      loadSeats(selectedSessionId);
+    if (currentSection === 'issue' && isSectionPermitted && issueSessionId) {
+      loadSessionSeats(issueSessionId);
     }
-  }, [tab, selectedSessionId]);
+  }, [currentSection, isSectionPermitted, issueSessionId, loadSessionSeats]);
 
-  const activeEvent: EventItem | null = useMemo(
-    () => (data?.events || []).find((e: EventItem) => e.id === selectedEventId) || null,
-    [data, selectedEventId]
+  const loadIssuedTickets = useCallback(async () => {
+    if (currentSection !== 'tickets' || !isSectionPermitted) return;
+    setTicketsLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (ticketsEventId) qs.set('eventId', ticketsEventId);
+      if (ticketsSessionId) qs.set('sessionId', ticketsSessionId);
+      if (ticketsSearch.trim()) qs.set('search', ticketsSearch.trim());
+      const res = await apiRequest<{ tickets: RepIssuedTicket[]; totalInSession: number }>(
+        `/api/rep/tickets?${qs.toString()}`
+      );
+      setIssuedTickets(res.tickets || []);
+      setTotalInSession(Number(res.totalInSession || 0));
+    } catch (err: any) {
+      setBannerMsg({ type: 'err', text: err?.message || 'خطا در دریافت لیست بلیت‌ها' });
+    } finally {
+      setTicketsLoading(false);
+    }
+  }, [currentSection, isSectionPermitted, ticketsEventId, ticketsSessionId, ticketsSearch]);
+
+  useEffect(() => {
+    loadIssuedTickets();
+  }, [loadIssuedTickets]);
+
+  const loadOnlineReport = useCallback(async () => {
+    if (currentSection !== 'online_report' || !isSectionPermitted) return;
+    setReportLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      qs.set('mode', repReportMode);
+      if (repReportEventId) qs.set('eventId', repReportEventId);
+      if (repReportSessionId) qs.set('sessionId', repReportSessionId);
+      if (repFromDate) qs.set('fromDate', repFromDate);
+      if (repToDate) qs.set('toDate', repToDate);
+      const res = await apiRequest<RepOnlineReportResponse>(`/api/rep/online-report?${qs.toString()}`);
+      setOnlineReport(res);
+    } catch (err: any) {
+      setBannerMsg({ type: 'err', text: err?.message || 'خطا در دریافت گزارش فروش اینترنتی' });
+    } finally {
+      setReportLoading(false);
+    }
+  }, [currentSection, isSectionPermitted, repReportMode, repReportEventId, repReportSessionId, repFromDate, repToDate]);
+
+  useEffect(() => {
+    loadOnlineReport();
+  }, [loadOnlineReport]);
+
+  const activeIssueEvent = useMemo(
+    () => events.find((e) => e.id === issueEventId) || null,
+    [events, issueEventId]
+  );
+  const activeIssueSessions: EventSession[] = activeIssueEvent?.sessions || [];
+  const activeIssueSession = useMemo(
+    () => activeIssueSessions.find((s) => s.id === issueSessionId) || null,
+    [activeIssueSessions, issueSessionId]
   );
 
-  const activeSessions: EventSession[] = activeEvent?.sessions || [];
+  const selectedTicketEvent = useMemo(
+    () => reportEvents.find((e) => String(e.id) === ticketsEventId) || null,
+    [reportEvents, ticketsEventId]
+  );
+  const ticketSessions = selectedTicketEvent?.sessions || [];
+
+  const selectedReportEvent = useMemo(
+    () => reportEvents.find((e) => String(e.id) === repReportEventId) || null,
+    [reportEvents, repReportEventId]
+  );
+  const reportSessions = selectedReportEvent?.sessions || [];
+
+  const hasCoordinateMap = useMemo(
+    () => seats.some((s) => Number(s.pos_x || 0) > 0 || Number(s.pos_y || 0) > 0),
+    [seats]
+  );
 
   const seatsByRow = useMemo(() => {
     const map = new Map<string, HallSeat[]>();
@@ -132,613 +306,1386 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     return Array.from(map.entries());
   }, [seats]);
 
-  const handleEventChange = (evId: number) => {
-    setSelectedEventId(evId);
-    const ev = (data?.events || []).find((x: EventItem) => x.id === evId);
-    const firstSid = ev?.sessions?.[0]?.id || 0;
-    setSelectedSessionId(firstSid);
+  const rowAnchorMap = useMemo(() => {
+    const m = new Map<string, { label: string; x: number; y: number }>();
+    seats.forEach((s) => {
+      const key = s.row_id || s.row_label;
+      const sx = Number(s.pos_x || 0);
+      const sy = Number(s.pos_y || 0);
+      const cur = m.get(key);
+      if (!cur || sx < cur.x) {
+        m.set(key, { label: s.row_label, x: sx, y: sy });
+      }
+    });
+    return Array.from(m.entries()).map(([key, v]) => ({ key, ...v }));
+  }, [seats]);
+
+  const selectedSeatsList = useMemo(
+    () => seats.filter((s) => selectedSeatIds.includes(s.id)),
+    [seats, selectedSeatIds]
+  );
+
+  const fitMapToViewport = () => {
+    const vp = mapViewportRef.current;
+    if (!vp) {
+      setMapZoom(1);
+      return;
+    }
+    const availW = Math.max(260, vp.clientWidth - 28);
+    const scale = Math.min(1.05, Math.max(0.38, availW / hallMeta.canvas_width));
+    setMapZoom(Number(scale.toFixed(2)));
   };
 
   const toggleSeatSelection = (seat: HallSeat) => {
     const st = seat.display_status || seat.status;
-    // For guest issuance, allow selecting available OR my own locked seats; for locking, only available
-    const selectable = st === 'available' || (tab === 'guest' && st === 'locked' && seat.is_mine);
-    if (!selectable) return;
-    setSelectedSeatIds((prev) => (prev.includes(seat.id) ? prev.filter((id) => id !== seat.id) : [...prev, seat.id]));
+    if (st === 'permanent_locked' || st !== 'available') return;
+    setSelectedSeatIds((prev) => {
+      if (prev.includes(seat.id)) return prev.filter((id) => id !== seat.id);
+      if (prev.length >= 20) {
+        setBannerMsg({ type: 'err', text: 'در هر مرحله حداکثر ۲۰ صندلی قابل انتخاب است.' });
+        return prev;
+      }
+      return [...prev, seat.id];
+    });
   };
 
-  const handleIssueGuestTickets = async (e: React.FormEvent) => {
+  const handleOpenConfirm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedSessionId) return;
-    setBusy(true);
-    setActionMsg(null);
+    setBannerMsg(null);
+    if (!issueSessionId) {
+      setBannerMsg({ type: 'err', text: 'لطفاً ابتدا رویداد و سانس را انتخاب کنید.' });
+      return;
+    }
+    if (hasSeatMap && selectedSeatIds.length === 0) {
+      setBannerMsg({ type: 'err', text: 'لطفاً حداقل یک صندلی آزاد روی نقشه انتخاب کنید.' });
+      return;
+    }
+    if (!firstName.trim() || !lastName.trim()) {
+      setBannerMsg({ type: 'err', text: 'نام و نام خانوادگی خریدار هر دو الزامی هستند.' });
+      return;
+    }
+    const normMob = normalizeIranMobileClient(mobile);
+    if (!normMob) {
+      setBannerMsg({ type: 'err', text: 'شماره تماس باید یک شماره موبایل معتبر ایران (۱۱ رقم با ۰۹) باشد.' });
+      return;
+    }
+    setConfirmOpen(true);
+  };
+
+  const handleConfirmIssue = async () => {
+    const normMob = normalizeIranMobileClient(mobile);
+    if (!issueSessionId || !normMob) return;
+    setIssuingBusy(true);
+    setBannerMsg(null);
     try {
-      const res = await apiRequest<{ tickets: IssuedTicket[] }>('/api/rep/guest-tickets', {
+      const res = await apiRequest<{ ok: boolean; tickets: RepIssuedTicket[] }>('/api/rep/tickets', {
         method: 'POST',
         body: JSON.stringify({
-          sessionId: selectedSessionId,
+          sessionId: issueSessionId,
           seatIds: hasSeatMap ? selectedSeatIds : undefined,
-          quantity: hasSeatMap ? undefined : guestQty,
-          guestName: guestName.trim() || 'مهمان ویژه',
-          guestMobile: guestMobile.trim(),
+          quantity: hasSeatMap ? undefined : capacityQty,
+          buyerFirstName: firstName.trim(),
+          buyerLastName: lastName.trim(),
+          buyerMobile: normMob,
         }),
       });
-      setJustIssuedGuests(res.tickets || []);
-      setActionMsg({ type: 'ok', text: `${formatNumberFa(res.tickets.length)} بلیت مهمان با QR معتبر صادر و در دیتابیس ثبت شد.` });
-      setGuestName('');
-      setGuestMobile('');
+      setConfirmOpen(false);
+      setJustIssued(res.tickets || []);
       setSelectedSeatIds([]);
-      await Promise.all([loadSeats(selectedSessionId), loadGuestTickets(), loadDashboard()]);
-    } catch (err: any) {
-      setActionMsg({ type: 'err', text: err.message });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleLockSeats = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedSessionId || selectedSeatIds.length === 0) return;
-    setBusy(true);
-    setActionMsg(null);
-    try {
-      await apiRequest('/api/rep/seat-locks', {
-        method: 'POST',
-        body: JSON.stringify({
-          sessionId: selectedSessionId,
-          seatIds: selectedSeatIds,
-          durationMinutes: lockDuration,
-          note: lockNote.trim(),
-        }),
-      });
-      setActionMsg({
+      setFirstName('');
+      setLastName('');
+      setMobile('');
+      setBannerMsg({
         type: 'ok',
-        text: `${formatNumberFa(selectedSeatIds.length)} صندلی به مدت ${formatNumberFa(lockDuration)} دقیقه بدون صدور بلیت قفل شد.`,
+        text: `${formatNumberFa(res.tickets?.length || 0)} بلیت با موفقیت صادر و صندلی‌ها با QR معتبر ثبت شدند.`,
       });
-      setLockNote('');
-      setSelectedSeatIds([]);
-      await Promise.all([loadSeats(selectedSessionId), loadLocks(), loadDashboard()]);
+      await loadSessionSeats(issueSessionId);
+      await loadRepEvents();
     } catch (err: any) {
-      setActionMsg({ type: 'err', text: err.message });
+      setConfirmOpen(false);
+      setBannerMsg({ type: 'err', text: err?.message || 'خطا در صدور بلیت' });
+      await loadSessionSeats(issueSessionId);
     } finally {
-      setBusy(false);
+      setIssuingBusy(false);
     }
   };
 
-  const handleReleaseMyLock = async (lockId: number) => {
-    setActionMsg(null);
+  const handleConfirmDeleteTicket = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    setBannerMsg(null);
     try {
-      await apiRequest(`/api/rep/seat-locks/${lockId}/release`, { method: 'POST' });
-      setActionMsg({ type: 'ok', text: 'قفل صندلی با موفقیت آزاد شد و صندلی مجدداً در دسترس قرار گرفت.' });
-      await Promise.all([loadSeats(selectedSessionId), loadLocks(), loadDashboard()]);
+      await apiRequest(`/api/rep/tickets/${deleteTarget.id}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ reason: 'حذف توسط نماینده فروش' }),
+      });
+      setDeleteTarget(null);
+      setBannerMsg({ type: 'ok', text: 'بلیت با موفقیت حذف شد و صندلی به وضعیت آزاد بازگشت.' });
+      await loadIssuedTickets();
+      if (issueSessionId) await loadSessionSeats(issueSessionId);
     } catch (err: any) {
-      setActionMsg({ type: 'err', text: err.message });
+      setDeleteTarget(null);
+      setBannerMsg({ type: 'err', text: err?.message || 'خطا در حذف بلیت' });
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
-  if (loading && !data) {
+  // Panning handlers for desktop pointer
+  const handleMapPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    const vp = mapViewportRef.current;
+    if (!vp) return;
+    panStateRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: vp.scrollLeft,
+      scrollTop: vp.scrollTop,
+    };
+  };
+
+  const handleMapPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const p = panStateRef.current;
+    const vp = mapViewportRef.current;
+    if (!p.active || !vp) return;
+    vp.scrollLeft = p.scrollLeft - (e.clientX - p.startX);
+    vp.scrollTop = p.scrollTop - (e.clientY - p.startY);
+  };
+
+  const handleMapPointerUp = () => {
+    panStateRef.current.active = false;
+  };
+
+  if (allowedSections.length === 0) {
     return (
-      <div className="mx-auto max-w-[1360px] px-6 py-12">
-        <div className="h-48 rounded-2xl bg-slate-200 dark:bg-white/5 animate-pulse" />
-      </div>
-    );
-  }
-
-  if (error || !data) {
-    return (
-      <div className="mx-auto max-w-xl px-6 py-16 text-center space-y-3">
-        <p className="text-sm text-rose-500">{error || 'اطلاعات نماینده یافت نشد.'}</p>
-      </div>
-    );
-  }
-
-  const renderInteractiveSeatMap = () => (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-center gap-4 text-[11px] text-slate-600 dark:text-slate-300">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-3.5 h-3.5 rounded" style={{ backgroundColor: seatColors.available }} /> آزاد
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-3.5 h-3.5 rounded bg-[var(--tikama-primary)]" /> انتخاب‌شده
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-3.5 h-3.5 rounded" style={{ backgroundColor: seatColors.guest }} /> مهمان شما
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-3.5 h-3.5 rounded" style={{ backgroundColor: seatColors.locked }} /> قفل شما
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="w-3.5 h-3.5 rounded" style={{ backgroundColor: seatColors.sold }} /> اشغال‌شده / فروخته‌شده
-        </span>
-      </div>
-
-      <div className="mx-auto max-w-md py-2 text-center rounded-b-2xl border-b-2 border-[var(--tikama-primary)] bg-slate-100 dark:bg-[#090B14] text-xs font-bold text-slate-600 dark:text-slate-300">
-        صحنه اجرا / STAGE
-      </div>
-
-      <div className="overflow-x-auto pb-2">
-        <div className="min-w-[500px] space-y-2">
-          {seatsByRow.map(([rowLabel, rowSeats]) => (
-            <div key={rowLabel} className="flex items-center justify-center gap-2">
-              <span className="w-16 text-left text-[11px] font-bold text-slate-500">ردیف {rowLabel}</span>
-              <div className="flex items-center gap-1.5">
-                {rowSeats.map((seat) => {
-                  const st = seat.display_status || seat.status;
-                  const isSel = selectedSeatIds.includes(seat.id);
-                  const selectable = st === 'available' || (tab === 'guest' && st === 'locked' && seat.is_mine);
-                  let bg = seatColors.available;
-                  if (isSel) bg = 'var(--tikama-primary)';
-                  else if (st === 'guest') bg = seatColors.guest;
-                  else if (st === 'locked') bg = seatColors.locked;
-                  else if (st === 'held') bg = seatColors.held;
-                  else if (st === 'sold' || st === 'blocked') bg = seatColors.sold;
-
-                  const tooltip =
-                    st === 'guest' && seat.guest_buyer_name
-                      ? `${seat.seat_code} | بلیت مهمان شما: ${seat.guest_buyer_name}`
-                      : st === 'locked' && seat.is_mine
-                        ? `${seat.seat_code} | قفل‌شده توسط شما (${seat.lock_note || 'بدون توضیح'})`
-                        : `${seat.seat_code} | ${seat.section_name}`;
-
-                  return (
-                    <button
-                      key={seat.id}
-                      type="button"
-                      disabled={!selectable}
-                      onClick={() => toggleSeatSelection(seat)}
-                      title={tooltip}
-                      style={{ backgroundColor: bg }}
-                      className={`w-8 h-8 rounded-lg text-[11px] font-data font-bold text-white transition ${
-                        isSel ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white scale-105' : ''
-                      } ${selectable ? 'cursor-pointer hover:opacity-90' : 'opacity-65 cursor-not-allowed'}`}
-                    >
-                      {seat.seat_number}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-
-  return (
-    <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-10 space-y-8">
-      <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-slate-200 dark:border-white/10">
-        <div>
-          <h1 className="text-2xl font-black text-slate-900 dark:text-white">پنل نماینده فروش تیکاما</h1>
-          <p className="text-xs text-slate-500 mt-1 font-data">
-            کد نمایندگی: {data.repCode} · دسترسی‌های مجاز (RBAC): {formatNumberFa(data.permissions?.length)}
+      <div className="mx-auto max-w-lg px-4 py-20 text-center">
+        <div className="rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-8 space-y-4">
+          <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center">
+            <ShieldAlert className="w-7 h-7" />
+          </div>
+          <h2 className="text-lg font-black text-[#0E1320] dark:text-white">دسترسی غیرمجاز (۴۰۳)</h2>
+          <p className="text-xs leading-relaxed text-[#5A6478] dark:text-[#8F99AD]">
+            هنوز هیچ مجوزی برای بخش‌های پنل نماینده به حساب شما اختصاص داده نشده است. با مدیر سیستم تماس بگیرید.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {[
-            { id: 'overview' as const, label: 'داشبورد و فروش', icon: Ticket },
-            { id: 'guest' as const, label: 'صدور بلیت مهمان', icon: Gift },
-            { id: 'locks' as const, label: 'قفل صندلی بدون بلیت', icon: Lock },
-          ].map((t) => {
-            const Icon = t.icon;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => {
-                  setTab(t.id);
-                  setActionMsg(null);
-                  setSelectedSeatIds([]);
-                }}
-                className={`inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl font-bold transition cursor-pointer ${
-                  tab === t.id
-                    ? 'bg-[var(--tikama-primary)] text-white shadow'
-                    : 'bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
       </div>
+    );
+  }
 
-      {actionMsg && (
-        <div
-          className={`flex items-center gap-2 p-3.5 rounded-xl text-xs font-semibold ${
-            actionMsg.type === 'ok'
-              ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-              : 'bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300'
-          }`}
-        >
-          {actionMsg.type === 'ok' ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
-          <span>{actionMsg.text}</span>
-        </div>
-      )}
-
-      {/* TAB 1: OVERVIEW */}
-      {tab === 'overview' && (
-        <div className="space-y-8">
-          <div className="grid grid-cols-2 lg:grid-cols-6 gap-4">
-            <div className="p-4 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-1">
-              <div className="text-[11px] text-slate-500">فروش امروز</div>
-              <div className="text-base font-black text-slate-900 dark:text-white font-data">{formatToman(data.stats?.today_sales)}</div>
-            </div>
-            <div className="p-4 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-1">
-              <div className="text-[11px] text-slate-500">فروش ماهانه</div>
-              <div className="text-base font-black text-slate-900 dark:text-white font-data">{formatToman(data.stats?.monthly_sales)}</div>
-            </div>
-            <div className="p-4 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-1">
-              <div className="text-[11px] text-slate-500">مجموع فروش / بلیت</div>
-              <div className="text-base font-black text-slate-900 dark:text-white font-data">
-                {formatToman(data.stats?.total_sales)} ({formatNumberFa(data.stats?.total_tickets)})
-              </div>
-            </div>
-            <div className="p-4 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-1">
-              <div className="text-[11px] text-slate-500">بلیت مهمان صادرشده</div>
-              <div className="text-base font-black text-violet-500 font-data">{formatNumberFa(data.stats?.guest_tickets || 0)}</div>
-            </div>
-            <div className="p-4 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-1">
-              <div className="text-[11px] text-slate-500">قفل صندلی فعال</div>
-              <div className="text-base font-black text-orange-500 font-data">{formatNumberFa(data.stats?.active_locks || 0)}</div>
-            </div>
-            <div className="p-4 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-1">
-              <div className="text-[11px] text-slate-500">پورسانت تسویه‌نشده</div>
-              <div className="text-base font-black text-amber-500 font-data">
-                {data.commStats ? formatToman(data.commStats.unsettled_amount) : 'عدم دسترسی'}
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-4">
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">رویدادهای مجاز برای فروش بلیت</h2>
-            {data.events.length === 0 ? (
-              <p className="text-xs text-slate-500 p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10">
-                هیچ رویدادی به سطح دسترسی شما اختصاص داده نشده است.
-              </p>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                {data.events.map((ev: EventItem) => (
-                  <div
-                    key={ev.id}
-                    onClick={() => onOpenEvent(ev)}
-                    className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 hover:border-[var(--tikama-primary)] transition cursor-pointer flex flex-col justify-between gap-4"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="text-xs text-slate-500">{ev.category_name} · {ev.city}</div>
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">{ev.title}</h3>
-                      <div className="text-xs text-slate-400 font-data">{ev.jalali_date_label}</div>
-                    </div>
-                    <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-white/10 text-xs">
-                      <span className="font-bold font-data">{formatToman(ev.base_price_toman)}</span>
-                      <span className="inline-flex items-center gap-1 font-semibold text-[var(--tikama-primary)]">
-                        <span>فروش بلیت</span>
-                        <ArrowUpLeft className="w-3.5 h-3.5" />
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
+  return (
+    <div className="mx-auto max-w-[1380px] px-4 sm:px-6 lg:px-10 pt-6 pb-24 lg:pb-12">
+      <div className="flex flex-col lg:flex-row gap-6 items-start">
+        {/* Desktop Sidebar */}
+        <aside className="hidden lg:flex flex-col w-64 shrink-0 sticky top-20 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 p-4 space-y-5">
+          <div className="pb-4 border-b border-slate-100 dark:border-white/10 space-y-1">
+            <div className="text-[11px] font-semibold text-[#5A6478] dark:text-[#8F99AD]">پنل نماینده فروش</div>
+            <div className="text-sm font-black text-[#0E1320] dark:text-white truncate">{user.full_name}</div>
+            {repCode && (
+              <div className="text-[11px] font-data text-[#3B6BFF] tabular-nums">کد نمایندگی: {repCode}</div>
             )}
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-xs">
-            <div className="lg:col-span-7 p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3">
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-                <Ticket className="w-4 h-4 text-[var(--tikama-primary)]" />
-                <span>سفارش‌های اخیر</span>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-right">
-                  <thead className="border-b border-slate-200 dark:border-white/10 text-slate-500">
-                    <tr><th className="py-2 px-2">سفارش</th><th className="py-2 px-2">رویداد</th><th className="py-2 px-2">خریدار</th><th className="py-2 px-2">مبلغ</th><th className="py-2 px-2">وضعیت</th></tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-                    {data.orders.map((o: any) => (
-                      <tr key={o.id}>
-                        <td className="py-2.5 px-2 font-data">{o.order_number}</td>
-                        <td className="py-2.5 px-2">{o.event_title}</td>
-                        <td className="py-2.5 px-2">{o.buyer_name} ({o.buyer_mobile})</td>
-                        <td className="py-2.5 px-2 font-data font-semibold">{formatToman(o.total_toman)}</td>
-                        <td className="py-2.5 px-2">{statusLabelFa(o.status)}</td>
-                      </tr>
-                    ))}
-                    {data.orders.length === 0 && (
-                      <tr><td colSpan={5} className="py-6 text-center text-slate-500">هنوز سفارشی ثبت نشده است.</td></tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <div className="lg:col-span-5 p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3">
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-                <Wallet className="w-4 h-4 text-emerald-500" />
-                <span>دفتر پورسانت</span>
-              </div>
-              <div className="space-y-2 max-h-64 overflow-y-auto">
-                {data.commissions.map((c: any) => (
-                  <div key={c.id} className="p-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 flex justify-between items-center">
-                    <div>
-                      <div className="font-semibold text-slate-900 dark:text-white">{c.event_title}</div>
-                      <div className="text-[11px] text-slate-400">{c.calculation_rule} · {formatJalaliFromIso(c.created_at)}</div>
-                    </div>
-                    <div className="text-left">
-                      <div className="font-bold text-emerald-500 font-data">{formatToman(c.commission_toman)}</div>
-                      <div className="text-[10px] text-slate-400">{statusLabelFa(c.status)}</div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: GUEST TICKET ISSUANCE (ZERO PAYMENT, REAL QR, PRIVACY ISOLATION) */}
-      {tab === 'guest' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-8 p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                  <Gift className="w-5 h-5 text-violet-500" />
-                  صدور مستقیم بلیت مهمان (بدون درگاه پرداخت و با QR معتبر)
-                </h2>
-                <span className="text-[11px] text-slate-400">جزئیات بلیت‌های مهمان شما فقط برای شما و سوپر ادمین قابل مشاهده است.</span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <select
-                  value={selectedEventId}
-                  onChange={(e) => handleEventChange(Number(e.target.value))}
-                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14]"
+          <nav className="space-y-1.5">
+            {SECTION_META.filter((item) => allowedSections.includes(item.id)).map((item) => {
+              const Icon = item.icon;
+              const isActive = currentSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setBannerMsg(null);
+                    onNavigateSection(item.id);
+                  }}
+                  className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    isActive
+                      ? 'bg-[#3B6BFF] text-white shadow-sm'
+                      : 'text-[#5A6478] dark:text-[#8F99AD] hover:bg-slate-100 dark:hover:bg-white/5 hover:text-[#0E1320] dark:hover:text-white'
+                  }`}
                 >
-                  {data.events.map((ev: EventItem) => (
-                    <option key={ev.id} value={ev.id}>{ev.title}</option>
-                  ))}
-                </select>
-                <select
-                  value={selectedSessionId}
-                  onChange={(e) => setSelectedSessionId(Number(e.target.value))}
-                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14]"
-                >
-                  {activeSessions.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.title} — {s.jalali_date} ساعت {s.start_time}
-                    </option>
-                  ))}
-                </select>
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </aside>
+
+        {/* Main Workspace Canvas */}
+        <main className="flex-1 min-w-0 w-full space-y-6">
+          {/* Mobile Header Summary */}
+          <div className="lg:hidden flex items-center justify-between gap-3 p-4 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10">
+            <div className="min-w-0">
+              <div className="text-sm font-black text-[#0E1320] dark:text-white truncate">پنل نماینده فروش</div>
+              <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD] truncate">
+                {user.full_name} {repCode ? `· ${repCode}` : ''}
               </div>
-
-              {hasSeatMap ? (
-                renderInteractiveSeatMap()
-              ) : (
-                <div className="p-4 rounded-xl bg-slate-50 dark:bg-white/5 flex items-center justify-between text-xs">
-                  <span className="font-bold">تعداد بلیت مهمان (ظرفیت آزاد):</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={20}
-                    value={guestQty}
-                    onChange={(e) => setGuestQty(Math.max(1, Math.min(20, Number(e.target.value))))}
-                    className="w-24 px-3 py-2 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#090B14] font-data text-center"
-                  />
-                </div>
-              )}
             </div>
-
-            <form
-              onSubmit={handleIssueGuestTickets}
-              className="lg:col-span-4 p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4 text-xs"
+            <button
+              type="button"
+              onClick={loadRepEvents}
+              title="بروزرسانی اطلاعات"
+              className="p-2 rounded-xl bg-slate-100 dark:bg-white/5 text-[#5A6478] dark:text-slate-300 cursor-pointer"
             >
-              <h3 className="text-sm font-black text-slate-900 dark:text-white">مشخصات مهمان (اختیاری)</h3>
-              <div>
-                <label className="block text-slate-500 mb-1">نام مهمان</label>
-                <input
-                  value={guestName}
-                  onChange={(e) => setGuestName(e.target.value)}
-                  placeholder="مهمان ویژه"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14]"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-500 mb-1">شماره موبایل مهمان (اختیاری)</label>
-                <input
-                  dir="ltr"
-                  value={guestMobile}
-                  onChange={(e) => setGuestMobile(e.target.value)}
-                  placeholder="0912..."
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14] font-data"
-                />
-              </div>
-              <div className="p-3 rounded-xl bg-violet-500/10 border border-violet-500/20 text-violet-700 dark:text-violet-300 space-y-1">
-                <div>تعداد انتخاب‌شده: <strong className="font-data">{formatNumberFa(hasSeatMap ? selectedSeatIds.length : guestQty)}</strong> بلیت</div>
-                <div>مبلغ مالی: <strong>۰ تومان (بلیت مهمان - بدون ثبت درآمد)</strong></div>
-              </div>
-              <button
-                type="submit"
-                disabled={busy || (hasSeatMap && selectedSeatIds.length === 0)}
-                className="w-full py-3 rounded-xl bg-violet-600 text-white font-bold hover:bg-violet-500 disabled:opacity-50 cursor-pointer"
-              >
-                {busy ? 'در حال صدور...' : 'صدور فوری بلیت مهمان با QR'}
-              </button>
-            </form>
+              <RefreshCw className={`w-4 h-4 ${loadingEvents ? 'animate-spin' : ''}`} />
+            </button>
           </div>
 
-          {justIssuedGuests.length > 0 && (
-            <div className="p-5 rounded-2xl bg-violet-500/10 border border-violet-500/30 space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-black text-violet-700 dark:text-violet-300">بلیت‌های مهمان صادرشده (آماده چاپ)</h3>
+          {bannerMsg && (
+            <div
+              className={`flex items-center justify-between gap-3 p-4 rounded-2xl text-xs font-semibold border ${
+                bannerMsg.type === 'ok'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {bannerMsg.type === 'ok' ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
+                <span>{bannerMsg.text}</span>
+              </div>
+              <button type="button" onClick={() => setBannerMsg(null)} className="p-1 opacity-70 hover:opacity-100 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Explicit Section RBAC Guard */}
+          {!isSectionPermitted && (
+            <div className="rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-8 text-center space-y-4">
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center">
+                <Lock className="w-6 h-6" />
+              </div>
+              <h2 className="text-lg font-black text-[#0E1320] dark:text-white">عدم دسترسی به این بخش (۴۰۳)</h2>
+              <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
+                شما مجوز مشاهده یا استفاده از بخش درخواستی را ندارید.
+              </p>
+              <button
+                type="button"
+                onClick={() => onNavigateSection(allowedSections[0])}
+                className="px-5 py-2.5 rounded-xl bg-[#3B6BFF] text-white text-xs font-bold cursor-pointer"
+              >
+                رفتن به بخش مجاز ({SECTION_META.find((m) => m.id === allowedSections[0])?.label})
+              </button>
+            </div>
+          )}
+
+          {/* ===============================================================
+              SECTION 1: صدور بلیت (ISSUE TICKET)
+             =============================================================== */}
+          {isSectionPermitted && currentSection === 'issue' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-lg sm:text-xl font-black text-[#0E1320] dark:text-white">صدور بلیت</h1>
+                  <p className="text-xs text-[#5A6478] dark:text-[#8F99AD] mt-0.5">
+                    رویداد و سانس را انتخاب کنید، صندلی‌های آزاد را برگزینید و بلیت را با QR Code اختصاصی صادر نمایید.
+                  </p>
+                </div>
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-violet-600 text-white text-xs font-bold"
+                  onClick={() => issueSessionId && loadSessionSeats(issueSessionId)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#121620] text-xs font-semibold text-[#0E1320] dark:text-white cursor-pointer"
                 >
-                  <Printer className="w-4 h-4" /> چاپ بلیت‌ها
+                  <RefreshCw className={`w-3.5 h-3.5 ${seatsLoading ? 'animate-spin' : ''}`} />
+                  <span>بروزرسانی نقشه</span>
                 </button>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {justIssuedGuests.map((t) => (
-                  <div key={t.id} className="p-4 rounded-xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 flex items-center justify-between gap-4 text-xs">
-                    <div className="space-y-1">
-                      <div className="font-bold text-violet-600 dark:text-violet-400">بلیت مهمان (Guest)</div>
-                      <div className="font-bold text-sm">{t.buyer_name}</div>
-                      <div className="font-data text-slate-500">صندلی: {t.seat_label} · کد: {t.ticket_code}</div>
+
+              {/* Event + Session Picker */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 text-xs">
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">انتخاب رویداد فعال</label>
+                  <select
+                    value={issueEventId || ''}
+                    onChange={(e) => {
+                      const nextId = Number(e.target.value);
+                      setIssueEventId(nextId);
+                      const ev = events.find((x) => x.id === nextId);
+                      setIssueSessionId(ev?.sessions?.[0]?.id || 0);
+                      setJustIssued([]);
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-[#0E1320] dark:text-white"
+                  >
+                    {events.length === 0 && <option value="">رویداد فعالی یافت نشد</option>}
+                    {events.map((ev) => (
+                      <option key={ev.id} value={ev.id}>
+                        {ev.title} — {ev.venue_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">انتخاب سانس</label>
+                  <select
+                    value={issueSessionId || ''}
+                    onChange={(e) => {
+                      setIssueSessionId(Number(e.target.value));
+                      setJustIssued([]);
+                    }}
+                    disabled={activeIssueSessions.length === 0}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-[#0E1320] dark:text-white disabled:opacity-50"
+                  >
+                    {activeIssueSessions.length === 0 && <option value="">سانسی تعریف نشده است</option>}
+                    {activeIssueSessions.map((s) => {
+                      const tag =
+                        s.access_status === 'reps_only'
+                          ? ' · [اختصاصی نمایندگان]'
+                          : s.access_status === 'draft'
+                            ? ' · [پیش‌نویس مجاز]'
+                            : s.online_sale_status === 'scheduled'
+                              ? ' · [فروش سایت زمان‌بندی‌شده]'
+                              : '';
+                      return (
+                        <option key={s.id} value={s.id}>
+                          {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)} ({s.title}){tag}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              </div>
+
+              {/* Venue Summary & Independent Session Controls Status for Rep */}
+              {(activeIssueEvent || activeIssueSession) && (
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#0E121B] border border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  {activeIssueEvent && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#5A6478] dark:text-[#8F99AD] min-w-0">
+                      <span className="inline-flex items-center gap-1 font-bold text-[#0E1320] dark:text-white">
+                        <MapPin className="w-3.5 h-3.5 text-[#3B6BFF] shrink-0" />
+                        {[activeIssueEvent.venue_name, activeIssueEvent.complex_name].filter(Boolean).join(' — ')}
+                      </span>
+                      <span className="text-[11px] truncate">
+                        {[activeIssueEvent.province, activeIssueEvent.city, activeIssueEvent.district]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        {activeIssueEvent.address ? ` — ${activeIssueEvent.address}` : ''}
+                      </span>
+                      {resolveSafeNeshanUrl(activeIssueEvent) && (
+                        <a
+                          href={resolveSafeNeshanUrl(activeIssueEvent)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold text-[11px] hover:bg-emerald-500/25 transition"
+                        >
+                          <Navigation className="w-3 h-3" />
+                          <span>نشان</span>
+                        </a>
+                      )}
                     </div>
-                    {t.qrDataUrl && <img src={t.qrDataUrl} alt={t.ticket_code} className="w-24 h-24 rounded-lg bg-white p-1" />}
+                  )}
+
+                  {activeIssueSession && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activeIssueSession.access_status === 'reps_only' && (
+                        <span className="px-2.5 py-1 rounded-lg bg-violet-500/15 border border-violet-500/30 text-violet-600 dark:text-violet-300 text-[11px] font-bold">
+                          اختصاصی نمایندگان (مخفی در سایت)
+                        </span>
+                      )}
+                      {activeIssueSession.access_status === 'draft' && (
+                        <span className="px-2.5 py-1 rounded-lg bg-slate-500/15 border border-slate-500/30 text-slate-600 dark:text-slate-300 text-[11px] font-bold">
+                          پیش‌نویس · فعال برای نماینده
+                        </span>
+                      )}
+                      {(activeIssueSession.online_sale_status === 'scheduled' ||
+                        (activeIssueSession.availability && activeIssueSession.availability.seconds_until_sale > 0)) && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-300 text-[11px] font-bold">
+                          <Timer className="w-3.5 h-3.5 shrink-0" />
+                          فروش سایت در انتظار زمان‌بندی — فعال برای نماینده
+                        </span>
+                      )}
+                      {(activeIssueSession.online_sale_status === 'disabled' ||
+                        activeIssueSession.online_sale_status === 'paused') && (
+                        <span className="px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-600 dark:text-sky-300 text-[11px] font-bold">
+                          فروش اینترنتی غیرفعال — فعال برای نماینده
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeIssueSession && activeIssueSession.availability && !activeIssueSession.availability.can_buy && (
+                <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-xs font-semibold text-amber-600 dark:text-amber-300">
+                  {activeIssueSession.availability.reason || 'امکان صدور بلیت برای این سانس در حال حاضر غیرفعال است.'}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                {/* Seat Map Workspace */}
+                <div className="xl:col-span-8 p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 space-y-4">
+                  {hasSeatMap ? (
+                    <>
+                      {/* Legend + Zoom Controls */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-white/5">
+                        <div className="flex flex-wrap items-center gap-3.5 text-[11px] text-[#5A6478] dark:text-slate-300">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded" style={{ backgroundColor: seatColors.available }} /> آزاد
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded bg-[#3B6BFF]" /> انتخاب‌شده
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded" style={{ backgroundColor: seatColors.guest }} /> صادرشده توسط شما
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded" style={{ backgroundColor: seatColors.sold }} /> فروخته‌شده / غیرآزاد
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-[#0E1320] dark:text-white">
+                            <span
+                              className="w-3 h-3 rounded border border-zinc-500"
+                              style={{ backgroundColor: seatColors.permanent_locked || '#09090B' }}
+                            />
+                            قفل دائمی
+                          </span>
+                        </div>
+
+                        {hasCoordinateMap && (
+                          <div className="flex items-center gap-1 border border-slate-200 dark:border-white/10 rounded-xl px-2 py-1 bg-slate-50 dark:bg-[#090B10]">
+                            <button
+                              type="button"
+                              onClick={() => setMapZoom((z) => Math.max(0.38, +(z - 0.15).toFixed(2)))}
+                              title="کوچک‌نمایی"
+                              className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                            >
+                              <ZoomOut className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="text-[11px] font-bold font-data tabular-nums w-10 text-center text-slate-700 dark:text-slate-300">
+                              {Math.round(mapZoom * 100)}%
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setMapZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
+                              title="بزرگ‌نمایی"
+                              className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                            >
+                              <ZoomIn className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={fitMapToViewport}
+                              title="تناسب خودکار با صفحه"
+                              className="p-1 border-r border-slate-200 dark:border-white/10 text-[#3B6BFF] cursor-pointer"
+                            >
+                              <Maximize2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {hasCoordinateMap ? (
+                        <div
+                          ref={mapViewportRef}
+                          onPointerDown={handleMapPointerDown}
+                          onPointerMove={handleMapPointerMove}
+                          onPointerUp={handleMapPointerUp}
+                          onPointerLeave={handleMapPointerUp}
+                          className="overflow-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-[#090B10] p-4 touch-pan-x touch-pan-y cursor-grab active:cursor-grabbing"
+                          style={{ maxHeight: 520 }}
+                        >
+                          <div
+                            className="relative mx-auto origin-top-left"
+                            style={{
+                              width: hallMeta.canvas_width,
+                              height: hallMeta.canvas_height,
+                              transform: `scale(${mapZoom})`,
+                              marginBottom: Math.max(0, Math.round(hallMeta.canvas_height * (mapZoom - 1))),
+                            }}
+                          >
+                            <div
+                              className="absolute left-1/2 -translate-x-1/2 top-2 px-14 py-2 rounded-b-3xl bg-[#3B6BFF]/15 border border-[#3B6BFF]/35 text-blue-200 font-extrabold text-xs text-center select-none"
+                              style={{ minWidth: 260 }}
+                            >
+                              {hallMeta.stage_label}
+                            </div>
+
+                            {aisles.map((a) => (
+                              <div
+                                key={a.id}
+                                className="absolute rounded-xl bg-slate-800/35 border border-dashed border-slate-600/50 flex items-center justify-center pointer-events-none select-none"
+                                style={{ left: a.x, top: a.y, width: a.width, height: a.height }}
+                              >
+                                <span
+                                  className="text-[10px] font-bold text-slate-400 whitespace-nowrap"
+                                  style={{ transform: a.orientation === 'vertical' ? 'rotate(-90deg)' : 'none' }}
+                                >
+                                  {a.label || 'راهرو'}
+                                </span>
+                              </div>
+                            ))}
+
+                            {rowAnchorMap.map((ra) => (
+                              <div
+                                key={ra.key}
+                                className="absolute -translate-x-full px-2 py-0.5 text-[11px] font-extrabold text-slate-300 whitespace-nowrap pointer-events-none select-none"
+                                style={{ left: Math.max(58, ra.x - 10), top: ra.y + 4 }}
+                              >
+                                {ra.label}
+                              </div>
+                            ))}
+
+                            {seats
+                              .filter((s) => Number(s.seat_number) >= 1)
+                              .map((seat) => {
+                                const st = seat.display_status || seat.status;
+                                const isPermLocked = st === 'permanent_locked';
+                                const isSel = selectedSeatIds.includes(seat.id);
+                                const selectable = !isPermLocked && st === 'available';
+
+                                let bg = seatColors.available;
+                                if (isPermLocked) bg = seatColors.permanent_locked || '#09090B';
+                                else if (isSel) bg = '#3B6BFF';
+                                else if (st === 'guest') bg = seatColors.guest;
+                                else if (st === 'sold' || st === 'blocked') bg = seatColors.sold;
+
+                                const tooltip = isPermLocked
+                                  ? `${seat.seat_code} | قفل دائمی (${seat.permanent_lock_reason || 'غیرقابل انتخاب'})`
+                                  : st === 'guest' && seat.guest_buyer_name
+                                    ? `${seat.seat_code} | صادرشده برای: ${seat.guest_buyer_name}`
+                                    : `${seat.seat_code} | ردیف ${seat.row_label}`;
+
+                                const size = Math.max(26, Number(seat.seat_size || 28));
+                                return (
+                                  <button
+                                    key={seat.id}
+                                    type="button"
+                                    disabled={!selectable}
+                                    onClick={() => toggleSeatSelection(seat)}
+                                    title={tooltip}
+                                    style={{
+                                      left: Number(seat.pos_x || 0),
+                                      top: Number(seat.pos_y || 0),
+                                      width: size,
+                                      height: size,
+                                      transform: seat.rotation ? `rotate(${seat.rotation}deg)` : undefined,
+                                      backgroundColor: bg,
+                                    }}
+                                    className={`absolute rounded-lg text-[10px] font-data font-bold text-white flex items-center justify-center transition ${
+                                      isSel ? 'ring-2 ring-white scale-110 z-20' : 'z-10'
+                                    } ${
+                                      isPermLocked
+                                        ? 'border border-zinc-500 opacity-95 cursor-not-allowed'
+                                        : selectable
+                                          ? 'cursor-pointer hover:scale-110'
+                                          : 'opacity-65 cursor-not-allowed'
+                                    }`}
+                                  >
+                                    {isPermLocked ? <Lock className="w-3 h-3 text-zinc-300" /> : seat.seat_number}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-4">
+                          <div className="mx-auto max-w-md py-2 text-center rounded-b-2xl border-b-2 border-[#3B6BFF] bg-slate-100 dark:bg-[#090B10] text-xs font-bold text-slate-600 dark:text-slate-300">
+                            {hallMeta.stage_label}
+                          </div>
+                          <div className="overflow-x-auto pb-2">
+                            <div className="min-w-[460px] space-y-2">
+                              {seatsByRow.map(([rowLabel, rowSeats]) => (
+                                <div key={rowLabel} className="flex items-center justify-center gap-2">
+                                  <span className="w-16 text-left text-[11px] font-bold text-[#5A6478] dark:text-[#8F99AD]">
+                                    ردیف {rowLabel}
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    {rowSeats.map((seat) => {
+                                      const st = seat.display_status || seat.status;
+                                      const isPermLocked = st === 'permanent_locked';
+                                      const isSel = selectedSeatIds.includes(seat.id);
+                                      const selectable = !isPermLocked && st === 'available';
+
+                                      let bg = seatColors.available;
+                                      if (isPermLocked) bg = seatColors.permanent_locked || '#09090B';
+                                      else if (isSel) bg = '#3B6BFF';
+                                      else if (st === 'guest') bg = seatColors.guest;
+                                      else if (st === 'sold' || st === 'blocked') bg = seatColors.sold;
+
+                                      return (
+                                        <button
+                                          key={seat.id}
+                                          type="button"
+                                          disabled={!selectable}
+                                          onClick={() => toggleSeatSelection(seat)}
+                                          title={seat.seat_code}
+                                          style={{ backgroundColor: bg }}
+                                          className={`w-8 h-8 rounded-lg text-[11px] font-data font-bold text-white flex items-center justify-center transition ${
+                                            isSel ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white scale-105' : ''
+                                          } ${
+                                            isPermLocked
+                                              ? 'border border-zinc-500 opacity-95 cursor-not-allowed'
+                                              : selectable
+                                                ? 'cursor-pointer hover:opacity-90'
+                                                : 'opacity-65 cursor-not-allowed'
+                                          }`}
+                                        >
+                                          {isPermLocked ? <Lock className="w-3 h-3 text-zinc-300" /> : seat.seat_number}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="p-6 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-4 text-xs">
+                      <div className="space-y-1">
+                        <div className="font-bold text-[#0E1320] dark:text-white text-sm">سانس بدون صندلی (ظرفیت آزاد)</div>
+                        <div className="text-[#5A6478] dark:text-[#8F99AD]">
+                          ظرفیت باقی‌مانده: <strong className="font-data tabular-nums">{formatNumberFa(activeIssueSession?.availability?.remaining_capacity || 0)}</strong> بلیت
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <label className="font-semibold">تعداد بلیت:</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={20}
+                          value={capacityQty}
+                          onChange={(e) => setCapacityQty(Math.max(1, Math.min(20, Number(e.target.value))))}
+                          className="w-24 px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#121620] font-data text-center font-bold"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Buyer Form Sidebar */}
+                <form
+                  onSubmit={handleOpenConfirm}
+                  className="xl:col-span-4 p-5 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 space-y-4 text-xs"
+                >
+                  <div className="flex items-center gap-2 pb-3 border-b border-slate-100 dark:border-white/5">
+                    <UserCheck className="w-4 h-4 text-[#3B6BFF]" />
+                    <h2 className="text-sm font-black text-[#0E1320] dark:text-white">مشخصات خریدار و صدور</h2>
                   </div>
-                ))}
+
+                  {hasSeatMap && (
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#5A6478] dark:text-[#8F99AD]">تعداد صندلی انتخاب‌شده:</span>
+                        <strong className="font-data tabular-nums text-[#3B6BFF] text-sm">
+                          {formatNumberFa(selectedSeatIds.length)}
+                        </strong>
+                      </div>
+                      {selectedSeatsList.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {selectedSeatsList.map((st) => (
+                            <button
+                              key={st.id}
+                              type="button"
+                              onClick={() => toggleSeatSelection(st)}
+                              className="px-2 py-1 rounded-lg bg-[#3B6BFF]/15 text-[#3B6BFF] font-data text-[11px] font-bold hover:bg-rose-500/15 hover:text-rose-500 transition cursor-pointer"
+                            >
+                              ردیف {toPersianDigits(st.row_label)} صندلی {toPersianDigits(st.seat_number)} ×
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <label className="block font-semibold text-[#5A6478] dark:text-[#8F99AD]">نام *</label>
+                    <input
+                      required
+                      value={firstName}
+                      onChange={(e) => setFirstName(e.target.value)}
+                      placeholder="نام خریدار"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#090B10] text-[#0E1320] dark:text-white"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block font-semibold text-[#5A6478] dark:text-[#8F99AD]">نام خانوادگی *</label>
+                    <input
+                      required
+                      value={lastName}
+                      onChange={(e) => setLastName(e.target.value)}
+                      placeholder="نام خانوادگی خریدار"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#090B10] text-[#0E1320] dark:text-white"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block font-semibold text-[#5A6478] dark:text-[#8F99AD]">شماره تماس *</label>
+                    <input
+                      required
+                      dir="ltr"
+                      inputMode="tel"
+                      value={mobile}
+                      onChange={(e) => setMobile(e.target.value)}
+                      placeholder="09123456789"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#090B10] font-data text-[#0E1320] dark:text-white"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={issuingBusy || !issueSessionId || (hasSeatMap && selectedSeatIds.length === 0)}
+                    className="w-full py-3.5 rounded-xl bg-[#3B6BFF] hover:bg-[#2754E6] text-white text-sm font-bold transition disabled:opacity-50 cursor-pointer"
+                  >
+                    بررسی و صدور بلیت
+                  </button>
+                </form>
+              </div>
+
+              {/* Newly Issued Tickets Preview & Instant Unified Multi-Page PDF Download */}
+              {justIssued.length > 0 && (() => {
+                const sharedNum = justIssued[0]?.ticket_number || '';
+                const pdfUrl = sharedNum
+                  ? `/api/tickets/by-number/${encodeURIComponent(sharedNum)}/pdf`
+                  : `/api/tickets/${justIssued[0].id}/pdf`;
+                const pdfFilename = `TIKAMA-${sharedNum || justIssued[0].ticket_code}.pdf`;
+                return (
+                  <div className="p-5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <h3 className="text-sm font-black text-emerald-700 dark:text-emerald-300">
+                          بلیت‌های صادرشده ({formatNumberFa(justIssued.length)} عدد)
+                        </h3>
+                        {sharedNum && (
+                          <div className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
+                            شماره بلیت مشترک سفارش:{' '}
+                            <span className="font-data font-black text-[#3B6BFF] tabular-nums" dir="ltr">
+                              {toPersianDigits(sharedNum)}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadAuthPdf(pdfUrl, pdfFilename).catch((err: any) =>
+                            setBannerMsg({ type: 'err', text: err.message })
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>
+                          {justIssued.length > 1
+                            ? `دانلود فایل PDF یکپارچه (${formatNumberFa(justIssued.length)} صفحه)`
+                            : 'دانلود فایل PDF بلیت'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {justIssued.map((t) => (
+                        <div
+                          key={t.id}
+                          className="p-4 rounded-xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 flex items-center justify-between gap-4 text-xs"
+                        >
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="font-data font-bold text-[#3B6BFF] tabular-nums" dir="ltr">
+                              {t.ticket_number ? toPersianDigits(t.ticket_number) : t.ticket_code}
+                            </div>
+                            <div className="font-bold text-sm text-[#0E1320] dark:text-white truncate">{t.buyer_name}</div>
+                            <div className="text-[#5A6478] dark:text-[#8F99AD] tabular-nums">
+                              {t.sale_type === 'capacity'
+                                ? t.seat_label
+                                : `ردیف ${toPersianDigits(t.row_label || '—')} · صندلی ${toPersianDigits(t.seat_number || t.seat_label)}`}
+                            </div>
+                          </div>
+                          {t.qrDataUrl && (
+                            <img src={t.qrDataUrl} alt={t.ticket_number || t.ticket_code} className="w-20 h-20 rounded-lg bg-white p-1 shrink-0" />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          {/* ===============================================================
+              SECTION 2: بلیت‌های صادرشده (ISSUED TICKETS - STRICTLY 4 DATA FIELDS, ZERO FINANCIALS)
+             =============================================================== */}
+          {isSectionPermitted && currentSection === 'tickets' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-lg sm:text-xl font-black text-[#0E1320] dark:text-white">بلیت‌های صادرشده</h1>
+                  <p className="text-xs text-[#5A6478] dark:text-[#8F99AD] mt-0.5">
+                    لیست بلیت‌های صادرشده توسط شما به تفکیک رویداد و سانس، همراه با امکان دانلود PDF و حذف بلیت.
+                  </p>
+                </div>
+                <div className="px-4 py-2 rounded-xl bg-[#3B6BFF]/10 border border-[#3B6BFF]/25 text-xs font-bold text-[#3B6BFF] tabular-nums">
+                  تعداد در سانس انتخاب‌شده: {formatNumberFa(totalInSession)} بلیت
+                </div>
+              </div>
+
+              {/* Cascading Filters */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 text-xs">
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">رویداد</label>
+                  <select
+                    value={ticketsEventId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTicketsEventId(val);
+                      const ev = reportEvents.find((x) => String(x.id) === val);
+                      setTicketsSessionId(ev?.sessions?.[0] ? String(ev.sessions[0].id) : '');
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-[#0E1320] dark:text-white"
+                  >
+                    <option value="">همه رویدادها</option>
+                    {reportEvents.map((ev) => (
+                      <option key={ev.id} value={ev.id}>
+                        {ev.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">سانس</label>
+                  <select
+                    value={ticketsSessionId}
+                    onChange={(e) => setTicketsSessionId(e.target.value)}
+                    disabled={!ticketsEventId || ticketSessions.length === 0}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-[#0E1320] dark:text-white disabled:opacity-50"
+                  >
+                    <option value="">همه سانس‌ها</option>
+                    {ticketSessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)} ({s.title})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">جستجو (شماره بلیت / نام / صندلی)</label>
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-[#5A6478] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      value={ticketsSearch}
+                      onChange={(e) => setTicketsSearch(e.target.value)}
+                      placeholder="شماره ۸ رقمی بلیت یا نام خریدار..."
+                      className="w-full pr-9 pl-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-[#0E1320] dark:text-white"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Desktop Table + Mobile Cards: STRICTLY 4 DATA FIELDS */}
+              <div className="rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 overflow-hidden">
+                {ticketsLoading ? (
+                  <div className="p-8 text-center text-xs text-[#5A6478]">در حال بارگذاری بلیت‌ها...</div>
+                ) : issuedTickets.length === 0 ? (
+                  <div className="p-10 text-center text-xs text-[#5A6478]">
+                    هیچ بلیت فعالی برای فیلتر انتخاب‌شده یافت نشد.
+                  </div>
+                ) : (
+                  <>
+                    {/* Desktop Table */}
+                    <div className="hidden md:block overflow-x-auto">
+                      <table className="w-full text-right text-xs">
+                        <thead className="bg-slate-50 dark:bg-[#090B10] border-b border-slate-200 dark:border-white/10 text-[#5A6478] dark:text-[#8F99AD]">
+                          <tr>
+                            <th className="py-3.5 px-4 font-bold">شماره بلیت</th>
+                            <th className="py-3.5 px-4 font-bold">نام خریدار</th>
+                            <th className="py-3.5 px-4 font-bold">ردیف</th>
+                            <th className="py-3.5 px-4 font-bold">صندلی</th>
+                            <th className="py-3.5 px-4 font-bold text-left">عملیات</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+                          {issuedTickets.map((t) => {
+                            const isUsed = t.status === 'used';
+                            const displayNum = t.ticket_number ? toPersianDigits(t.ticket_number) : t.ticket_code;
+                            const downloadSlug = t.ticket_number || t.ticket_code;
+                            return (
+                              <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]">
+                                <td className="py-3.5 px-4 font-data font-bold text-[#3B6BFF] tabular-nums" dir="ltr">
+                                  {displayNum}
+                                </td>
+                                <td className="py-3.5 px-4 font-semibold text-[#0E1320] dark:text-white">{t.buyer_name}</td>
+                                <td className="py-3.5 px-4 font-data tabular-nums text-[#5A6478] dark:text-slate-300">
+                                  {t.sale_type === 'capacity' ? 'آزاد' : toPersianDigits(t.row_label || '—')}
+                                </td>
+                                <td className="py-3.5 px-4 font-data tabular-nums font-bold text-[#0E1320] dark:text-white">
+                                  {t.sale_type === 'capacity' ? t.seat_label : toPersianDigits(t.seat_number || t.seat_label)}
+                                </td>
+                                <td className="py-3.5 px-4">
+                                  <div className="flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        downloadAuthPdf(`/api/tickets/${t.id}/pdf`, `TIKAMA-${downloadSlug}.pdf`).catch(
+                                          (err: any) => setBannerMsg({ type: 'err', text: err.message })
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold text-[11px] cursor-pointer"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span>PDF</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isUsed}
+                                      title={isUsed ? 'بلیت مصرف‌شده قابل حذف نیست' : 'حذف بلیت و آزادسازی صندلی'}
+                                      onClick={() => setDeleteTarget(t)}
+                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/10 text-rose-500 font-bold text-[11px] hover:bg-rose-500/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>{isUsed ? 'مصرف‌شده' : 'حذف'}</span>
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Mobile Card Stack */}
+                    <div className="md:hidden divide-y divide-slate-100 dark:divide-white/5">
+                      {issuedTickets.map((t) => {
+                        const isUsed = t.status === 'used';
+                        const displayNum = t.ticket_number ? toPersianDigits(t.ticket_number) : t.ticket_code;
+                        const downloadSlug = t.ticket_number || t.ticket_code;
+                        return (
+                          <div key={t.id} className="p-4 space-y-3 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-data font-bold text-[#3B6BFF] tabular-nums" dir="ltr">
+                                {displayNum}
+                              </span>
+                              <span className="font-bold text-[#0E1320] dark:text-white">{t.buyer_name}</span>
+                            </div>
+                            <div className="flex items-center justify-between text-[#5A6478] dark:text-[#8F99AD] tabular-nums">
+                              <span>ردیف: {t.sale_type === 'capacity' ? 'آزاد' : toPersianDigits(t.row_label || '—')}</span>
+                              <span>صندلی: {t.sale_type === 'capacity' ? t.seat_label : toPersianDigits(t.seat_number || t.seat_label)}</span>
+                            </div>
+                            <div className="flex items-center gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  downloadAuthPdf(`/api/tickets/${t.id}/pdf`, `TIKAMA-${downloadSlug}.pdf`).catch(
+                                    (err: any) => setBannerMsg({ type: 'err', text: err.message })
+                                  )
+                                }
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>دانلود PDF</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUsed}
+                                onClick={() => setDeleteTarget(t)}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-500/10 text-rose-500 font-bold disabled:opacity-40 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>{isUsed ? 'مصرف‌شده' : 'حذف'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           )}
 
-          {/* My Issued Guest Tickets Table */}
-          <div className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3 text-xs">
-            <h3 className="text-sm font-black text-slate-900 dark:text-white">بلیت‌های مهمان صادرشده توسط شما ({formatNumberFa(myGuestTickets.length)})</h3>
-            <div className="overflow-x-auto">
-              <table className="w-full text-right">
-                <thead className="border-b border-slate-200 dark:border-white/10 text-slate-500">
-                  <tr><th className="p-2.5">کد بلیت</th><th className="p-2.5">رویداد / سانس</th><th className="p-2.5">صندلی</th><th className="p-2.5">مهمان</th><th className="p-2.5">وضعیت</th></tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-                  {myGuestTickets.map((t) => (
-                    <tr key={t.id}>
-                      <td className="p-2.5 font-data font-bold text-violet-500">{t.ticket_code}</td>
-                      <td className="p-2.5">{t.event_title} ({t.jalali_date} · {t.start_time})</td>
-                      <td className="p-2.5 font-data">{t.seat_label}</td>
-                      <td className="p-2.5">{t.buyer_name}</td>
-                      <td className="p-2.5">{statusLabelFa(t.status)}</td>
-                    </tr>
-                  ))}
-                  {myGuestTickets.length === 0 && (
-                    <tr><td colSpan={5} className="p-6 text-center text-slate-400">هنوز بلیت مهمانی صادر نکرده‌اید.</td></tr>
-                  )}
-                </tbody>
-              </table>
+          {/* ===============================================================
+              SECTION 3: گزارش فروش اینترنتی (READ-ONLY ONLINE GATEWAY REPORT)
+             =============================================================== */}
+          {isSectionPermitted && currentSection === 'online_report' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-lg sm:text-xl font-black text-[#0E1320] dark:text-white">گزارش فروش اینترنتی</h1>
+                  <p className="text-xs text-[#5A6478] dark:text-[#8F99AD] mt-0.5">
+                    آمار تجمیعی و سانس به سانس فروش‌های موفق درگاه پرداخت آنلاین پس از کسر کارمزد سایت.
+                  </p>
+                </div>
+
+                <div className="inline-flex rounded-xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setRepReportMode('overall')}
+                    className={`px-3.5 py-1.5 rounded-lg font-bold transition cursor-pointer ${
+                      repReportMode === 'overall' ? 'bg-[#3B6BFF] text-white' : 'text-[#5A6478] dark:text-[#8F99AD]'
+                    }`}
+                  >
+                    گزارش کلی
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRepReportMode('session')}
+                    className={`px-3.5 py-1.5 rounded-lg font-bold transition cursor-pointer ${
+                      repReportMode === 'session' ? 'bg-[#3B6BFF] text-white' : 'text-[#5A6478] dark:text-[#8F99AD]'
+                    }`}
+                  >
+                    تفکیک سانس به سانس
+                  </button>
+                </div>
+              </div>
+
+              {/* Filters */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-4 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 text-xs">
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">فیلتر رویداد</label>
+                  <select
+                    value={repReportEventId}
+                    onChange={(e) => {
+                      setRepReportEventId(e.target.value);
+                      setRepReportSessionId('');
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-[#0E1320] dark:text-white"
+                  >
+                    <option value="">همه رویدادهای مجاز</option>
+                    {reportEvents.map((ev) => (
+                      <option key={ev.id} value={ev.id}>
+                        {ev.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">فیلتر سانس</label>
+                  <select
+                    value={repReportSessionId}
+                    onChange={(e) => setRepReportSessionId(e.target.value)}
+                    disabled={!repReportEventId || reportSessions.length === 0}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-[#0E1320] dark:text-white disabled:opacity-50"
+                  >
+                    <option value="">همه سانس‌ها</option>
+                    {reportSessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {toPersianDigits(s.jalali_date)} · {toPersianDigits(s.start_time)} ({s.title})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">از تاریخ (میلادی)</label>
+                  <input
+                    type="date"
+                    dir="ltr"
+                    value={repFromDate}
+                    onChange={(e) => setRepFromDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 font-data text-[#0E1320] dark:text-white"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">تا تاریخ (میلادی)</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="date"
+                      dir="ltr"
+                      value={repToDate}
+                      onChange={(e) => setRepToDate(e.target.value)}
+                      className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 font-data text-[#0E1320] dark:text-white"
+                    />
+                    {(repFromDate || repToDate || repReportEventId || repReportSessionId) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRepFromDate('');
+                          setRepToDate('');
+                          setRepReportEventId('');
+                          setRepReportSessionId('');
+                        }}
+                        title="پاک‌سازی فیلترها"
+                        className="px-2.5 rounded-xl bg-slate-100 dark:bg-white/10 text-slate-500 hover:text-rose-500 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* KPI Totals */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="p-4 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 space-y-1">
+                  <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD]">تعداد بلیت اینترنتی</div>
+                  <div className="text-lg font-black font-data tabular-nums text-[#0E1320] dark:text-white">
+                    {formatNumberFa(onlineReport?.summary.online_tickets_count || 0)}
+                  </div>
+                </div>
+                <div className="p-4 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 space-y-1">
+                  <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD]">مجموع فروش اینترنتی</div>
+                  <div className="text-lg font-black font-data tabular-nums text-[#3B6BFF]">
+                    {formatToman(onlineReport?.summary.total_online_sales_toman || 0)}
+                  </div>
+                </div>
+                <div className="p-4 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 space-y-1">
+                  <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD]">مبلغ کارمزد سایت</div>
+                  <div className="text-lg font-black font-data tabular-nums text-amber-500">
+                    {formatToman(onlineReport?.summary.total_site_fee_toman || 0)}
+                  </div>
+                </div>
+                <div className="p-4 rounded-2xl bg-white dark:bg-[#121620] border border-emerald-500/30 space-y-1">
+                  <div className="text-[11px] text-emerald-600 dark:text-emerald-400">مبلغ خالص نهایی</div>
+                  <div className="text-lg font-black font-data tabular-nums text-emerald-600 dark:text-emerald-300">
+                    {formatToman(onlineReport?.summary.net_final_toman || 0)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Overall Event Breakdown */}
+              <div className="rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-100 dark:border-white/10 flex items-center justify-between">
+                  <h2 className="text-sm font-black text-[#0E1320] dark:text-white">خلاصه فروش اینترنتی به تفکیک رویداد</h2>
+                  {reportLoading && <span className="text-[11px] text-[#3B6BFF]">در حال محاسبه...</span>}
+                </div>
+
+                {!onlineReport || onlineReport.eventsSummary.length === 0 ? (
+                  <div className="p-10 text-center text-xs text-[#5A6478]">
+                    فروش اینترنتی ثبت‌شده‌ای برای بازه و فیلتر انتخاب‌شده یافت نشد.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-[#090B10] border-b border-slate-200 dark:border-white/10 text-[#5A6478] dark:text-[#8F99AD]">
+                        <tr>
+                          <th className="py-3.5 px-4 font-bold">عنوان رویداد</th>
+                          <th className="py-3.5 px-4 font-bold">درصد کارمزد سایت</th>
+                          <th className="py-3.5 px-4 font-bold">تعداد بلیت اینترنتی</th>
+                          <th className="py-3.5 px-4 font-bold">مجموع فروش اینترنتی</th>
+                          <th className="py-3.5 px-4 font-bold">مبلغ کارمزد سایت</th>
+                          <th className="py-3.5 px-4 font-bold">مبلغ خالص نهایی</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+                        {onlineReport.eventsSummary.map((row) => (
+                          <tr
+                            key={row.event_id}
+                            onClick={() => {
+                              setRepReportEventId(String(row.event_id));
+                              setRepReportMode('session');
+                            }}
+                            className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02] cursor-pointer"
+                          >
+                            <td className="py-3.5 px-4 font-bold text-[#0E1320] dark:text-white">{row.event_title}</td>
+                            <td className="py-3.5 px-4 font-data tabular-nums text-[#5A6478] dark:text-slate-300">
+                              {toPersianDigits(row.site_fee_percent)}٪
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums font-bold">
+                              {formatNumberFa(row.online_tickets_count)}
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums font-semibold">
+                              {formatToman(row.total_online_sales_toman)}
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums text-amber-500 font-semibold">
+                              {formatToman(row.total_site_fee_toman)}
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums text-emerald-600 dark:text-emerald-400 font-black">
+                              {formatToman(row.net_final_toman)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Per-Session Breakdown (Always visible in session mode or when an event has multiple sessions) */}
+              {onlineReport && onlineReport.sessionsBreakdown.length > 0 && (repReportMode === 'session' || repReportEventId) && (
+                <div className="rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-100 dark:border-white/10">
+                    <h2 className="text-sm font-black text-[#0E1320] dark:text-white">گزارش سانس به سانس فروش اینترنتی</h2>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-50 dark:bg-[#090B10] border-b border-slate-200 dark:border-white/10 text-[#5A6478] dark:text-[#8F99AD]">
+                        <tr>
+                          <th className="py-3.5 px-4 font-bold">رویداد / سانس</th>
+                          <th className="py-3.5 px-4 font-bold">درصد کارمزد</th>
+                          <th className="py-3.5 px-4 font-bold">تعداد بلیت</th>
+                          <th className="py-3.5 px-4 font-bold">فروش اینترنتی</th>
+                          <th className="py-3.5 px-4 font-bold">کارمزد سایت</th>
+                          <th className="py-3.5 px-4 font-bold">خالص نهایی</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+                        {onlineReport.sessionsBreakdown.map((sr) => (
+                          <tr
+                            key={sr.session_id}
+                            onClick={() => {
+                              setRepReportEventId(String(sr.event_id));
+                              setRepReportSessionId(String(sr.session_id));
+                            }}
+                            className={`hover:bg-slate-50/70 dark:hover:bg-white/[0.02] cursor-pointer ${
+                              repReportSessionId === String(sr.session_id) ? 'bg-[#3B6BFF]/5' : ''
+                            }`}
+                          >
+                            <td className="py-3.5 px-4">
+                              <div className="font-bold text-[#0E1320] dark:text-white">{sr.event_title}</div>
+                              <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD] tabular-nums">
+                                {sr.session_title} · {toPersianDigits(sr.jalali_date)} ساعت {toPersianDigits(sr.start_time)}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums">{toPersianDigits(sr.site_fee_percent)}٪</td>
+                            <td className="py-3.5 px-4 font-data tabular-nums font-bold">
+                              {formatNumberFa(sr.online_tickets_count)}
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums">
+                              {formatToman(sr.total_online_sales_toman)}
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums text-amber-500">
+                              {formatToman(sr.total_site_fee_toman)}
+                            </td>
+                            <td className="py-3.5 px-4 font-data tabular-nums text-emerald-600 dark:text-emerald-400 font-black">
+                              {formatToman(sr.net_final_toman)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ===============================================================
+              SECTION 4: چک بلیت (CAMERA QR CHECK-IN SCANNER)
+             =============================================================== */}
+          {isSectionPermitted && currentSection === 'check_in' && (
+            <div className="space-y-4">
+              <div>
+                <h1 className="text-lg sm:text-xl font-black text-[#0E1320] dark:text-white">چک بلیت و ورود گیت</h1>
+                <p className="text-xs text-[#5A6478] dark:text-[#8F99AD] mt-0.5">
+                  اسکن زنده QR Code بلیت با دوربین موبایل یا ورود دستی کد برای ثبت ورود در گیت.
+                </p>
+              </div>
+              <EntryScannerView user={user} eventsOverride={reportEvents} compact={true} />
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Bottom Tab Bar */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#121620]/95 backdrop-blur-md border-t border-slate-200 dark:border-white/10 px-2 py-1.5 flex items-center justify-around">
+        {SECTION_META.filter((item) => allowedSections.includes(item.id)).map((item) => {
+          const Icon = item.icon;
+          const isActive = currentSection === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setBannerMsg(null);
+                onNavigateSection(item.id);
+              }}
+              className={`flex flex-col items-center justify-center gap-1 px-3 py-1.5 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                isActive ? 'text-[#3B6BFF]' : 'text-[#5A6478] dark:text-[#8F99AD]'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{item.shortLabel}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Issue Confirmation Modal */}
+      {confirmOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/15 p-6 space-y-5 shadow-2xl">
+            <h3 className="text-base font-black text-[#0E1320] dark:text-white">تایید نهایی صدور بلیت</h3>
+            <div className="space-y-2.5 text-xs bg-slate-50 dark:bg-[#090B10] p-4 rounded-2xl border border-slate-200 dark:border-white/10">
+              <div className="flex justify-between gap-2">
+                <span className="text-[#5A6478]">رویداد:</span>
+                <strong className="text-[#0E1320] dark:text-white">{activeIssueEvent?.title}</strong>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#5A6478]">سانس:</span>
+                <strong className="tabular-nums text-[#0E1320] dark:text-white">
+                  {toPersianDigits(activeIssueSession?.jalali_date)} · {toPersianDigits(activeIssueSession?.start_time)}
+                </strong>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#5A6478]">خریدار:</span>
+                <strong className="text-[#0E1320] dark:text-white">{firstName.trim()} {lastName.trim()}</strong>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-[#5A6478]">شماره تماس:</span>
+                <strong className="font-data" dir="ltr">{normalizeIranMobileClient(mobile)}</strong>
+              </div>
+              <div className="flex justify-between gap-2 pt-2 border-t border-slate-200 dark:border-white/10">
+                <span className="text-[#5A6478]">صندلی / تعداد:</span>
+                <strong className="text-[#3B6BFF] tabular-nums">
+                  {hasSeatMap
+                    ? selectedSeatsList.map((s) => `${s.row_label}-${s.seat_number}`).join('، ')
+                    : `${formatNumberFa(capacityQty)} بلیت پذیرش آزاد`}
+                </strong>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={handleConfirmIssue}
+                disabled={issuingBusy}
+                className="flex-1 py-3 rounded-xl bg-[#3B6BFF] hover:bg-[#2754E6] text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+              >
+                {issuingBusy ? 'در حال صدور...' : 'تایید و صدور نهایی'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(false)}
+                disabled={issuingBusy}
+                className="px-4 py-3 rounded-xl border border-slate-200 dark:border-white/15 text-xs font-bold text-[#5A6478] dark:text-slate-300 cursor-pointer"
+              >
+                بازگشت
+              </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* TAB 3: SEAT LOCKING WITHOUT TICKET (STRICT OWNERSHIP) */}
-      {tab === 'locks' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-8 p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                  <Lock className="w-5 h-5 text-orange-500" />
-                  قفل موقت صندلی بدون صدور بلیت
-                </h2>
-                <span className="text-[11px] text-slate-400">بدون QR، بدون فروش و بدون درآمد · آزادسازی خودکار پس از انقضا</span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <select
-                  value={selectedEventId}
-                  onChange={(e) => handleEventChange(Number(e.target.value))}
-                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14]"
-                >
-                  {data.events.map((ev: EventItem) => (
-                    <option key={ev.id} value={ev.id}>{ev.title}</option>
-                  ))}
-                </select>
-                <select
-                  value={selectedSessionId}
-                  onChange={(e) => setSelectedSessionId(Number(e.target.value))}
-                  className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14]"
-                >
-                  {activeSessions.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.title} — {s.jalali_date} ساعت {s.start_time}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {hasSeatMap ? renderInteractiveSeatMap() : <p className="text-xs text-amber-500">این سانس نقشه صندلی ندارد.</p>}
+      {/* Soft Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center gap-3 text-rose-500">
+              <Trash2 className="w-5 h-5 shrink-0" />
+              <h3 className="text-base font-black">تایید حذف بلیت</h3>
             </div>
-
-            <form
-              onSubmit={handleLockSeats}
-              className="lg:col-span-4 p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4 text-xs"
-            >
-              <h3 className="text-sm font-black text-slate-900 dark:text-white">تنظیمات قفل صندلی</h3>
-              <div>
-                <label className="block text-slate-500 mb-1">مدت زمان قفل (دقیقه — حداکثر {formatNumberFa(maxRepLockMinutes)} دقیقه)</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={maxRepLockMinutes}
-                  value={lockDuration}
-                  onChange={(e) => setLockDuration(Math.max(5, Math.min(maxRepLockMinutes, Number(e.target.value))))}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14] font-data"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-500 mb-1">توضیح قفل (اختیاری - فقط برای شما و مدیر)</label>
-                <input
-                  value={lockNote}
-                  onChange={(e) => setLockNote(e.target.value)}
-                  placeholder="مثلاً: نگهداری برای مهمانان سازمان..."
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14]"
-                />
-              </div>
-              <div className="p-3 rounded-xl bg-orange-500/10 border border-orange-500/20 text-orange-700 dark:text-orange-300">
-                تعداد صندلی انتخابی برای قفل: <strong className="font-data">{formatNumberFa(selectedSeatIds.length)}</strong>
-              </div>
+            <p className="text-xs leading-relaxed text-[#5A6478] dark:text-slate-300">
+              آیا از حذف بلیت{' '}
+              <strong className="font-data text-[#0E1320] dark:text-white tabular-nums" dir="ltr">
+                {deleteTarget.ticket_number ? toPersianDigits(deleteTarget.ticket_number) : deleteTarget.ticket_code}
+              </strong>{' '}
+              به نام <strong className="text-[#0E1320] dark:text-white">{deleteTarget.buyer_name}</strong> اطمینان دارید؟ پس از حذف، صندلی مربوطه بلافاصله آزاد خواهد شد.
+            </p>
+            <div className="flex items-center gap-3">
               <button
-                type="submit"
-                disabled={busy || selectedSeatIds.length === 0}
-                className="w-full py-3 rounded-xl bg-orange-500 text-white font-bold hover:bg-orange-600 disabled:opacity-50 cursor-pointer"
+                type="button"
+                onClick={handleConfirmDeleteTicket}
+                disabled={deleteBusy}
+                className="flex-1 py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
-                {busy ? 'در حال قفل کردن...' : 'قفل کردن صندلی‌های انتخابی'}
+                {deleteBusy ? 'در حال حذف...' : 'تایید و حذف بلیت'}
               </button>
-            </form>
-          </div>
-
-          {/* My Seat Locks Table */}
-          <div className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3 text-xs">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-black text-slate-900 dark:text-white">قفل‌های صندلی ثبت‌شده توسط شما ({formatNumberFa(myLocks.length)})</h3>
-              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-500">
-                <ShieldCheck className="w-3.5 h-3.5" /> فقط قفل‌های خودتان قابل مشاهده و آزادسازی است
-              </span>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-right">
-                <thead className="border-b border-slate-200 dark:border-white/10 text-slate-500">
-                  <tr><th className="p-2.5">رویداد / سانس</th><th className="p-2.5">صندلی</th><th className="p-2.5">مدت</th><th className="p-2.5">زمان انقضا</th><th className="p-2.5">وضعیت</th><th className="p-2.5">عملیات</th></tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-                  {myLocks.map((lk) => (
-                    <tr key={lk.id}>
-                      <td className="p-2.5">{lk.event_title} ({lk.jalali_date} · {lk.start_time})</td>
-                      <td className="p-2.5 font-data font-bold text-orange-500">{lk.seat_code}</td>
-                      <td className="p-2.5 font-data">{formatNumberFa(lk.duration_minutes)} دقیقه</td>
-                      <td className="p-2.5 font-data">{formatJalaliFromIso(lk.expires_at)}</td>
-                      <td className="p-2.5 font-bold">
-                        {lk.status === 'active' ? 'فعال (قفل)' : lk.status === 'expired' ? 'منقضی‌شده' : 'آزادشده'}
-                      </td>
-                      <td className="p-2.5">
-                        {lk.status === 'active' && (
-                          <button
-                            type="button"
-                            onClick={() => handleReleaseMyLock(lk.id)}
-                            className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-orange-500/15 text-orange-600 dark:text-orange-400 font-bold hover:bg-orange-500/25 cursor-pointer"
-                          >
-                            <Unlock className="w-3.5 h-3.5" /> باز کردن قفل
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  {myLocks.length === 0 && (
-                    <tr><td colSpan={6} className="p-6 text-center text-slate-400">قفل صندلی ثبت نشده است.</td></tr>
-                  )}
-                </tbody>
-              </table>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={deleteBusy}
+                className="px-4 py-3 rounded-xl border border-slate-200 dark:border-white/15 text-xs font-bold text-[#5A6478] dark:text-slate-300 cursor-pointer"
+              >
+                انصراف
+              </button>
             </div>
           </div>
         </div>

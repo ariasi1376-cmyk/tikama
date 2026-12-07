@@ -140,6 +140,24 @@ export function tehranLocalToUtcIso(gregorianDate: string, timeHHmm: string): st
   return d.toISOString();
 }
 
+export function utcIsoToTehranParts(iso: string | null | undefined): { gregorianDate: string; jalaliDate: string; time: string } {
+  if (!iso) return { gregorianDate: '', jalaliDate: '', time: '10:00' };
+  const ms = Date.parse(String(iso));
+  if (Number.isNaN(ms)) return { gregorianDate: '', jalaliDate: '', time: '10:00' };
+  const tehran = new Date(ms + 3.5 * 60 * 60 * 1000);
+  const gy = tehran.getUTCFullYear();
+  const gm = tehran.getUTCMonth() + 1;
+  const gd = tehran.getUTCDate();
+  const hh = pad2(tehran.getUTCHours());
+  const mm = pad2(tehran.getUTCMinutes());
+  const j = gregorianToJalali(gy, gm, gd);
+  return {
+    gregorianDate: `${gy}-${pad2(gm)}-${pad2(gd)}`,
+    jalaliDate: formatJalaliString(j.jy, j.jm, j.jd),
+    time: `${hh}:${mm}`,
+  };
+}
+
 export function getTodayJalali(): { jy: number; jm: number; jd: number } {
   const now = new Date();
   // Shift to Asia/Tehran (+03:30)
@@ -147,9 +165,52 @@ export function getTodayJalali(): { jy: number; jm: number; jd: number } {
   return gregorianToJalali(tehran.getUTCFullYear(), tehran.getUTCMonth() + 1, tehran.getUTCDate());
 }
 
+export const JALALI_WEEKDAYS_FULL = ['شنبه', 'یکشنبه', 'دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه'];
+
 export function getJalaliWeekday(jy: number, jm: number, jd: number): number {
   // 0 = Saturday (شنبه), 6 = Friday (جمعه)
   const { gy, gm, gd } = jalaliToGregorian(jy, jm, jd);
-  const jsDay = new Date(Date.UTC(gy, gm - 1, gd)).getUTCDay(); // 0=Sun..6=Sat
+  const jsDay = new Date(Date.UTC(gy, gm - 1, gd, 12, 0, 0)).getUTCDay(); // 0=Sun..6=Sat
   return (jsDay + 1) % 7;
+}
+
+function toFaDigits(v: string | number): string {
+  return String(v ?? '').replace(/\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[Number(d)]);
+}
+
+function toEnDigits(v: string | number): string {
+  return String(v ?? '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+export function formatJalaliWeekdayDate(
+  sessionDate?: string | null,
+  jalaliDate?: string | null
+): { weekdayFa: string; fullDateFa: string } {
+  const gRaw = toEnDigits(sessionDate || '').trim();
+  const gMatch = gRaw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (gMatch) {
+    const gy = Number(gMatch[1]);
+    const gm = Number(gMatch[2]);
+    const gd = Number(gMatch[3]);
+    const { jy, jm, jd } = gregorianToJalali(gy, gm, gd);
+    const jsDay = new Date(Date.UTC(gy, gm - 1, gd, 12, 0, 0)).getUTCDay();
+    const weekdayFa = JALALI_WEEKDAYS_FULL[(jsDay + 1) % 7] || 'شنبه';
+    const monthName = JALALI_MONTHS[Math.max(0, Math.min(11, jm - 1))] || '';
+    return { weekdayFa, fullDateFa: `${toFaDigits(jd)} ${monthName} ${toFaDigits(jy)}` };
+  }
+
+  const jRaw = toEnDigits(jalaliDate || '').trim();
+  const jMatch = jRaw.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+  if (jMatch) {
+    const jy = Number(jMatch[1]);
+    const jm = Number(jMatch[2]);
+    const jd = Number(jMatch[3]);
+    const weekdayFa = JALALI_WEEKDAYS_FULL[getJalaliWeekday(jy, jm, jd)] || 'شنبه';
+    const monthName = JALALI_MONTHS[Math.max(0, Math.min(11, jm - 1))] || '';
+    return { weekdayFa, fullDateFa: `${toFaDigits(jd)} ${monthName} ${toFaDigits(jy)}` };
+  }
+
+  return { weekdayFa: '', fullDateFa: jalaliDate ? toFaDigits(jalaliDate) : '—' };
 }

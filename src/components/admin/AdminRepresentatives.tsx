@@ -36,7 +36,12 @@ export const AdminRepresentatives: React.FC<AdminRepresentativesProps> = ({ even
 
   // Create Group Form
   const [groupName, setGroupName] = useState('');
-  const [groupPerms, setGroupPerms] = useState<string[]>(['view_selected_events', 'create_order', 'view_own_orders', 'view_commissions']);
+  const [groupPerms, setGroupPerms] = useState<string[]>([
+    'view_selected_events',
+    'rep_issue_ticket',
+    'rep_view_tickets',
+    'rep_check_in',
+  ]);
 
   async function load() {
     const res = await apiRequest<any>('/api/admin/representatives');

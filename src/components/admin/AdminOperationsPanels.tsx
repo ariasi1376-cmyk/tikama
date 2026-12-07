@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BadgeCheck,
   Ban,
@@ -6,93 +6,331 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   Edit3,
   Image as ImageIcon,
   KeyRound,
-  Lock,
   MessageSquare,
+  Plus,
   Save,
   Search,
   Settings,
   Ticket,
   Trash2,
-  Unlock,
   Upload,
   X,
   AlertCircle,
 } from 'lucide-react';
-import { apiRequest, formatJalaliFromIso, formatNumberFa, formatToman, statusLabelFa } from '../../lib/api';
-import type { EventSession, IssuedTicket, ReviewItem, SeatLockRecord } from '../../types/tikama';
+import { apiRequest, downloadAuthPdf, formatJalaliFromIso, formatNumberFa, formatToman, getAuthToken, statusLabelFa } from '../../lib/api';
+import { formatJalaliString, getTodayJalali, jalaliToGregorianIsoDate, utcIsoToTehranParts } from '../../lib/jalali';
+import type { EventItem, EventSession, IssuedTicket, ReviewItem } from '../../types/tikama';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
 
 // =========================================================================
 // 1. SESSIONS MANAGER
 // =========================================================================
-export const AdminSessionsManager: React.FC<{ onChanged?: () => void }> = ({ onChanged }) => {
+const ACCESS_LABELS: Record<string, { text: string; cls: string }> = {
+  public: { text: 'عمومی (سایت + نماینده)', cls: 'text-emerald-600 dark:text-emerald-400' },
+  reps_only: { text: 'اختصاصی نمایندگان', cls: 'text-amber-600 dark:text-amber-400' },
+  draft: { text: 'پیش‌نویس', cls: 'text-slate-400' },
+};
+
+const ONLINE_SALE_LABELS: Record<string, string> = {
+  active: 'فروش آنلاین فعال',
+  scheduled: 'زمان‌بندی با شمارنده',
+  paused: 'توقف موقت آنلاین',
+  disabled: 'آنلاین غیرفعال',
+  sold_out: 'تکمیل ظرفیت',
+};
+
+export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEventId?: number | null }> = ({
+  onChanged,
+  initialEventId = null,
+}) => {
+  const todayJ = useMemo(() => getTodayJalali(), []);
+  const defaultGreg = useMemo(() => jalaliToGregorianIsoDate(todayJ.jy, todayJ.jm, Math.min(28, todayJ.jd + 2)), [todayJ]);
+  const defaultJal = useMemo(() => formatJalaliString(todayJ.jy, todayJ.jm, Math.min(28, todayJ.jd + 2)), [todayJ]);
+
   const [sessions, setSessions] = useState<EventSession[]>([]);
+  const [eventsList, setEventsList] = useState<EventItem[]>([]);
+  const [eventFilter, setEventFilter] = useState<string>(initialEventId ? String(initialEventId) : 'all');
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<EventSession | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [savingNew, setSavingNew] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [scheduleConfirm, setScheduleConfirm] = useState<{ message: string; issuedCount: number } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<EventSession | null>(null);
 
-  const load = async () => {
-    const res = await apiRequest<{ sessions: EventSession[] }>(`/api/admin/sessions?search=${encodeURIComponent(search)}`);
-    setSessions(res.sessions || []);
+  const [newSess, setNewSess] = useState({
+    event_id: initialEventId ? String(initialEventId) : '',
+    title: 'سانس جدید',
+    session_date: defaultGreg,
+    jalali_date: defaultJal,
+    start_time: '20:30',
+    end_time: '22:30',
+    sale_type: 'seated' as 'seated' | 'capacity',
+    capacity: 120,
+    price_toman: 350000,
+    site_commission_percent: 5,
+    access_status: 'public' as 'draft' | 'reps_only' | 'public',
+    rep_access_enabled: true,
+    online_sale_status: 'active' as 'disabled' | 'scheduled' | 'active' | 'paused',
+    timer_enabled: false,
+    allow_late_rep_sale: false,
+    sale_starts_at: '' as string,
+    badge_text: '',
+    badge_color: 'violet',
+    badge_active: false,
+  });
+
+  useEffect(() => {
+    if (initialEventId) {
+      setEventFilter(String(initialEventId));
+      setNewSess((prev) => ({ ...prev, event_id: String(initialEventId) }));
+    }
+  }, [initialEventId]);
+
+  const load = async (evId = eventFilter) => {
+    try {
+      const [sessRes, evRes] = await Promise.all([
+        apiRequest<{ sessions: EventSession[] }>(
+          `/api/admin/sessions?event_id=${encodeURIComponent(evId)}&search=${encodeURIComponent(search)}`
+        ),
+        apiRequest<{ events: EventItem[] }>('/api/admin/events'),
+      ]);
+      setSessions(sessRes.sessions || []);
+      const evs = evRes.events || [];
+      setEventsList(evs);
+      if (evs.length > 0 && !newSess.event_id) {
+        const picked = (initialEventId && evs.find((x) => x.id === initialEventId)) || evs[0];
+        setNewSess((prev) => ({
+          ...prev,
+          event_id: String(picked.id),
+          sale_type: picked.has_seat_map ? 'seated' : 'capacity',
+          price_toman: Number(picked.base_price_toman || 350000),
+        }));
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در بارگذاری فهرست سانس‌ها');
+    }
   };
 
   useEffect(() => {
-    load();
-  }, []);
+    load(eventFilter);
+  }, [eventFilter]);
 
-  const saveEdit = async () => {
+  const handleSelectEventForNew = (evIdStr: string) => {
+    const picked = eventsList.find((x) => String(x.id) === evIdStr);
+    setNewSess((prev) => ({
+      ...prev,
+      event_id: evIdStr,
+      sale_type: picked ? (picked.has_seat_map ? 'seated' : 'capacity') : prev.sale_type,
+      price_toman: picked ? Number(picked.base_price_toman || prev.price_toman) : prev.price_toman,
+    }));
+  };
+
+  const createSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setFeedback('');
+    if (!newSess.event_id) {
+      setErrorMsg('ابتدا رویداد مرتبط با سانس را انتخاب کنید.');
+      return;
+    }
+    setSavingNew(true);
+    try {
+      await apiRequest(`/api/admin/events/${newSess.event_id}/sessions`, {
+        method: 'POST',
+        body: JSON.stringify({
+          title: newSess.title.trim(),
+          session_date: newSess.session_date,
+          jalali_date: newSess.jalali_date,
+          start_time: newSess.start_time,
+          end_time: newSess.end_time,
+          sale_type: newSess.sale_type,
+          capacity: newSess.capacity,
+          price_toman: newSess.price_toman,
+          site_commission_percent: newSess.site_commission_percent,
+          access_status: newSess.access_status,
+          rep_access_enabled: newSess.rep_access_enabled,
+          online_sale_status: newSess.online_sale_status,
+          timer_enabled: newSess.timer_enabled || newSess.online_sale_status === 'scheduled',
+          allow_late_rep_sale: newSess.allow_late_rep_sale,
+          sale_starts_at: newSess.sale_starts_at || null,
+          badge_text: newSess.badge_text,
+          badge_color: newSess.badge_color,
+          badge_active: Boolean(newSess.badge_active && newSess.badge_text.trim()),
+        }),
+      });
+      setCreating(false);
+      setFeedback('سانس جدید با موفقیت ایجاد شد (همراه با اتصال کامل به نقشه سالن، قیمت‌گذاری و قفل‌های دائمی رویداد).');
+      await load(eventFilter);
+      onChanged?.();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در ایجاد سانس جدید');
+    } finally {
+      setSavingNew(false);
+    }
+  };
+
+  const saveEdit = async (confirmScheduleChange = false) => {
     if (!editing) return;
-    await apiRequest(`/api/admin/sessions/${editing.id}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        title: editing.title,
-        session_date: editing.session_date,
-        jalali_date: editing.jalali_date,
-        start_time: editing.start_time,
-        end_time: editing.end_time || '',
-        capacity: editing.capacity,
-        price_toman: editing.price_toman,
-        site_commission_percent: editing.site_commission_percent ?? 5,
-        sale_starts_at: editing.sale_starts_at || null,
-        sale_ends_at: editing.sale_ends_at || null,
-        badge_text: editing.badge_text || '',
-        badge_color: editing.badge_color || 'violet',
-        badge_active: Boolean(editing.badge_active && editing.badge_text),
-        allow_late_rep_sale: Boolean(editing.allow_late_rep_sale),
-        status: editing.status,
-      }),
-    });
-    setEditing(null);
-    setFeedback('تغییرات سانس در دیتابیس ذخیره شد.');
-    await load();
-    onChanged?.();
+    setErrorMsg('');
+    setFeedback('');
+    setSavingEdit(true);
+    try {
+      const token = getAuthToken();
+      const res = await fetch(`/api/admin/sessions/${editing.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          title: editing.title,
+          session_date: editing.session_date,
+          jalali_date: editing.jalali_date,
+          start_time: editing.start_time,
+          end_time: editing.end_time || '',
+          capacity: editing.capacity,
+          price_toman: editing.price_toman,
+          site_commission_percent: editing.site_commission_percent ?? 5,
+          sale_starts_at: editing.sale_starts_at || null,
+          sale_ends_at: editing.sale_ends_at || null,
+          badge_text: editing.badge_text || '',
+          badge_color: editing.badge_color || 'violet',
+          badge_active: Boolean(editing.badge_active && editing.badge_text),
+          allow_late_rep_sale: Boolean(editing.allow_late_rep_sale),
+          access_status: editing.access_status || 'public',
+          rep_access_enabled: editing.rep_access_enabled !== 0,
+          online_sale_status: editing.online_sale_status || 'active',
+          timer_enabled: Boolean(editing.timer_enabled) || editing.online_sale_status === 'scheduled',
+          status: editing.status,
+          confirmScheduleChange,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 409 && data.requiresScheduleConfirmation) {
+        setScheduleConfirm({
+          message: data.error || 'تغییر زمان سانس روی بلیت‌های صادرشده اثر می‌گذارد.',
+          issuedCount: Number(data.issuedCount || 0),
+        });
+        return;
+      }
+      if (!res.ok) {
+        setErrorMsg(data.error || 'خطا در ذخیره تغییرات سانس');
+        return;
+      }
+      setEditing(null);
+      setScheduleConfirm(null);
+      setFeedback(
+        data.notifiedBuyers > 0
+          ? `تغییرات سانس ذخیره شد و اطلاع‌رسانی به ${formatNumberFa(data.notifiedBuyers)} خریدار ثبت گردید.`
+          : 'تغییرات سانس در دیتابیس ذخیره شد.'
+      );
+      await load(eventFilter);
+      onChanged?.();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'خطا در ارتباط با سرور');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const executeDeleteSession = async (session: EventSession) => {
+    setErrorMsg('');
+    setFeedback('');
+    try {
+      const token = getAuthToken();
+      const res = await fetch(`/api/admin/sessions/${session.id}`, {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setDeleteConfirm(null);
+        setErrorMsg(data.error || 'حذف این سانس مجاز نیست.');
+        return;
+      }
+      setDeleteConfirm(null);
+      setFeedback('سانس با موفقیت از دیتابیس حذف شد.');
+      await load(eventFilter);
+      onChanged?.();
+    } catch (err: any) {
+      setErrorMsg(err.message || 'خطا در حذف سانس');
+    }
   };
 
   const copySession = async (id: number) => {
-    await apiRequest(`/api/admin/sessions/${id}/copy`, { method: 'POST' });
-    setFeedback('نسخه کپی از سانس همراه با نقشه صندلی ایجاد شد.');
-    await load();
+    setErrorMsg('');
+    setFeedback('');
+    try {
+      await apiRequest(`/api/admin/sessions/${id}/copy`, { method: 'POST' });
+      setFeedback('نسخه کپی از سانس همراه با نقشه صندلی و کنترل‌ها ایجاد شد.');
+      await load(eventFilter);
+      onChanged?.();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'خطا در کپی کردن سانس');
+    }
   };
+
+  const newSaleStartsParts = useMemo(() => utcIsoToTehranParts(newSess.sale_starts_at), [newSess.sale_starts_at]);
+  const editSaleStartsParts = useMemo(() => utcIsoToTehranParts(editing?.sale_starts_at), [editing?.sale_starts_at]);
+  const selectedNewEvent = useMemo(
+    () => eventsList.find((ev) => String(ev.id) === newSess.event_id) || null,
+    [eventsList, newSess.event_id]
+  );
 
   return (
     <div className="space-y-4 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
           <CalendarClock className="w-5 h-5 text-[var(--tikama-primary)]" />
-          مدیریت سانس‌ها، زمان‌بندی فروش و برچسب‌ها
+          مدیریت جامع سانس‌ها، سطح دسترسی و زمان‌بندی فروش
         </h2>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={eventFilter}
+            onChange={(e) => setEventFilter(e.target.value)}
+            className="px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] font-semibold"
+          >
+            <option value="all">همه رویدادها</option>
+            {eventsList.map((ev) => (
+              <option key={ev.id} value={String(ev.id)}>
+                {ev.title}
+              </option>
+            ))}
+          </select>
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="جست‌وجو عنوان سانس یا رویداد..."
-            className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] min-w-[220px]"
+            className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] min-w-[200px]"
           />
-          <button type="button" onClick={load} className="px-4 py-2 rounded-xl bg-[var(--tikama-primary)] text-white font-bold">
+          <button
+            type="button"
+            onClick={() => load(eventFilter)}
+            className="px-4 py-2 rounded-xl bg-[var(--tikama-primary)] text-white font-bold cursor-pointer"
+          >
             جست‌وجو
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCreating((v) => !v);
+              setEditing(null);
+              setErrorMsg('');
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            افزودن سانس جدید
           </button>
         </div>
       </div>
@@ -102,15 +340,285 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void }> = ({ onC
           {feedback}
         </div>
       )}
+      {errorMsg && (
+        <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-700 dark:text-rose-300 font-semibold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {/* Create New Session Drawer/Card (works even after event publish!) */}
+      {creating && (
+        <form onSubmit={createSession} className="p-5 rounded-2xl border-2 border-emerald-500 bg-white dark:bg-[#141720] space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="font-black text-sm text-slate-900 dark:text-white">افزودن سانس جدید به رویداد (حتی پس از انتشار)</h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                سانس جدید نقشه سالن، قیمت‌گذاری اختصاصی و صندلی‌های قفل دائمی (مشکی) رویداد را به‌صورت خودکار به ارث می‌برد و موجودی صندلی‌های آن مستقل است.
+              </p>
+            </div>
+            <button type="button" onClick={() => setCreating(false)} className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">رویداد هدف *</label>
+              <select
+                required
+                value={newSess.event_id}
+                onChange={(e) => handleSelectEventForNew(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-bold"
+              >
+                <option value="">انتخاب رویداد...</option>
+                {eventsList.map((ev) => (
+                  <option key={ev.id} value={String(ev.id)}>
+                    {ev.title} {ev.is_archived ? '(آرشیو)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">عنوان سانس *</label>
+              <input
+                required
+                value={newSess.title}
+                onChange={(e) => setNewSess({ ...newSess, title: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">نوع سانس</label>
+              <select
+                value={newSess.sale_type}
+                onChange={(e) => setNewSess({ ...newSess, sale_type: e.target.value as 'seated' | 'capacity' })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-bold"
+              >
+                <option value="seated" disabled={Boolean(selectedNewEvent && !selectedNewEvent.has_seat_map)}>
+                  صندلی‌دار (متصل به نقشه سالن رویداد)
+                </option>
+                <option value="capacity">ظرفیت‌آزاد (بدون صندلی)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <JalaliDateTimePicker
+              label="تاریخ و ساعت اجرای سانس (شمسی) *"
+              gregorianDate={newSess.session_date}
+              jalaliDate={newSess.jalali_date}
+              time={newSess.start_time}
+              onChange={(v) => setNewSess({ ...newSess, session_date: v.gregorianDate, jalali_date: v.jalaliDate, start_time: v.time })}
+            />
+            <JalaliDateTimePicker
+              label="زمان شروع فروش اینترنتی (شمارنده — اختیاری)"
+              gregorianDate={newSaleStartsParts.gregorianDate}
+              jalaliDate={newSaleStartsParts.jalaliDate}
+              time={newSaleStartsParts.time}
+              optional
+              onChange={(v) =>
+                setNewSess({
+                  ...newSess,
+                  sale_starts_at: v.utcIso,
+                  online_sale_status: v.utcIso ? 'scheduled' : 'active',
+                  timer_enabled: Boolean(v.utcIso),
+                })
+              }
+            />
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">ظرفیت</label>
+                <input
+                  type="number"
+                  disabled={newSess.sale_type === 'seated'}
+                  value={newSess.capacity}
+                  onChange={(e) => setNewSess({ ...newSess, capacity: Math.max(1, Number(e.target.value)) })}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-data disabled:opacity-50"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">قیمت پایه</label>
+                <input
+                  type="number"
+                  value={newSess.price_toman}
+                  onChange={(e) => setNewSess({ ...newSess, price_toman: Math.max(0, Number(e.target.value)) })}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-data"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">کارمزد (%)</label>
+                <input
+                  type="number"
+                  value={newSess.site_commission_percent}
+                  onChange={(e) => setNewSess({ ...newSess, site_commission_percent: Number(e.target.value) })}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-data"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 3-Axis Independent Session Controls */}
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#0f1117] border border-slate-200 dark:border-white/10 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">۱. نوع انتشار سانس</label>
+                <select
+                  value={newSess.access_status}
+                  onChange={(e) => {
+                    const v = e.target.value as 'draft' | 'reps_only' | 'public';
+                    setNewSess({
+                      ...newSess,
+                      access_status: v,
+                      rep_access_enabled: v === 'reps_only' ? true : newSess.rep_access_enabled,
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] font-bold"
+                >
+                  <option value="public">عمومی (سایت و نمایندگان)</option>
+                  <option value="reps_only">اختصاصی نمایندگان (مخفی از سایت)</option>
+                  <option value="draft">پیش‌نویس</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">۳. وضعیت فروش اینترنتی</label>
+                <select
+                  value={newSess.online_sale_status}
+                  onChange={(e) => {
+                    const v = e.target.value as 'disabled' | 'scheduled' | 'active' | 'paused';
+                    setNewSess({
+                      ...newSess,
+                      online_sale_status: v,
+                      timer_enabled: v === 'scheduled',
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] font-bold"
+                >
+                  <option value="active">فعال (فوری)</option>
+                  <option value="scheduled">زمان‌بندی‌شده (با شمارش معکوس)</option>
+                  <option value="paused">توقف موقت فروش اینترنتی</option>
+                  <option value="disabled">فروش اینترنتی غیرفعال</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">برچسب اختیاری</label>
+                <input
+                  value={newSess.badge_text}
+                  onChange={(e) => setNewSess({ ...newSess, badge_text: e.target.value, badge_active: Boolean(e.target.value.trim()) })}
+                  placeholder="مثلاً: تمدید شد"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720]"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-5">
+              <label className="flex items-center gap-2 font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newSess.rep_access_enabled}
+                  onChange={(e) => setNewSess({ ...newSess, rep_access_enabled: e.target.checked })}
+                />
+                ۲. دسترسی صدور بلیت برای نماینده فروش فعال باشد (مستقل از شمارش معکوس)
+              </label>
+              <label className="flex items-center gap-2 font-semibold text-slate-500 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newSess.allow_late_rep_sale}
+                  onChange={(e) => setNewSess({ ...newSess, allow_late_rep_sale: e.target.checked })}
+                />
+                مجوز صدور نماینده پس از مهلت ۲۰ دقیقه
+              </label>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2">
+            <button type="button" onClick={() => setCreating(false)} className="px-4 py-2 rounded-xl border border-slate-300 dark:border-white/15 font-bold cursor-pointer">
+              انصراف
+            </button>
+            <button type="submit" disabled={savingNew} className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold cursor-pointer disabled:opacity-50">
+              <Save className="w-4 h-4" />
+              {savingNew ? 'در حال ایجاد...' : 'ثبت و ایجاد سانس'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Inline Guarded Delete Confirmation */}
+      {deleteConfirm && (
+        <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border-2 border-rose-500/40 space-y-3">
+          <div className="font-extrabold text-rose-700 dark:text-rose-300">
+            تایید حذف سانس «{deleteConfirm.title}» ({deleteConfirm.event_title})
+          </div>
+          <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+            این سانس هیچ بلیت فروخته‌شده یا بلیت مهمانی ندارد و حذف آن بلامانع است. آیا از حذف دائمی آن اطمینان دارید؟
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => executeDeleteSession(deleteConfirm)}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+            >
+              تایید و حذف دائمی سانس
+            </button>
+            <button
+              type="button"
+              onClick={() => setDeleteConfirm(null)}
+              className="px-4 py-2 rounded-xl border border-slate-300 dark:border-white/15 font-bold"
+            >
+              انصراف
+            </button>
+          </div>
+        </div>
+      )}
 
       {editing && (
         <div className="p-5 rounded-2xl border-2 border-[var(--tikama-primary)] bg-white dark:bg-[#141720] space-y-4">
           <div className="flex items-center justify-between">
-            <h3 className="font-bold text-sm text-slate-900 dark:text-white">ویرایش سانس: {editing.event_title}</h3>
-            <button type="button" onClick={() => setEditing(null)} className="p-1 text-slate-400 hover:text-rose-500">
+            <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+              ویرایش سانس: {editing.event_title} — {editing.title}
+              {Number(editing.issued_tickets_count || 0) > 0 && (
+                <span className="mr-2 text-[11px] font-bold text-amber-600">
+                  ({formatNumberFa(Number(editing.issued_tickets_count))} بلیت صادرشده)
+                </span>
+              )}
+            </h3>
+            <button
+              type="button"
+              onClick={() => {
+                setEditing(null);
+                setScheduleConfirm(null);
+              }}
+              className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+            >
               <X className="w-4 h-4" />
             </button>
           </div>
+
+          {scheduleConfirm && (
+            <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border-2 border-amber-500/50 space-y-2.5">
+              <div className="font-extrabold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                هشدار تغییر زمان سانس دارای بلیت صادرشده ({formatNumberFa(scheduleConfirm.issuedCount)} بلیت)
+              </div>
+              <p className="text-amber-900/90 dark:text-amber-200 leading-relaxed">{scheduleConfirm.message}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => saveEdit(true)}
+                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold cursor-pointer"
+                >
+                  تایید تغییر زمان و ثبت اطلاع‌رسانی خریداران
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScheduleConfirm(null)}
+                  className="px-3.5 py-2 rounded-xl border border-amber-400/50 text-amber-800 dark:text-amber-200 font-bold"
+                >
+                  انصراف از تغییر زمان
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
               <label className="block text-[11px] text-slate-500 mb-1">عنوان سانس</label>
@@ -125,7 +633,10 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void }> = ({ onC
               gregorianDate={editing.session_date}
               jalaliDate={editing.jalali_date}
               time={editing.start_time}
-              onChange={(v) => setEditing({ ...editing, session_date: v.gregorianDate, jalali_date: v.jalaliDate, start_time: v.time })}
+              onChange={(v) => {
+                setScheduleConfirm(null);
+                setEditing({ ...editing, session_date: v.gregorianDate, jalali_date: v.jalaliDate, start_time: v.time });
+              }}
             />
             <div>
               <label className="block text-[11px] text-slate-500 mb-1">قیمت (تومان) / ظرفیت / کارمزد (%)</label>
@@ -138,6 +649,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void }> = ({ onC
                 />
                 <input
                   type="number"
+                  min={Number(editing.issued_tickets_count || 0)}
                   value={editing.capacity}
                   onChange={(e) => setEditing({ ...editing, capacity: Number(e.target.value) })}
                   className="px-2 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117]"
@@ -152,65 +664,135 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void }> = ({ onC
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">زمان شروع فروش (ISO UTC یا خالی برای فوری)</label>
-              <input
-                dir="ltr"
-                value={editing.sale_starts_at || ''}
-                onChange={(e) => setEditing({ ...editing, sale_starts_at: e.target.value })}
-                placeholder="2026-12-05T10:00:00.000Z"
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-data"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">برچسب اختیاری سانس (مثلاً ظرفیت محدود)</label>
-              <div className="flex items-center gap-2">
-                <input
-                  value={editing.badge_text || ''}
-                  onChange={(e) => setEditing({ ...editing, badge_text: e.target.value, badge_active: e.target.value.trim() ? 1 : 0 })}
-                  className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117]"
-                />
+          {/* 3 Independent Session Controls */}
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#0f1117] border border-slate-200 dark:border-white/10 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">۱. نوع انتشار و دسترسی سانس</label>
                 <select
-                  value={editing.badge_color || 'violet'}
-                  onChange={(e) => setEditing({ ...editing, badge_color: e.target.value })}
-                  className="px-2 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117]"
+                  value={editing.access_status || 'public'}
+                  onChange={(e) => {
+                    const val = e.target.value as 'draft' | 'reps_only' | 'public';
+                    setEditing({
+                      ...editing,
+                      access_status: val,
+                      rep_access_enabled: val === 'reps_only' ? 1 : editing.rep_access_enabled,
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] font-bold"
                 >
-                  <option value="violet">بنفش</option>
-                  <option value="rose">قرمز</option>
-                  <option value="amber">طلایی</option>
-                  <option value="emerald">سبز</option>
-                  <option value="sky">آبی</option>
+                  <option value="public">عمومی (سایت + نمایندگان)</option>
+                  <option value="reps_only">اختصاصی نمایندگان (مخفی از سایت عمومی)</option>
+                  <option value="draft">پیش‌نویس (مخفی)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">۳. وضعیت فروش اینترنتی (سایت)</label>
+                <select
+                  value={editing.online_sale_status || 'active'}
+                  onChange={(e) => {
+                    const val = e.target.value as 'disabled' | 'scheduled' | 'active' | 'paused' | 'sold_out';
+                    setEditing({
+                      ...editing,
+                      online_sale_status: val,
+                      timer_enabled: val === 'scheduled' ? 1 : 0,
+                      status: val === 'paused' ? 'paused' : val === 'sold_out' ? 'sold_out' : editing.status === 'cancelled' ? 'cancelled' : 'on_sale',
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] font-bold"
+                >
+                  <option value="active">فعال (فوری)</option>
+                  <option value="scheduled">زمان‌بندی‌شده (دارای شمارش معکوس)</option>
+                  <option value="paused">توقف موقت فروش اینترنتی</option>
+                  <option value="disabled">فروش اینترنتی غیرفعال</option>
+                  <option value="sold_out">ظرفیت تکمیل</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">وضعیت کلی عملیاتی سانس</label>
+                <select
+                  value={editing.status}
+                  onChange={(e) => setEditing({ ...editing, status: e.target.value as any })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720]"
+                >
+                  <option value="on_sale">عادی / فعال</option>
+                  <option value="paused">توقف فروش</option>
+                  <option value="sold_out">ظرفیت تکمیل</option>
+                  <option value="cancelled">لغوشده</option>
                 </select>
               </div>
             </div>
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">وضعیت سانس</label>
-              <select
-                value={editing.status}
-                onChange={(e) => setEditing({ ...editing, status: e.target.value as any })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117]"
-              >
-                <option value="on_sale">در حال فروش</option>
-                <option value="paused">توقف فروش</option>
-                <option value="sold_out">ظرفیت تکمیل</option>
-                <option value="cancelled">لغوشده</option>
-              </select>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <JalaliDateTimePicker
+                label="زمان شروع فروش اینترنتی / شمارش معکوس (شمسی — اختیاری)"
+                gregorianDate={editSaleStartsParts.gregorianDate}
+                jalaliDate={editSaleStartsParts.jalaliDate}
+                time={editSaleStartsParts.time}
+                optional
+                onChange={(v) =>
+                  setEditing({
+                    ...editing,
+                    sale_starts_at: v.utcIso || null,
+                    online_sale_status: v.utcIso ? 'scheduled' : 'active',
+                    timer_enabled: v.utcIso ? 1 : 0,
+                  })
+                }
+              />
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1.5">برچسب اختیاری سانس (مثلاً ظرفیت محدود)</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    value={editing.badge_text || ''}
+                    onChange={(e) => setEditing({ ...editing, badge_text: e.target.value, badge_active: e.target.value.trim() ? 1 : 0 })}
+                    className="flex-1 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720]"
+                  />
+                  <select
+                    value={editing.badge_color || 'violet'}
+                    onChange={(e) => setEditing({ ...editing, badge_color: e.target.value })}
+                    className="px-2 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720]"
+                  >
+                    <option value="violet">بنفش</option>
+                    <option value="rose">قرمز</option>
+                    <option value="amber">طلایی</option>
+                    <option value="emerald">سبز</option>
+                    <option value="sky">آبی</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-5 pt-1">
+              <label className="flex items-center gap-2 cursor-pointer font-bold">
+                <input
+                  type="checkbox"
+                  checked={editing.rep_access_enabled !== 0}
+                  onChange={(e) => setEditing({ ...editing, rep_access_enabled: e.target.checked ? 1 : 0 })}
+                />
+                ۲. دسترسی صدور بلیت نماینده فروش فعال باشد (مستقل از زمان‌بندی سایت)
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-500">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editing.allow_late_rep_sale)}
+                  onChange={(e) => setEditing({ ...editing, allow_late_rep_sale: e.target.checked ? 1 : 0 })}
+                />
+                مجوز فروش دیرهنگام نماینده (پس از مهلت ۲۰ دقیقه قبل از اجرا)
+              </label>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-white/10">
-            <label className="flex items-center gap-2 cursor-pointer font-semibold">
-              <input
-                type="checkbox"
-                checked={Boolean(editing.allow_late_rep_sale)}
-                onChange={(e) => setEditing({ ...editing, allow_late_rep_sale: e.target.checked ? 1 : 0 })}
-              />
-              مجوز فروش دیرهنگام نماینده (پس از مهلت ۲۰ دقیقه قبل از اجرا)
-            </label>
-            <button type="button" onClick={saveEdit} className="flex items-center gap-1.5 px-5 py-2 rounded-xl bg-emerald-600 text-white font-bold">
+          <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100 dark:border-white/10">
+            <button
+              type="button"
+              disabled={savingEdit}
+              onClick={() => saveEdit(false)}
+              className="flex items-center gap-1.5 px-5 py-2 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer disabled:opacity-50"
+            >
               <Save className="w-4 h-4" />
-              ذخیره تغییرات سانس
+              {savingEdit ? 'در حال ذخیره...' : 'ذخیره تغییرات سانس'}
             </button>
           </div>
         </div>
@@ -222,59 +804,107 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void }> = ({ onC
             <tr>
               <th className="p-3">رویداد / سانس</th>
               <th className="p-3">تاریخ و ساعت</th>
-              <th className="p-3">نوع / نقشه</th>
               <th className="p-3">فروش / مهمان / ظرفیت</th>
-              <th className="p-3">وضعیت واقعی سرور</th>
-              <th className="p-3">برچسب</th>
+              <th className="p-3">۱. انتشار</th>
+              <th className="p-3">۲. نماینده</th>
+              <th className="p-3">۳. فروش آنلاین</th>
               <th className="p-3">عملیات</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-            {sessions.map((s) => (
-              <tr key={s.id}>
-                <td className="p-3">
-                  <div className="font-bold text-slate-900 dark:text-white">{s.event_title}</div>
-                  <div className="text-slate-500">{s.title}</div>
-                </td>
-                <td className="p-3 font-data">
-                  {s.jalali_date} · {s.start_time}
-                </td>
-                <td className="p-3">
-                  {s.sale_type === 'capacity' ? 'ظرفیت آزاد' : s.hall_map_name || 'نقشه صندلی'}
-                </td>
-                <td className="p-3 font-data">
-                  {formatNumberFa(s.sold_count)} فروش / {formatNumberFa(s.guest_count || 0)} مهمان / {formatNumberFa(s.capacity)} کل
-                </td>
-                <td className="p-3">
-                  <span
-                    className={`font-bold ${
-                      s.availability?.effective_status === 'on_sale'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : s.availability?.effective_status === 'scheduled'
-                          ? 'text-sky-600 dark:text-sky-400'
-                          : 'text-rose-500'
-                    }`}
-                  >
-                    {s.availability?.effective_status === 'sales_closed_cutoff'
-                      ? 'بسته (مهلت ۲۰ دقیقه)'
-                      : s.availability?.effective_status === 'scheduled'
-                        ? 'زمان‌بندی‌شده'
-                        : statusLabelFa(s.availability?.effective_status || s.status)}
-                  </span>
-                </td>
-                <td className="p-3">{s.badge_active && s.badge_text ? s.badge_text : '—'}</td>
-                <td className="p-3">
-                  <div className="flex items-center gap-1.5">
-                    <button type="button" onClick={() => setEditing(s)} className="p-1.5 rounded-lg border border-slate-200 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/10" title="ویرایش">
-                      <Edit3 className="w-3.5 h-3.5" />
-                    </button>
-                    <button type="button" onClick={() => copySession(s.id)} className="p-1.5 rounded-lg border border-slate-200 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/10" title="کپی سانس">
-                      <Copy className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            ))}
+            {sessions.map((s) => {
+              const hasIssued = Number(s.issued_tickets_count || 0) > 0;
+              const accInfo = ACCESS_LABELS[s.access_status || 'public'] || ACCESS_LABELS.public;
+              const repEnabled = s.rep_access_enabled !== 0 || s.access_status === 'reps_only';
+              const onlineLbl = ONLINE_SALE_LABELS[s.online_sale_status || 'active'] || statusLabelFa(s.availability?.effective_status || s.status);
+              return (
+                <tr key={s.id}>
+                  <td className="p-3">
+                    <div className="font-bold text-slate-900 dark:text-white">{s.event_title}</div>
+                    <div className="text-slate-500">
+                      {s.title} · {s.sale_type === 'capacity' ? 'ظرفیت آزاد' : s.hall_map_name || 'نقشه صندلی'}
+                    </div>
+                  </td>
+                  <td className="p-3 font-data">
+                    {s.jalali_date} · {s.start_time}
+                  </td>
+                  <td className="p-3 font-data">
+                    {formatNumberFa(s.sold_count)} فروش / {formatNumberFa(s.guest_count || 0)} مهمان / {formatNumberFa(s.capacity)} کل
+                  </td>
+                  <td className="p-3">
+                    <span className={`font-bold ${accInfo.cls}`}>{accInfo.text}</span>
+                  </td>
+                  <td className="p-3">
+                    <span className={`font-bold ${repEnabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                      {repEnabled ? 'فعال' : 'مسدود'}
+                    </span>
+                  </td>
+                  <td className="p-3">
+                    <div
+                      className={`font-bold ${
+                        s.availability?.effective_status === 'on_sale'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : s.availability?.effective_status === 'scheduled'
+                            ? 'text-sky-600 dark:text-sky-400'
+                            : 'text-rose-500'
+                      }`}
+                    >
+                      {s.status === 'cancelled' ? 'لغوشده' : onlineLbl}
+                    </div>
+                    {s.sale_starts_at && s.online_sale_status === 'scheduled' && (
+                      <div className="text-[10px] text-slate-400 font-data">
+                        شروع: {formatJalaliFromIso(s.sale_starts_at)}
+                      </div>
+                    )}
+                  </td>
+                  <td className="p-3">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreating(false);
+                          setEditing(s);
+                          setScheduleConfirm(null);
+                          setErrorMsg('');
+                        }}
+                        className="p-1.5 rounded-lg border border-slate-200 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+                        title="ویرایش سانس"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copySession(s.id)}
+                        className="p-1.5 rounded-lg border border-slate-200 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+                        title="کپی سانس"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (hasIssued) {
+                            setErrorMsg(
+                              `سانس «${s.title}» دارای ${formatNumberFa(Number(s.issued_tickets_count))} بلیت صادرشده (فروخته‌شده یا مهمان) است و حذف مستقیم آن مجاز نیست. می‌توانید وضعیت سانس را به «توقف فروش» یا «لغوشده» تغییر دهید.`
+                            );
+                            return;
+                          }
+                          setDeleteConfirm(s);
+                        }}
+                        className={`p-1.5 rounded-lg border cursor-pointer ${
+                          hasIssued
+                            ? 'border-slate-200 dark:border-white/10 text-slate-400 opacity-60 hover:bg-slate-50'
+                            : 'border-rose-200 dark:border-rose-500/30 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                        }`}
+                        title={hasIssued ? 'غیرقابل حذف (دارای بلیت صادرشده)' : 'حذف سانس'}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -289,11 +919,15 @@ export const AdminTicketsManager: React.FC = () => {
   const [filter, setFilter] = useState<'all' | 'guest' | 'used' | 'unused' | 'cancelled'>('all');
   const [search, setSearch] = useState('');
   const [tickets, setTickets] = useState<IssuedTicket[]>([]);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [pdfBusy, setPdfBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
 
   const load = async (f = filter) => {
     const res = await apiRequest<{ tickets: IssuedTicket[] }>(`/api/admin/tickets?filter=${f}&search=${encodeURIComponent(search)}`);
     setTickets(res.tickets || []);
+    setSelectedIds([]);
   };
 
   useEffect(() => {
@@ -301,9 +935,53 @@ export const AdminTicketsManager: React.FC = () => {
   }, [filter]);
 
   const cancelTicket = async (id: number) => {
+    setErr('');
     await apiRequest(`/api/admin/tickets/${id}/cancel`, { method: 'POST' });
     setMsg('بلیت باطل شد و صندلی/ظرفیت آن به‌صورت خودکار آزاد گردید.');
     await load(filter);
+  };
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedIds.length === tickets.length && tickets.length > 0) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(tickets.map((t) => t.id));
+    }
+  };
+
+  const handleDownloadSinglePdf = async (t: IssuedTicket) => {
+    setPdfBusy(true);
+    setErr('');
+    const displayNum = t.ticket_number || t.ticket_code;
+    try {
+      await downloadAuthPdf(`/api/tickets/${t.id}/pdf`, `TIKAMA-${displayNum}.pdf`);
+      setMsg(`فایل PDF بلیت ${displayNum} آماده و دانلود شد.`);
+    } catch (e: any) {
+      setErr(e?.message || 'خطا در تولید فایل PDF بلیت.');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const handleDownloadBatchPdf = async () => {
+    if (selectedIds.length === 0) return;
+    setPdfBusy(true);
+    setErr('');
+    try {
+      await downloadAuthPdf('/api/tickets/batch-pdf', `tikama-tickets-batch-${selectedIds.length}.pdf`, {
+        method: 'POST',
+        body: JSON.stringify({ ticket_ids: selectedIds }),
+      });
+      setMsg(`فایل PDF یکپارچه شامل ${formatNumberFa(selectedIds.length)} بلیت دانلود شد.`);
+    } catch (e: any) {
+      setErr(e?.message || 'خطا در تولید فایل PDF یکپارچه بلیت‌ها.');
+    } finally {
+      setPdfBusy(false);
+    }
   };
 
   const tabs = [
@@ -321,11 +999,22 @@ export const AdminTicketsManager: React.FC = () => {
           <Ticket className="w-5 h-5 text-[var(--tikama-primary)]" />
           مدیریت کامل بلیت‌های صادرشده و مهمان
         </h2>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              disabled={pdfBusy}
+              onClick={handleDownloadBatchPdf}
+              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <Download className="w-4 h-4" />
+              دانلود یکپارچه PDF ({formatNumberFa(selectedIds.length)} بلیت)
+            </button>
+          )}
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="کد بلیت، نام، موبایل یا رویداد..."
+            placeholder="شماره ۸ رقمی بلیت، نام، موبایل یا رویداد..."
             className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] min-w-[220px]"
           />
           <button type="button" onClick={() => load(filter)} className="px-4 py-2 rounded-xl bg-[var(--tikama-primary)] text-white font-bold">
@@ -350,12 +1039,22 @@ export const AdminTicketsManager: React.FC = () => {
       </div>
 
       {msg && <div className="p-3 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-semibold">{msg}</div>}
+      {err && <div className="p-3 rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-300 font-semibold">{err}</div>}
 
       <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#141720]">
         <table className="w-full text-right">
           <thead className="border-b border-slate-200 dark:border-white/10 text-slate-500">
             <tr>
-              <th className="p-3">کد بلیت</th>
+              <th className="p-3 w-10">
+                <input
+                  type="checkbox"
+                  checked={tickets.length > 0 && selectedIds.length === tickets.length}
+                  onChange={toggleSelectAll}
+                  aria-label="انتخاب همه بلیت‌ها"
+                  className="rounded border-slate-300 dark:border-white/20 accent-[var(--tikama-primary)]"
+                />
+              </th>
+              <th className="p-3">شماره بلیت</th>
               <th className="p-3">نوع</th>
               <th className="p-3">رویداد / سانس</th>
               <th className="p-3">صندلی / بخش</th>
@@ -367,8 +1066,19 @@ export const AdminTicketsManager: React.FC = () => {
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-white/5">
             {tickets.map((t) => (
-              <tr key={t.id}>
-                <td className="p-3 font-data font-bold text-[var(--tikama-primary)]">{t.ticket_code}</td>
+              <tr key={t.id} className={selectedIds.includes(t.id) ? 'bg-[var(--tikama-primary)]/5' : ''}>
+                <td className="p-3">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.includes(t.id)}
+                    onChange={() => toggleSelect(t.id)}
+                    aria-label={`انتخاب بلیت ${t.ticket_number || t.ticket_code}`}
+                    className="rounded border-slate-300 dark:border-white/20 accent-[var(--tikama-primary)]"
+                  />
+                </td>
+                <td className="p-3 font-data font-bold text-[var(--tikama-primary)] tabular-nums" dir="ltr">
+                  {t.ticket_number || t.ticket_code}
+                </td>
                 <td className="p-3">
                   {t.is_guest ? (
                     <span className="font-bold text-violet-600 dark:text-violet-400">بلیت مهمان {t.rep_code ? `(${t.rep_code})` : ''}</span>
@@ -378,9 +1088,14 @@ export const AdminTicketsManager: React.FC = () => {
                 </td>
                 <td className="p-3">
                   <div className="font-bold text-slate-900 dark:text-white">{t.event_title}</div>
-                  <div className="text-slate-400 font-data">{t.jalali_date} · {t.start_time}</div>
+                  <div className="text-slate-400 font-data">
+                    {t.weekday_fa ? `${t.weekday_fa} ` : ''}
+                    {t.formatted_date_fa || t.jalali_date} · {t.start_time}
+                  </div>
                 </td>
-                <td className="p-3 font-data">{t.seat_label} ({t.section_name})</td>
+                <td className="p-3 font-data">
+                  {t.sale_type === 'capacity' ? 'ورودی عمومی (ظرفیتی)' : `${t.seat_label} (${t.section_name})`}
+                </td>
                 <td className="p-3">
                   <div>{t.buyer_name}</div>
                   <div className="font-data text-[11px] text-slate-400">{t.buyer_mobile}</div>
@@ -388,21 +1103,32 @@ export const AdminTicketsManager: React.FC = () => {
                 <td className="p-3 font-data">{t.is_guest ? 'رایگان (مهمان)' : formatToman(t.price_toman)}</td>
                 <td className="p-3 font-bold">{statusLabelFa(t.status)}</td>
                 <td className="p-3">
-                  {t.status === 'valid' && (
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => cancelTicket(t.id)}
-                      className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400 font-bold hover:bg-rose-500/25"
+                      disabled={pdfBusy}
+                      onClick={() => handleDownloadSinglePdf(t)}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--tikama-primary)]/15 text-[var(--tikama-primary)] font-bold hover:bg-[var(--tikama-primary)]/25 inline-flex items-center gap-1 disabled:opacity-60"
                     >
-                      ابطال و آزادسازی
+                      <Download className="w-3.5 h-3.5" />
+                      PDF
                     </button>
-                  )}
+                    {t.status === 'valid' && (
+                      <button
+                        type="button"
+                        onClick={() => cancelTicket(t.id)}
+                        className="px-2.5 py-1 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400 font-bold hover:bg-rose-500/25"
+                      >
+                        ابطال و آزادسازی
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             ))}
             {tickets.length === 0 && (
               <tr>
-                <td colSpan={8} className="p-8 text-center text-slate-400">
+                <td colSpan={9} className="p-8 text-center text-slate-400">
                   بلیتی در این دسته‌بندی یافت نشد.
                 </td>
               </tr>
@@ -560,117 +1286,7 @@ export const AdminReviewsModerator: React.FC = () => {
 };
 
 // =========================================================================
-// 4. SEAT LOCKS MANAGER (SUPER ADMIN FORCE-RELEASE)
-// =========================================================================
-export const AdminSeatLocksManager: React.FC = () => {
-  const [status, setStatus] = useState<'active' | 'expired' | 'released' | 'all'>('active');
-  const [locks, setLocks] = useState<SeatLockRecord[]>([]);
-  const [msg, setMsg] = useState('');
-
-  const load = async (st = status) => {
-    const res = await apiRequest<{ locks: SeatLockRecord[] }>(`/api/admin/seat-locks?status=${st}`);
-    setLocks(res.locks || []);
-  };
-
-  useEffect(() => {
-    load(status);
-  }, [status]);
-
-  const forceRelease = async (id: number) => {
-    await apiRequest(`/api/admin/seat-locks/${id}/release`, { method: 'POST' });
-    setMsg('قفل صندلی توسط مدیر اصلی باز شد و صندلی مجدداً قابل فروش است.');
-    await load(status);
-  };
-
-  return (
-    <div className="space-y-4 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
-          <Lock className="w-5 h-5 text-orange-500" />
-          مدیریت قفل صندلی‌های نمایندگان
-        </h2>
-        <div className="flex gap-2">
-          {[
-            { id: 'active' as const, label: 'قفل‌های فعال' },
-            { id: 'expired' as const, label: 'منقضی‌شده' },
-            { id: 'released' as const, label: 'آزادشده' },
-            { id: 'all' as const, label: 'همه' },
-          ].map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setStatus(t.id)}
-              className={`px-3.5 py-2 rounded-xl font-bold ${
-                status === t.id ? 'bg-orange-500 text-white' : 'bg-white dark:bg-[#141720] border border-slate-200 dark:border-white/10'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {msg && <div className="p-3 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-semibold">{msg}</div>}
-
-      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#141720]">
-        <table className="w-full text-right">
-          <thead className="border-b border-slate-200 dark:border-white/10 text-slate-500">
-            <tr>
-              <th className="p-3">نماینده</th>
-              <th className="p-3">رویداد / سانس</th>
-              <th className="p-3">صندلی</th>
-              <th className="p-3">مدت (دقیقه)</th>
-              <th className="p-3">انقضا</th>
-              <th className="p-3">وضعیت</th>
-              <th className="p-3">عملیات</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-            {locks.map((l) => (
-              <tr key={l.id}>
-                <td className="p-3">
-                  <div className="font-bold">{l.rep_name}</div>
-                  <div className="font-data text-slate-400">{l.rep_code}</div>
-                </td>
-                <td className="p-3">
-                  <div className="font-bold">{l.event_title}</div>
-                  <div className="text-slate-400 font-data">{l.jalali_date} · {l.start_time}</div>
-                </td>
-                <td className="p-3 font-data font-bold text-orange-500">{l.seat_code}</td>
-                <td className="p-3 font-data">{formatNumberFa(l.duration_minutes)} دقیقه</td>
-                <td className="p-3 font-data">{formatJalaliFromIso(l.expires_at)}</td>
-                <td className="p-3 font-bold">
-                  {l.status === 'active' ? 'فعال (قفل)' : l.status === 'expired' ? 'منقضی‌شده' : 'آزادشده'}
-                </td>
-                <td className="p-3">
-                  {l.status === 'active' && (
-                    <button
-                      type="button"
-                      onClick={() => forceRelease(l.id)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-orange-500 text-white font-bold"
-                    >
-                      <Unlock className="w-3.5 h-3.5" /> آزادسازی اجباری
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
-            {locks.length === 0 && (
-              <tr>
-                <td colSpan={7} className="p-8 text-center text-slate-400">
-                  قفل صندلی در این وضعیت ثبت نشده است.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-};
-
-// =========================================================================
-// 5. MEDIA LIBRARY
+// 4. MEDIA LIBRARY
 // =========================================================================
 export const AdminMediaLibrary: React.FC = () => {
   const [items, setItems] = useState<{ id: number; title: string; url: string; mime_type: string; size_bytes: number }[]>([]);
@@ -812,13 +1428,11 @@ export const AdminSiteSettings: React.FC<{ onSettingsSaved?: () => void }> = ({ 
       {/* Seat Colors */}
       <div className="p-5 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#141720] space-y-4">
         <h3 className="text-sm font-black text-slate-900 dark:text-white">رنگ‌بندی وضعیت صندلی‌ها در نقشه سالن</h3>
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           {[
             { key: 'seat_color_available', label: 'صندلی آزاد' },
             { key: 'seat_color_sold', label: 'صندلی فروخته‌شده' },
-            { key: 'seat_color_guest', label: 'بلیت مهمان (نماینده)' },
-            { key: 'seat_color_locked', label: 'صندلی قفل‌شده' },
-            { key: 'seat_color_held', label: 'رزرو موقت (در حال پرداخت)' },
+            { key: 'seat_color_guest', label: 'بلیت صادرشده نماینده / مهمان' },
           ].map((item) => (
             <div key={item.key} className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 space-y-2">
               <label className="block font-bold">{item.label}</label>
@@ -838,8 +1452,8 @@ export const AdminSiteSettings: React.FC<{ onSettingsSaved?: () => void }> = ({ 
 
       {/* Operational Rules */}
       <div className="p-5 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#141720] space-y-4">
-        <h3 className="text-sm font-black text-slate-900 dark:text-white">قوانین فروش، توقف خودکار و قفل صندلی</h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <h3 className="text-sm font-black text-slate-900 dark:text-white">قوانین فروش، کارمزد و هشدار پیش از پرداخت</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className="block font-bold mb-1">توقف خودکار فروش قبل از شروع سانس (دقیقه)</label>
             <input
@@ -848,17 +1462,6 @@ export const AdminSiteSettings: React.FC<{ onSettingsSaved?: () => void }> = ({ 
               max={180}
               value={cfg.cutoff_minutes ?? '20'}
               onChange={(e) => setCfg({ ...cfg, cutoff_minutes: e.target.value })}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-data"
-            />
-          </div>
-          <div>
-            <label className="block font-bold mb-1">حداکثر مدت مجاز قفل صندلی توسط نماینده (دقیقه)</label>
-            <input
-              type="number"
-              min={5}
-              max={1440}
-              value={cfg.max_rep_lock_minutes ?? '120'}
-              onChange={(e) => setCfg({ ...cfg, max_rep_lock_minutes: e.target.value })}
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-data"
             />
           </div>
@@ -874,6 +1477,21 @@ export const AdminSiteSettings: React.FC<{ onSettingsSaved?: () => void }> = ({ 
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-data"
             />
           </div>
+        </div>
+        <div>
+          <label className="block font-bold mb-1">متن هشدار پیش از انتقال به درگاه پرداخت</label>
+          <textarea
+            rows={3}
+            value={
+              cfg.pre_payment_warning_text ??
+              'بعد از پرداخت امکان کنسلی و جابجایی نیست.\n\n● قبل از پرداخت VPN را خاموش کنید.'
+            }
+            onChange={(e) => setCfg({ ...cfg, pre_payment_warning_text: e.target.value })}
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] text-xs leading-6"
+          />
+          <p className="text-[11px] text-slate-500 mt-1">
+            این متن به‌صورت مستقیم در پایین پنجره تأیید اطلاعات خریدار و پیش از دکمه ورود به درگاه نمایش داده می‌شود.
+          </p>
         </div>
       </div>
 
@@ -957,23 +1575,14 @@ export const AdminSiteSettings: React.FC<{ onSettingsSaved?: () => void }> = ({ 
 // =========================================================================
 const PERMISSION_LABELS: Record<string, string> = {
   view_all_events: 'مشاهده تمام رویدادها',
-  view_assigned_events: 'مشاهده رویدادهای مجاز',
-  sell_ticket: 'فروش بلیت',
-  create_order: 'ثبت سفارش',
-  issue_ticket: 'صدور بلیت',
-  issue_guest_ticket: 'صدور بلیت مهمان',
-  lock_seats: 'قفل کردن صندلی بدون بلیت',
-  print_ticket: 'چاپ بلیت',
-  view_own_orders: 'مشاهده سفارش‌های خود',
-  view_other_orders: 'مشاهده سفارش سایر نمایندگان',
-  view_own_sales: 'مشاهده فروش خود',
-  view_total_sales: 'مشاهده فروش کل',
-  view_commissions: 'مشاهده پورسانت',
-  view_customer_contacts: 'مشاهده شماره تماس خریداران',
-  apply_discount: 'اعمال کد تخفیف',
-  export_reports: 'خروجی گزارش',
-  cancel_order: 'لغو سفارش',
-  refund_order: 'استرداد وجه',
+  view_selected_events: 'مشاهده رویدادهای منتخب',
+  rep_issue_ticket: 'صدور بلیت (پنل نماینده)',
+  rep_view_tickets: 'بلیت‌های صادرشده و حذف بلیت',
+  rep_view_online_report: 'گزارش فروش اینترنتی و کارمزد سایت',
+  rep_check_in: 'چک بلیت و اسکن QR با دوربین',
+  create_order: 'ثبت سفارش در سیستم',
+  view_prices: 'مشاهده قیمت بلیت‌ها',
+  view_capacity: 'مشاهده ظرفیت سالن‌ها',
 };
 
 export const AdminPermissionsManager: React.FC = () => {

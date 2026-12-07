@@ -62,43 +62,376 @@ export function toJalaliDate(dateInput: Date | string = new Date()): string {
   }
 }
 
-// Non-destructive helper: adds a column only if missing
-function ensureColumn(table: string, column: string, definition: string) {
+// Non-destructive helper: adds a column only if missing, returns true if newly added
+function ensureColumn(table: string, column: string, definition: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
   if (!cols.some((c) => c.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    return true;
+  }
+  return false;
+}
+
+export function normalizeCoordinate(value: unknown, min: number, max: number): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(String(value).trim());
+  if (!Number.isFinite(n) || n < min || n > max) return null;
+  return Number(n.toFixed(6));
+}
+
+export function sanitizeHttpUrl(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let candidate = s;
+  if (/^(neshan\.org|nshn\.ir|maps\.neshan\.org)\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.toString();
+  } catch {
+    return '';
   }
 }
 
+export function extractCoordsFromNeshanUrl(rawUrl: string): { lat: number; lng: number } | null {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  const atMatch = s.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
+  if (atMatch) {
+    const lat = normalizeCoordinate(atMatch[1], -90, 90);
+    const lng = normalizeCoordinate(atMatch[2], -180, 180);
+    if (lat !== null && lng !== null) return { lat, lng };
+  }
+  try {
+    const u = new URL(sanitizeHttpUrl(s));
+    const lat = normalizeCoordinate(u.searchParams.get('lat'), -90, 90);
+    const lng = normalizeCoordinate(u.searchParams.get('lng') || u.searchParams.get('lon'), -180, 180);
+    if (lat !== null && lng !== null) return { lat, lng };
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function resolveSafeNeshanUrl(input: {
+  neshan_url?: unknown;
+  neshan_code?: unknown;
+  geo_lat?: unknown;
+  geo_lng?: unknown;
+}): string {
+  const directUrl = sanitizeHttpUrl(input.neshan_url);
+  if (directUrl) return directUrl;
+
+  const rawCode = String(input.neshan_code || '').trim();
+  if (rawCode) {
+    const codeAsUrl = sanitizeHttpUrl(rawCode);
+    if (codeAsUrl) return codeAsUrl;
+    if (/^[a-zA-Z0-9_-]{3,40}$/.test(rawCode)) {
+      return `https://nshn.ir/${encodeURIComponent(rawCode)}`;
+    }
+    return `https://neshan.org/maps/search?term=${encodeURIComponent(rawCode)}`;
+  }
+
+  const lat = normalizeCoordinate(input.geo_lat, -90, 90);
+  const lng = normalizeCoordinate(input.geo_lng, -180, 180);
+  if (lat !== null && lng !== null) {
+    return `https://neshan.org/maps/@${lat},${lng},16z`;
+  }
+  return '';
+}
+
+export interface VenueSnapshotData {
+  venue_source: 'saved' | 'manual';
+  hall_map_id: number | null;
+  venue_name: string;
+  complex_name: string;
+  province: string;
+  city: string;
+  district: string;
+  address: string;
+  postal_code: string;
+  venue_phone: string;
+  venue_description: string;
+  neshan_code: string;
+  neshan_url: string;
+  geo_lat: number | null;
+  geo_lng: number | null;
+  neshan_resolved_url: string;
+  captured_at: string;
+}
+
+export function buildVenueSnapshot(input: Record<string, unknown>, fallback?: Record<string, unknown>): VenueSnapshotData {
+  const srcRaw = input.venue_source ?? fallback?.venue_source ?? (input.hall_map_id || fallback?.hall_map_id ? 'saved' : 'manual');
+  const venue_source: 'saved' | 'manual' = srcRaw === 'saved' ? 'saved' : 'manual';
+  const hallMapRaw = input.hall_map_id !== undefined ? input.hall_map_id : fallback?.hall_map_id;
+  const hall_map_id = hallMapRaw ? Number(hallMapRaw) || null : null;
+
+  const venue_name = String(input.venue_name ?? fallback?.venue_name ?? '').trim();
+  const complex_name = String(input.complex_name ?? fallback?.complex_name ?? '').trim();
+  const province = String(input.province ?? fallback?.province ?? '').trim();
+  const city = String(input.city ?? fallback?.city ?? '').trim();
+  const district = String(input.district ?? fallback?.district ?? '').trim();
+  const address = String(input.address ?? fallback?.address ?? venue_name).trim();
+  const postal_code = String(input.postal_code ?? fallback?.postal_code ?? '').trim();
+  const venue_phone = String(input.venue_phone ?? input.phone ?? fallback?.venue_phone ?? fallback?.phone ?? '').trim();
+  const venue_description = String(input.venue_description ?? fallback?.venue_description ?? '').trim();
+  const neshan_code = String(input.neshan_code ?? fallback?.neshan_code ?? '').trim();
+  const neshan_url = sanitizeHttpUrl(input.neshan_url !== undefined ? input.neshan_url : fallback?.neshan_url);
+
+  let geo_lat = normalizeCoordinate(input.geo_lat !== undefined ? input.geo_lat : fallback?.geo_lat, -90, 90);
+  let geo_lng = normalizeCoordinate(input.geo_lng !== undefined ? input.geo_lng : fallback?.geo_lng, -180, 180);
+  if ((geo_lat === null || geo_lng === null) && neshan_url) {
+    const parsedCoords = extractCoordsFromNeshanUrl(neshan_url);
+    if (parsedCoords) {
+      geo_lat = parsedCoords.lat;
+      geo_lng = parsedCoords.lng;
+    }
+  }
+  if (geo_lat === null || geo_lng === null) {
+    geo_lat = null;
+    geo_lng = null;
+  }
+
+  const neshan_resolved_url = resolveSafeNeshanUrl({ neshan_url, neshan_code, geo_lat, geo_lng });
+  return {
+    venue_source,
+    hall_map_id,
+    venue_name,
+    complex_name,
+    province,
+    city,
+    district,
+    address,
+    postal_code,
+    venue_phone,
+    venue_description,
+    neshan_code,
+    neshan_url,
+    geo_lat,
+    geo_lng,
+    neshan_resolved_url,
+    captured_at: String(input.captured_at || new Date().toISOString()),
+  };
+}
+
+export type SessionAccessStatus = 'draft' | 'reps_only' | 'public';
+export type SessionOnlineSaleStatus = 'disabled' | 'scheduled' | 'active' | 'paused' | 'sold_out';
+
+export function normalizeSessionControls(
+  input: Record<string, unknown>,
+  existing?: Record<string, unknown>
+): {
+  access_status: SessionAccessStatus;
+  rep_access_enabled: number;
+  online_sale_status: SessionOnlineSaleStatus;
+  timer_enabled: number;
+  sale_starts_at: string | null;
+  status: 'on_sale' | 'paused' | 'sold_out' | 'cancelled';
+} {
+  const validAccess = new Set<SessionAccessStatus>(['draft', 'reps_only', 'public']);
+  const validOnline = new Set<SessionOnlineSaleStatus>(['disabled', 'scheduled', 'active', 'paused', 'sold_out']);
+
+  const rawStatus = input.status !== undefined ? String(input.status) : String(existing?.status || '');
+  const isCancelled = rawStatus === 'cancelled';
+
+  let access_status: SessionAccessStatus = validAccess.has(input.access_status as SessionAccessStatus)
+    ? (input.access_status as SessionAccessStatus)
+    : validAccess.has(existing?.access_status as SessionAccessStatus)
+      ? (existing!.access_status as SessionAccessStatus)
+      : 'public';
+
+  let rep_access_enabled: number =
+    input.rep_access_enabled !== undefined
+      ? input.rep_access_enabled === false || input.rep_access_enabled === 0 || input.rep_access_enabled === '0'
+        ? 0
+        : 1
+      : existing?.rep_access_enabled !== undefined
+        ? Number(existing.rep_access_enabled) ? 1 : 0
+        : 1;
+
+  const saleStartsRaw =
+    input.sale_starts_at !== undefined
+      ? input.sale_starts_at
+        ? String(input.sale_starts_at).trim()
+        : null
+      : existing?.sale_starts_at
+        ? String(existing.sale_starts_at)
+        : null;
+
+  let online_sale_status: SessionOnlineSaleStatus = validOnline.has(input.online_sale_status as SessionOnlineSaleStatus)
+    ? (input.online_sale_status as SessionOnlineSaleStatus)
+    : validOnline.has(existing?.online_sale_status as SessionOnlineSaleStatus)
+      ? (existing!.online_sale_status as SessionOnlineSaleStatus)
+      : rawStatus === 'paused'
+        ? 'paused'
+        : rawStatus === 'scheduled'
+          ? 'scheduled'
+          : rawStatus === 'sold_out'
+            ? 'sold_out'
+            : rawStatus === 'closed'
+              ? 'disabled'
+              : 'active';
+
+  // If legacy status explicitly sent without online_sale_status on update, honor legacy status transitions too
+  if (input.online_sale_status === undefined && input.status !== undefined) {
+    if (rawStatus === 'paused') online_sale_status = 'paused';
+    else if (rawStatus === 'on_sale') online_sale_status = 'active';
+    else if (rawStatus === 'scheduled') online_sale_status = 'scheduled';
+    else if (rawStatus === 'sold_out') online_sale_status = 'sold_out';
+    else if (rawStatus === 'closed') online_sale_status = 'disabled';
+  }
+
+  let timer_enabled: number =
+    input.timer_enabled !== undefined
+      ? input.timer_enabled
+        ? 1
+        : 0
+      : existing?.timer_enabled !== undefined
+        ? Number(existing.timer_enabled) ? 1 : 0
+        : saleStartsRaw && online_sale_status === 'scheduled'
+          ? 1
+          : 0;
+
+  if (online_sale_status === 'scheduled' && saleStartsRaw) {
+    timer_enabled = 1;
+  }
+  if (access_status !== 'public') {
+    if (online_sale_status === 'active' || online_sale_status === 'scheduled') {
+      // Keep admin's pre-configured online state ready OR default reps_only cleanly while public stays blocked by access_status
+    }
+  }
+  if (isCancelled) {
+    rep_access_enabled = 0;
+    online_sale_status = 'disabled';
+  }
+
+  let legacyStatus: 'on_sale' | 'paused' | 'sold_out' | 'cancelled' = 'on_sale';
+  if (isCancelled) legacyStatus = 'cancelled';
+  else if (online_sale_status === 'sold_out') legacyStatus = 'sold_out';
+  else if (
+    online_sale_status === 'paused' ||
+    access_status === 'draft' ||
+    (online_sale_status === 'disabled' && access_status !== 'reps_only')
+  ) {
+    legacyStatus = 'paused';
+  } else {
+    legacyStatus = 'on_sale';
+  }
+
+  return {
+    access_status,
+    rep_access_enabled,
+    online_sale_status,
+    timer_enabled,
+    sale_starts_at: saleStartsRaw,
+    status: legacyStatus,
+  };
+}
+
 export interface HallMapSeatSpec {
-  seat_code: string;
+  id?: string;
+  row_id?: string;
   section_id: string;
+  seat_code: string;
   section_name: string;
   section_color: string;
   row_label: string;
-  seat_number: number;
+  seat_number: string | number;
   price_toman: number;
   x: number;
   y: number;
+  size?: number;
+  rotation?: number;
   disabled?: boolean;
+  is_active?: boolean;
   zone_type?: 'standard' | 'vip' | 'guest' | 'balcony';
+}
+
+export interface HallMapRowSpec {
+  id: string;
+  section_id: string;
+  name: string;
+  x: number;
+  y: number;
+  rotation: number;
+  seat_gap: number;
+  seat_size: number;
+  is_active: boolean;
+}
+
+export interface HallMapAisleSpec {
+  id: string;
+  label: string;
+  orientation: 'vertical' | 'horizontal';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface HallMapSectionSpec {
   id: string;
   name: string;
   color: string;
-  price_toman: number;
+  price_toman?: number;
   zone_type: 'standard' | 'vip' | 'guest' | 'balcony';
-  x: number;
-  y: number;
-  rows: number;
-  cols: number;
-  row_gap: number;
-  seat_gap: number;
-  start_row_label: string;
+  x?: number;
+  y?: number;
+  rows?: number;
+  cols?: number;
+  row_gap?: number;
+  seat_gap?: number;
+  start_row_label?: string;
   aisle_after_col?: number;
-  numbering_mode: 'auto' | 'reverse' | 'custom';
+  numbering_mode?: 'auto' | 'reverse' | 'custom';
+}
+
+export interface EventPricingRules {
+  base_price_toman: number;
+  section_prices: Record<string, number>;
+  row_prices: Record<string, number>;
+  seat_prices: Record<string, number>;
+  permanent_locked_seats?: string[];
+  permanent_lock_reasons?: Record<string, string>;
+}
+
+/**
+ * Backend authoritative seat price resolver.
+ * Priority:
+ *  1. Specific Seat Price (seat_code or seat id)
+ *  2. Specific Row Price (row_id or row_label)
+ *  3. Specific Section Price (section_id or section_name)
+ *  4. Event Base Price
+ */
+export function resolveEventSeatPrice(
+  seat: { id?: string; seat_code: string; row_id?: string; row_label: string; section_id?: string; section_name: string; price_toman?: number },
+  rules: EventPricingRules
+): number {
+  const sp = rules.seat_prices || {};
+  const rp = rules.row_prices || {};
+  const secp = rules.section_prices || {};
+
+  if (sp[seat.seat_code] != null && Number.isFinite(Number(sp[seat.seat_code]))) {
+    return Math.max(0, Math.round(Number(sp[seat.seat_code])));
+  }
+  if (seat.id && sp[seat.id] != null && Number.isFinite(Number(sp[seat.id]))) {
+    return Math.max(0, Math.round(Number(sp[seat.id])));
+  }
+  if (seat.row_id && rp[seat.row_id] != null && Number.isFinite(Number(rp[seat.row_id]))) {
+    return Math.max(0, Math.round(Number(rp[seat.row_id])));
+  }
+  if (rp[seat.row_label] != null && Number.isFinite(Number(rp[seat.row_label]))) {
+    return Math.max(0, Math.round(Number(rp[seat.row_label])));
+  }
+  if (seat.section_id && secp[seat.section_id] != null && Number.isFinite(Number(secp[seat.section_id]))) {
+    return Math.max(0, Math.round(Number(secp[seat.section_id])));
+  }
+  if (secp[seat.section_name] != null && Number.isFinite(Number(secp[seat.section_name]))) {
+    return Math.max(0, Math.round(Number(secp[seat.section_name])));
+  }
+  return Math.max(0, Math.round(Number(rules.base_price_toman || seat.price_toman || 0)));
 }
 
 export function buildSeatsFromHallMapLayout(sections: HallMapSectionSpec[], disabledCodes: string[] = []): HallMapSeatSpec[] {
@@ -107,14 +440,19 @@ export function buildSeatsFromHallMapLayout(sections: HallMapSectionSpec[], disa
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
   for (const sec of sections) {
+    const rowsCount = Number(sec.rows || 0);
+    const colsCount = Number(sec.cols || 0);
+    if (rowsCount <= 0 || colsCount <= 0) continue;
     const startIdx = Math.max(0, alphabet.indexOf((sec.start_row_label || 'A').toUpperCase()));
-    for (let r = 0; r < sec.rows; r++) {
-      const rowLabel = alphabet[startIdx + r] || `${sec.start_row_label}${r + 1}`;
-      for (let c = 1; c <= sec.cols; c++) {
-        const seatNum = sec.numbering_mode === 'reverse' ? sec.cols - c + 1 : c;
+    for (let r = 0; r < rowsCount; r++) {
+      const rowLabel = alphabet[startIdx + r] || `${sec.start_row_label || 'R'}${r + 1}`;
+      for (let c = 1; c <= colsCount; c++) {
+        const seatNum = sec.numbering_mode === 'reverse' ? colsCount - c + 1 : c;
         const seatCode = `${rowLabel}-${seatNum}`;
         const aisleOffset = sec.aisle_after_col && c > sec.aisle_after_col ? 28 : 0;
         seats.push({
+          id: `${sec.id}-${rowLabel}-${seatNum}`,
+          row_id: `${sec.id}-${rowLabel}`,
           seat_code: seatCode,
           section_id: sec.id,
           section_name: sec.name,
@@ -124,7 +462,10 @@ export function buildSeatsFromHallMapLayout(sections: HallMapSectionSpec[], disa
           price_toman: Number(sec.price_toman || (sec as any).base_price_toman || 350000),
           x: Math.round((sec.x ?? 60) + (c - 1) * (36 + (sec.seat_gap || 6)) + aisleOffset),
           y: Math.round((sec.y ?? 80) + r * (36 + (sec.row_gap || 10))),
+          size: 32,
+          rotation: 0,
           disabled: disabledSet.has(seatCode),
+          is_active: !disabledSet.has(seatCode),
           zone_type: sec.zone_type,
         });
       }
@@ -133,47 +474,371 @@ export function buildSeatsFromHallMapLayout(sections: HallMapSectionSpec[], disa
   return seats;
 }
 
+/**
+ * Extracts ONLY real, valid seats from a v3 (explicit rows/seats/aisles) OR legacy (sections) hall_map record.
+ * STRICT RULE: Never generates seat number 0 or dummy seat records for aisles or empty spaces.
+ */
+export function extractRealSeatsFromHallMap(mapRow: any): HallMapSeatSpec[] {
+  const sections: HallMapSectionSpec[] = (() => {
+    try { return JSON.parse(mapRow.sections_json || '[]'); } catch { return []; }
+  })();
+  const rows: HallMapRowSpec[] = (() => {
+    try { return JSON.parse(mapRow.rows_json || '[]'); } catch { return []; }
+  })();
+  const explicitSeats: any[] = (() => {
+    try { return JSON.parse(mapRow.seats_json || '[]'); } catch { return []; }
+  })();
+  const disabledSeats: string[] = (() => {
+    try { return JSON.parse(mapRow.disabled_seats_json || '[]'); } catch { return []; }
+  })();
+
+  if (explicitSeats.length > 0) {
+    const secById = new Map(sections.map((s) => [s.id, s]));
+    const rowById = new Map(rows.map((r) => [r.id, r]));
+    const disabledSet = new Set(disabledSeats);
+    const seenCodes = new Set<string>();
+    const out: HallMapSeatSpec[] = [];
+
+    for (const st of explicitSeats) {
+      const rawNum = String(st.seat_number ?? '').trim();
+      // STRICT RULE: Reject seat number 0 or empty seat numbers (never aisle placeholders)
+      if (!rawNum || rawNum === '0') continue;
+      const rowObj = st.row_id ? rowById.get(st.row_id) : undefined;
+      const secObj = st.section_id ? secById.get(st.section_id) : rowObj?.section_id ? secById.get(rowObj.section_id) : undefined;
+      const rowLabel = String(st.row_label || rowObj?.name || 'R').trim();
+      let seatCode = String(st.seat_code || `${rowLabel}-${rawNum}`).trim();
+      if (seenCodes.has(seatCode)) {
+        seatCode = `${rowLabel}-${rawNum}-${out.length + 1}`;
+      }
+      seenCodes.add(seatCode);
+      const isActive = st.is_active !== false && !st.disabled && (rowObj ? rowObj.is_active !== false : true) && !disabledSet.has(seatCode);
+
+      out.push({
+        id: String(st.id || seatCode),
+        row_id: String(st.row_id || rowObj?.id || rowLabel),
+        section_id: String(st.section_id || secObj?.id || 'default'),
+        section_name: String(st.section_name || secObj?.name || 'همکف'),
+        section_color: String(st.color || st.section_color || secObj?.color || '#7C3AED'),
+        row_label: rowLabel,
+        seat_number: rawNum,
+        seat_code: seatCode,
+        price_toman: Number(st.price_toman ?? secObj?.price_toman ?? 0),
+        x: Math.round(Number(st.x ?? 0)),
+        y: Math.round(Number(st.y ?? 0)),
+        size: Number(st.size || rowObj?.seat_size || 32),
+        rotation: Number(st.rotation ?? rowObj?.rotation ?? 0),
+        disabled: !isActive,
+        is_active: isActive,
+        zone_type: (st.zone_type || secObj?.zone_type || 'standard') as HallMapSeatSpec['zone_type'],
+      });
+    }
+    return out;
+  }
+
+  return buildSeatsFromHallMapLayout(sections, disabledSeats);
+}
+
 export function instantiateSessionSeatsFromSnapshot(
   sessionId: number,
   seatsSpec: HallMapSeatSpec[],
   priceOverrides?: Record<string, number>,
-  disabledCodes: string[] = []
+  disabledCodes: string[] = [],
+  eventPricingRules?: EventPricingRules
 ) {
   const existing = db.prepare('SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ?').get(sessionId) as { c: number };
   if (existing.c > 0) return;
 
   const disabledSet = new Set(disabledCodes);
+  const permLockedSet = new Set((eventPricingRules?.permanent_locked_seats || []).map((c) => String(c).trim()).filter(Boolean));
+  const permReasons = eventPricingRules?.permanent_lock_reasons || {};
+
   const insertSeat = db.prepare(`
     INSERT INTO hall_seats (
       session_id, section_name, row_label, seat_number, seat_code, price_toman, status,
-      pos_x, pos_y, section_color, is_guest_zone
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation, permanent_lock_reason
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   let activeCount = 0;
   const tx = db.transaction(() => {
     for (const s of seatsSpec) {
-      const isBlocked = Boolean(s.disabled || disabledSet.has(s.seat_code));
-      const rawPrice = priceOverrides && priceOverrides[s.section_name] != null ? priceOverrides[s.section_name] : s.price_toman;
-      const price = Math.max(0, Number(rawPrice || 350000));
+      const numStr = String(s.seat_number ?? '').trim();
+      if (!numStr || numStr === '0') continue; // Never insert seat #0
+      const isPermLocked = permLockedSet.has(s.seat_code);
+      const isBlocked = !isPermLocked && Boolean(s.disabled || s.is_active === false || disabledSet.has(s.seat_code));
+      let price: number;
+      if (eventPricingRules) {
+        price = resolveEventSeatPrice(s, eventPricingRules);
+      } else {
+        const rawPrice = priceOverrides && priceOverrides[s.section_name] != null ? priceOverrides[s.section_name] : s.price_toman;
+        price = Math.max(0, Number(rawPrice || 350000));
+      }
+      const numericSeatNum = /^\d+$/.test(numStr) ? Number(numStr) : 1;
+      const seatStatus = isPermLocked ? 'permanent_locked' : isBlocked ? 'blocked' : 'available';
+      const lockReason = isPermLocked ? String(permReasons[s.seat_code] || 'قفل دائمی توسط مدیریت') : '';
       insertSeat.run(
         sessionId,
         s.section_name,
         s.row_label,
-        s.seat_number,
+        numericSeatNum,
         s.seat_code,
         price,
-        isBlocked ? 'blocked' : 'available',
+        seatStatus,
         s.x || 0,
         s.y || 0,
         s.section_color || '#7C3AED',
-        s.zone_type === 'guest' ? 1 : 0
+        s.zone_type === 'guest' ? 1 : 0,
+        s.row_id || s.row_label,
+        s.section_id || s.section_name,
+        Number(s.size || 32),
+        Number(s.rotation || 0),
+        lockReason
       );
-      if (!isBlocked) activeCount += 1;
+      if (!isBlocked && !isPermLocked) activeCount += 1;
     }
     db.prepare('UPDATE event_sessions SET capacity = ? WHERE id = ?').run(activeCount, sessionId);
   });
   tx();
+}
+
+export function getEventPricingRules(eventId: number, fallbackBasePrice = 0): EventPricingRules {
+  const row = db.prepare('SELECT * FROM event_pricing_rules WHERE event_id = ?').get(eventId) as any;
+  if (!row) {
+    return {
+      base_price_toman: fallbackBasePrice,
+      section_prices: {},
+      row_prices: {},
+      seat_prices: {},
+      permanent_locked_seats: [],
+      permanent_lock_reasons: {},
+    };
+  }
+  return {
+    base_price_toman: Number(row.base_price_toman || fallbackBasePrice),
+    section_prices: (() => { try { return JSON.parse(row.section_prices_json || '{}'); } catch { return {}; } })(),
+    row_prices: (() => { try { return JSON.parse(row.row_prices_json || '{}'); } catch { return {}; } })(),
+    seat_prices: (() => { try { return JSON.parse(row.seat_prices_json || '{}'); } catch { return {}; } })(),
+    permanent_locked_seats: (() => {
+      try {
+        const parsed = JSON.parse(row.permanent_locked_seats_json || '[]');
+        return Array.isArray(parsed) ? Array.from(new Set(parsed.map((x) => String(x).trim()).filter(Boolean))) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    permanent_lock_reasons: (() => {
+      try {
+        const parsed = JSON.parse(row.permanent_lock_reasons_json || '{}');
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        return {};
+      }
+    })(),
+  };
+}
+
+/**
+ * Applies event-level permanent seat locks across ALL non-cancelled sessions of THIS event ONLY.
+ * - Never touches master hall_maps (other events using the same hall map stay completely independent).
+ * - Refuses to overwrite seats already sold or issued as guest tickets.
+ * - Releases any active rep lock or temporary hold on newly permanently-locked seats.
+ * - Records every add/remove change in seat_status_history and audit_logs.
+ */
+export function syncPermanentSeatLocksForEvent(
+  eventId: number,
+  nextLockedCodesRaw: string[],
+  nextReasonsRaw: Record<string, string> | undefined,
+  actorUserId: number | null,
+  actorName: string,
+  ip = ''
+): { added: string[]; removed: string[]; totalLocked: number; affectedSessions: number } {
+  const ev = db.prepare('SELECT id, title, base_price_toman FROM events WHERE id = ?').get(eventId) as
+    | { id: number; title: string; base_price_toman: number }
+    | undefined;
+  if (!ev) throw new Error('رویداد یافت نشد.');
+
+  const currentRules = getEventPricingRules(eventId, Number(ev.base_price_toman || 0));
+  const prevSet = new Set(currentRules.permanent_locked_seats || []);
+  const nextClean = Array.from(
+    new Set((Array.isArray(nextLockedCodesRaw) ? nextLockedCodesRaw : []).map((c) => String(c).trim()).filter(Boolean))
+  );
+  const nextSet = new Set(nextClean);
+
+  const added = nextClean.filter((c) => !prevSet.has(c));
+  const removed = Array.from(prevSet).filter((c) => !nextSet.has(c));
+
+  const cleanReasons: Record<string, string> = {};
+  const mergedReasons = { ...(currentRules.permanent_lock_reasons || {}), ...(nextReasonsRaw || {}) };
+  for (const code of nextClean) {
+    const r = String(mergedReasons[code] || '').trim().slice(0, 160);
+    if (r) cleanReasons[code] = r;
+  }
+
+  const sessions = db
+    .prepare(`SELECT id, title, status FROM event_sessions WHERE event_id = ? AND sale_type = 'seated' AND status != 'cancelled'`)
+    .all(eventId) as { id: number; title: string; status: string }[];
+
+  const tx = db.transaction(() => {
+    // 1. Validate none of the newly locked seats are already sold or issued as guest tickets in any active session
+    if (added.length > 0 && sessions.length > 0) {
+      const ph = added.map(() => '?').join(',');
+      for (const s of sessions) {
+        const conflict = db
+          .prepare(
+            `SELECT seat_code, status FROM hall_seats
+             WHERE session_id = ? AND seat_code IN (${ph}) AND status IN ('sold', 'guest')
+             LIMIT 1`
+          )
+          .get(s.id, ...added) as { seat_code: string; status: string } | undefined;
+        if (conflict) {
+          throw new Error(
+            `صندلی ${conflict.seat_code} در سانس «${s.title}» قبلاً ${
+              conflict.status === 'guest' ? 'به عنوان بلیت مهمان صادر' : 'فروخته'
+            } شده و امکان قفل دائمی آن وجود ندارد.`
+          );
+        }
+      }
+    }
+
+    // 2. Persist event-level permanent_locked_seats_json + reasons on event_pricing_rules
+    db.prepare(
+      `INSERT INTO event_pricing_rules (
+         event_id, base_price_toman, section_prices_json, row_prices_json, seat_prices_json,
+         permanent_locked_seats_json, permanent_lock_reasons_json, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(event_id) DO UPDATE SET
+         permanent_locked_seats_json = excluded.permanent_locked_seats_json,
+         permanent_lock_reasons_json = excluded.permanent_lock_reasons_json,
+         updated_at = datetime('now')`
+    ).run(
+      eventId,
+      currentRules.base_price_toman,
+      JSON.stringify(currentRules.section_prices || {}),
+      JSON.stringify(currentRules.row_prices || {}),
+      JSON.stringify(currentRules.seat_prices || {}),
+      JSON.stringify(nextClean),
+      JSON.stringify(cleanReasons)
+    );
+
+    const logHist = db.prepare(`
+      INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, actor_user_id, note)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const s of sessions) {
+      // Apply added permanent locks
+      for (const code of added) {
+        const seat = db
+          .prepare(`SELECT id, status FROM hall_seats WHERE session_id = ? AND seat_code = ?`)
+          .get(s.id, code) as { id: number; status: string } | undefined;
+        if (!seat || seat.status === 'sold' || seat.status === 'guest') continue;
+        const reasonText = cleanReasons[code] || 'قفل دائمی توسط مدیریت';
+        db.prepare(
+          `UPDATE hall_seats
+           SET status = 'permanent_locked', permanent_lock_reason = ?, issued_by_rep_id = NULL
+           WHERE id = ?`
+        ).run(reasonText, seat.id);
+        logHist.run(s.id, seat.id, code, seat.status, 'permanent_locked', actorUserId, `قفل دائمی رویداد: ${reasonText}`);
+      }
+
+      // Update reason for already permanently-locked seats
+      for (const code of nextClean) {
+        if (added.includes(code)) continue;
+        const reasonText = cleanReasons[code] || 'قفل دائمی توسط مدیریت';
+        db.prepare(
+          `UPDATE hall_seats SET permanent_lock_reason = ? WHERE session_id = ? AND seat_code = ? AND status = 'permanent_locked'`
+        ).run(reasonText, s.id, code);
+      }
+
+      // Release removed permanent locks (only seats currently in 'permanent_locked')
+      for (const code of removed) {
+        const seat = db
+          .prepare(`SELECT id, status FROM hall_seats WHERE session_id = ? AND seat_code = ? AND status = 'permanent_locked'`)
+          .get(s.id, code) as { id: number; status: string } | undefined;
+        if (!seat) continue;
+        db.prepare(`UPDATE hall_seats SET status = 'available', permanent_lock_reason = '' WHERE id = ?`).run(seat.id);
+        logHist.run(s.id, seat.id, code, 'permanent_locked', 'available', actorUserId, 'حذف قفل دائمی توسط سوپر ادمین');
+      }
+
+      // Recalculate true sellable capacity & sold_out/on_sale status for this session
+      const sellableCount = (
+        db
+          .prepare(`SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ? AND status NOT IN ('blocked', 'permanent_locked')`)
+          .get(s.id) as { c: number }
+      ).c;
+      const availableCount = (
+        db.prepare(`SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ? AND status = 'available'`).get(s.id) as { c: number }
+      ).c;
+      db.prepare(`UPDATE event_sessions SET capacity = ? WHERE id = ?`).run(sellableCount, s.id);
+      if (s.status === 'on_sale' && availableCount === 0) {
+        db.prepare(`UPDATE event_sessions SET status = 'sold_out' WHERE id = ?`).run(s.id);
+      } else if (s.status === 'sold_out' && availableCount > 0) {
+        db.prepare(`UPDATE event_sessions SET status = 'on_sale' WHERE id = ?`).run(s.id);
+      }
+    }
+
+    if (added.length > 0 || removed.length > 0) {
+      writeAuditLog(
+        actorUserId,
+        actorName,
+        'event_permanent_locks_updated',
+        'event',
+        eventId,
+        {
+          eventTitle: ev.title,
+          added,
+          removed,
+          totalLocked: nextClean.length,
+          affectedSessions: sessions.length,
+          reasons: cleanReasons,
+        },
+        ip
+      );
+    }
+  });
+
+  tx.immediate();
+  return { added, removed, totalLocked: nextClean.length, affectedSessions: sessions.length };
+}
+
+/**
+ * Applies event-level pricing updates to all UNLOCKED future sessions' unsold seats.
+ * NEVER modifies past orders, paid tickets, permanently locked seats, or locked sessions!
+ */
+export function syncFutureSessionPricesForEvent(eventId: number, rules: EventPricingRules): { updatedSeats: number; updatedSessions: number } {
+  const sessions = db
+    .prepare(
+      `SELECT id FROM event_sessions
+       WHERE event_id = ? AND sale_type = 'seated' AND COALESCE(pricing_locked, 0) = 0
+         AND status NOT IN ('cancelled', 'completed')`
+    )
+    .all(eventId) as { id: number }[];
+
+  const updSeat = db.prepare(`UPDATE hall_seats SET price_toman = ? WHERE id = ?`);
+  let updatedSeats = 0;
+
+  const tx = db.transaction(() => {
+    for (const s of sessions) {
+      const seats = db
+        .prepare(`SELECT id, seat_code, row_id, row_label, section_id, section_name, price_toman FROM hall_seats WHERE session_id = ? AND status = 'available'`)
+        .all(s.id) as any[];
+      for (const st of seats) {
+        const nextPrice = resolveEventSeatPrice(st, rules);
+        if (nextPrice !== st.price_toman) {
+          updSeat.run(nextPrice, st.id);
+          updatedSeats += 1;
+        }
+      }
+      // Update session nominal price_toman to minimum active sellable seat price or base_price
+      const minSeat = db
+        .prepare(`SELECT MIN(price_toman) as p FROM hall_seats WHERE session_id = ? AND status NOT IN ('blocked', 'permanent_locked')`)
+        .get(s.id) as { p: number | null };
+      db.prepare(`UPDATE event_sessions SET price_toman = ? WHERE id = ?`).run(minSeat?.p ?? rules.base_price_toman, s.id);
+    }
+    db.prepare(`UPDATE events SET base_price_toman = ? WHERE id = ?`).run(rules.base_price_toman, eventId);
+  });
+  tx();
+  return { updatedSeats, updatedSessions: sessions.length };
 }
 
 export function generateSeatsForSession(sessionId: number, basePrice: number, rows = 6, cols = 10) {
@@ -229,13 +894,13 @@ export function initDatabase() {
       contact_phone TEXT DEFAULT '021-88901234',
       contact_email TEXT DEFAULT 'hello@tikama.ir',
       contact_address TEXT DEFAULT 'تهران، بلوار نلسون ماندلا، پلاک ۱۴۲، خانه فرهنگ تیکاما',
-      primary_color TEXT NOT NULL DEFAULT '#7C3AED',
-      secondary_color TEXT NOT NULL DEFAULT '#38BDF8',
-      accent_color TEXT NOT NULL DEFAULT '#A855F7',
-      bg_dark TEXT NOT NULL DEFAULT '#090B14',
-      surface_dark TEXT NOT NULL DEFAULT '#121524',
-      text_dark TEXT NOT NULL DEFAULT '#F8FAFC',
-      button_color TEXT NOT NULL DEFAULT '#7C3AED',
+      primary_color TEXT NOT NULL DEFAULT '#3B6BFF',
+      secondary_color TEXT NOT NULL DEFAULT '#2754E6',
+      accent_color TEXT NOT NULL DEFAULT '#E6A23C',
+      bg_dark TEXT NOT NULL DEFAULT '#090B10',
+      surface_dark TEXT NOT NULL DEFAULT '#121620',
+      text_dark TEXT NOT NULL DEFAULT '#F4F6FA',
+      button_color TEXT NOT NULL DEFAULT '#3B6BFF',
       font_family TEXT NOT NULL DEFAULT 'Vazirmatn',
       custom_font_url TEXT DEFAULT '',
       default_theme TEXT NOT NULL DEFAULT 'dark',
@@ -320,7 +985,18 @@ export function initDatabase() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
       venue_name TEXT NOT NULL DEFAULT '',
+      complex_name TEXT DEFAULT '',
+      province TEXT DEFAULT '',
       city TEXT DEFAULT 'تهران',
+      district TEXT DEFAULT '',
+      address TEXT DEFAULT '',
+      postal_code TEXT DEFAULT '',
+      phone TEXT DEFAULT '',
+      venue_description TEXT DEFAULT '',
+      neshan_code TEXT DEFAULT '',
+      neshan_url TEXT DEFAULT '',
+      geo_lat REAL,
+      geo_lng REAL,
       canvas_width INTEGER NOT NULL DEFAULT 880,
       canvas_height INTEGER NOT NULL DEFAULT 540,
       stage_label TEXT NOT NULL DEFAULT 'صحنه اجرا / STAGE',
@@ -349,11 +1025,21 @@ export function initDatabase() {
       promo_video_url TEXT DEFAULT '',
       summary TEXT DEFAULT '',
       description TEXT NOT NULL,
+      venue_source TEXT NOT NULL DEFAULT 'saved',
       venue_name TEXT NOT NULL,
+      complex_name TEXT DEFAULT '',
+      province TEXT DEFAULT '',
       city TEXT NOT NULL,
+      district TEXT DEFAULT '',
       address TEXT NOT NULL,
-      geo_lat REAL DEFAULT 35.6892,
-      geo_lng REAL DEFAULT 51.3890,
+      postal_code TEXT DEFAULT '',
+      venue_phone TEXT DEFAULT '',
+      venue_description TEXT DEFAULT '',
+      neshan_code TEXT DEFAULT '',
+      neshan_url TEXT DEFAULT '',
+      geo_lat REAL,
+      geo_lng REAL,
+      venue_snapshot_json TEXT DEFAULT '{}',
       start_date TEXT NOT NULL,
       end_date TEXT NOT NULL,
       jalali_date_label TEXT NOT NULL,
@@ -406,6 +1092,10 @@ export function initDatabase() {
       badge_color TEXT DEFAULT 'violet',
       badge_active INTEGER NOT NULL DEFAULT 0,
       allow_late_rep_sale INTEGER NOT NULL DEFAULT 0,
+      access_status TEXT NOT NULL DEFAULT 'public' CHECK (access_status IN ('draft', 'reps_only', 'public')),
+      rep_access_enabled INTEGER NOT NULL DEFAULT 1,
+      online_sale_status TEXT NOT NULL DEFAULT 'active' CHECK (online_sale_status IN ('disabled', 'scheduled', 'active', 'paused', 'sold_out')),
+      timer_enabled INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'on_sale' CHECK (status IN ('on_sale', 'paused', 'sold_out', 'cancelled', 'scheduled', 'closed'))
     );
 
@@ -417,9 +1107,7 @@ export function initDatabase() {
       seat_number INTEGER NOT NULL,
       seat_code TEXT NOT NULL,
       price_toman INTEGER NOT NULL,
-      status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'held', 'sold', 'blocked', 'guest', 'locked')),
-      held_by_session TEXT,
-      held_until TEXT,
+      status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'sold', 'blocked', 'guest', 'permanent_locked')),
       order_id INTEGER,
       pos_x INTEGER DEFAULT 0,
       pos_y INTEGER DEFAULT 0,
@@ -427,25 +1115,28 @@ export function initDatabase() {
       is_guest_zone INTEGER DEFAULT 0,
       guest_ticket_id INTEGER,
       issued_by_rep_id INTEGER,
-      lock_id INTEGER,
+      row_id TEXT DEFAULT '',
+      section_id TEXT DEFAULT '',
+      seat_size INTEGER DEFAULT 32,
+      rotation REAL DEFAULT 0,
+      permanent_lock_reason TEXT DEFAULT '',
       UNIQUE(session_id, seat_code)
     );
 
-    CREATE TABLE IF NOT EXISTS seat_locks (
+    CREATE TABLE IF NOT EXISTS ticket_deletion_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-      session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
-      seat_id INTEGER NOT NULL REFERENCES hall_seats(id) ON DELETE CASCADE,
-      seat_code TEXT NOT NULL,
-      rep_id INTEGER NOT NULL REFERENCES sales_representatives(id) ON DELETE CASCADE,
-      created_by_user_id INTEGER NOT NULL,
-      duration_minutes INTEGER NOT NULL DEFAULT 30,
-      expires_at TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'released')),
-      note TEXT DEFAULT '',
-      created_at TEXT DEFAULT (datetime('now')),
-      released_at TEXT,
-      released_by_user_id INTEGER
+      ticket_id INTEGER NOT NULL,
+      ticket_code TEXT NOT NULL,
+      rep_id INTEGER,
+      deleted_by_user_id INTEGER,
+      event_id INTEGER NOT NULL,
+      session_id INTEGER NOT NULL,
+      row_label TEXT DEFAULT '',
+      seat_number TEXT DEFAULT '',
+      seat_label TEXT DEFAULT '',
+      buyer_name TEXT DEFAULT '',
+      reason TEXT DEFAULT '',
+      deleted_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS seat_status_history (
@@ -750,6 +1441,146 @@ export function initDatabase() {
       created_at TEXT DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS event_pricing_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER UNIQUE NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      base_price_toman INTEGER NOT NULL DEFAULT 0,
+      section_prices_json TEXT NOT NULL DEFAULT '{}',
+      row_prices_json TEXT NOT NULL DEFAULT '{}',
+      seat_prices_json TEXT NOT NULL DEFAULT '{}',
+      permanent_locked_seats_json TEXT NOT NULL DEFAULT '[]',
+      permanent_lock_reasons_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS event_announcements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      text_color TEXT NOT NULL DEFAULT '#F8FAFC',
+      bg_color TEXT NOT NULL DEFAULT '#1E1B4B',
+      font_size TEXT NOT NULL DEFAULT '14px',
+      font_weight TEXT NOT NULL DEFAULT '600',
+      icon TEXT NOT NULL DEFAULT 'megaphone',
+      border_color TEXT NOT NULL DEFAULT '#7C3AED',
+      border_width INTEGER NOT NULL DEFAULT 1,
+      border_radius INTEGER NOT NULL DEFAULT 14,
+      layout_mode TEXT NOT NULL DEFAULT 'full' CHECK (layout_mode IN ('full', 'inline')),
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS event_content_blocks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      text_color TEXT NOT NULL DEFAULT '#E2E8F0',
+      bg_color TEXT NOT NULL DEFAULT '#121524',
+      font_family TEXT NOT NULL DEFAULT 'Vazirmatn',
+      font_size TEXT NOT NULL DEFAULT '14px',
+      font_weight TEXT NOT NULL DEFAULT '400',
+      padding_px INTEGER NOT NULL DEFAULT 20,
+      border_color TEXT NOT NULL DEFAULT '#272C44',
+      border_radius INTEGER NOT NULL DEFAULT 16,
+      icon TEXT NOT NULL DEFAULT 'file-text',
+      image_url TEXT DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS hero_banners (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      subtitle TEXT DEFAULT '',
+      button_text TEXT DEFAULT 'مشاهده جزئیات',
+      target_url TEXT DEFAULT '',
+      desktop_image_url TEXT NOT NULL,
+      mobile_image_url TEXT DEFAULT '',
+      display_duration_ms INTEGER NOT NULL DEFAULT 5000,
+      starts_at TEXT,
+      ends_at TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS ticket_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER UNIQUE REFERENCES events(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT 'قالب پیش‌فرض تیکاما',
+      bg_color TEXT NOT NULL DEFAULT '#0F172A',
+      card_color TEXT NOT NULL DEFAULT '#1E293B',
+      primary_color TEXT NOT NULL DEFAULT '#7C3AED',
+      accent_color TEXT NOT NULL DEFAULT '#38BDF8',
+      text_color TEXT NOT NULL DEFAULT '#F8FAFC',
+      font_family TEXT NOT NULL DEFAULT 'Vazirmatn',
+      show_poster INTEGER NOT NULL DEFAULT 1,
+      show_logo INTEGER NOT NULL DEFAULT 1,
+      header_note TEXT DEFAULT 'بلیت رسمی و معتبر سامانه تیکاما',
+      footer_note TEXT DEFAULT 'ارائه این بلیت (چاپی یا دیجیتال) با کد QR خوانا در گیت ورودی الزامی است.',
+      layout_style TEXT NOT NULL DEFAULT 'poster_hero' CHECK (layout_style IN ('poster_hero', 'classic', 'minimal')),
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS homepage_intro_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      title TEXT NOT NULL DEFAULT 'تیکاما؛ بلیت تجربه‌های تازه',
+      description TEXT NOT NULL DEFAULT 'کشف و رزرو آنلاین بلیت تئاتر، کنسرت، سینما، نمایشگاه و جشنواره‌های رسمی با انتخاب دقیق صندلی و دریافت بلیت PDF با QR معتبر.',
+      title_color TEXT NOT NULL DEFAULT '',
+      text_color TEXT NOT NULL DEFAULT '',
+      title_size INTEGER NOT NULL DEFAULT 30,
+      text_size INTEGER NOT NULL DEFAULT 14,
+      font_family TEXT NOT NULL DEFAULT 'Vazirmatn',
+      text_align TEXT NOT NULL DEFAULT 'right' CHECK (text_align IN ('right', 'center', 'left')),
+      bg_color TEXT NOT NULL DEFAULT '',
+      bg_image_url TEXT NOT NULL DEFAULT '',
+      padding_y INTEGER NOT NULL DEFAULT 36,
+      min_height INTEGER NOT NULL DEFAULT 0,
+      search_enabled INTEGER NOT NULL DEFAULT 1,
+      search_placeholder TEXT NOT NULL DEFAULT 'جست‌وجوی نمایش، کنسرت، سالن یا شهر...',
+      search_bg_color TEXT NOT NULL DEFAULT '',
+      search_text_color TEXT NOT NULL DEFAULT '',
+      search_font_size INTEGER NOT NULL DEFAULT 14,
+      search_button_text TEXT NOT NULL DEFAULT 'جست‌وجو',
+      search_button_bg TEXT NOT NULL DEFAULT '#7C3AED',
+      search_button_text_color TEXT NOT NULL DEFAULT '#FFFFFF',
+      search_radius INTEGER NOT NULL DEFAULT 12,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS cms_page_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      page_id INTEGER NOT NULL REFERENCES cms_pages(id) ON DELETE CASCADE,
+      page_slug TEXT NOT NULL,
+      version_number INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'published', 'archived')),
+      change_note TEXT DEFAULT '',
+      created_by_user_id INTEGER,
+      created_by_name TEXT DEFAULT 'سیستم',
+      created_at TEXT DEFAULT (datetime('now')),
+      published_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS faq_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      question TEXT NOT NULL,
+      answer_html TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
   `);
 
   runNonDestructiveMigrations();
@@ -759,18 +1590,58 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at);
     CREATE INDEX IF NOT EXISTS idx_orders_rep ON orders(rep_id);
     CREATE INDEX IF NOT EXISTS idx_tickets_qr ON tickets(qr_token);
+    CREATE INDEX IF NOT EXISTS idx_tickets_rep_active ON tickets(issued_by_rep_id, deleted_at);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
-    CREATE INDEX IF NOT EXISTS idx_seat_locks_active ON seat_locks(session_id, status, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_ticket_deletions_rep ON ticket_deletion_logs(rep_id, deleted_at);
     CREATE INDEX IF NOT EXISTS idx_reviews_event_status ON event_reviews(event_id, status);
+    CREATE INDEX IF NOT EXISTS idx_event_announcements_ev ON event_announcements(event_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_event_content_blocks_ev ON event_content_blocks(event_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_hero_banners_active ON hero_banners(is_active, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_cms_versions_page ON cms_page_versions(page_slug, version_number);
+    CREATE INDEX IF NOT EXISTS idx_faq_items_sort ON faq_items(is_active, sort_order);
   `);
 
   seedInitialDefaults();
 }
 
-// Upgrade any existing v1.0 SQLite database in place without losing a single row!
+// Upgrade any existing v1.0 / v2.0 SQLite database in place without losing a single row!
 function runNonDestructiveMigrations() {
+  ensureColumn('hall_maps', 'rows_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('hall_maps', 'seats_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('hall_maps', 'aisles_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('hall_maps', 'complex_name', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'province', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'district', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'address', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'postal_code', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'phone', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'venue_description', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'neshan_code', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'neshan_url', "TEXT DEFAULT ''");
+  ensureColumn('hall_maps', 'geo_lat', 'REAL');
+  ensureColumn('hall_maps', 'geo_lng', 'REAL');
+
   ensureColumn('events', 'poster_image', "TEXT DEFAULT ''");
   ensureColumn('events', 'exclude_from_bestsellers', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('events', 'hall_map_id', 'INTEGER');
+  ensureColumn('events', 'hall_map_snapshot_json', "TEXT DEFAULT ''");
+  ensureColumn('events', 'pricing_locked', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('events', 'ticket_template_id', 'INTEGER');
+  ensureColumn('events', 'summary_html', "TEXT DEFAULT ''");
+  ensureColumn('events', 'description_html', "TEXT DEFAULT ''");
+  ensureColumn('events', 'summary_style_json', "TEXT DEFAULT '{}'");
+  ensureColumn('events', 'description_style_json', "TEXT DEFAULT '{}'");
+  ensureColumn('events', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('events', 'venue_source', "TEXT NOT NULL DEFAULT 'saved'");
+  ensureColumn('events', 'complex_name', "TEXT DEFAULT ''");
+  ensureColumn('events', 'province', "TEXT DEFAULT ''");
+  ensureColumn('events', 'district', "TEXT DEFAULT ''");
+  ensureColumn('events', 'postal_code', "TEXT DEFAULT ''");
+  ensureColumn('events', 'venue_phone', "TEXT DEFAULT ''");
+  ensureColumn('events', 'venue_description', "TEXT DEFAULT ''");
+  ensureColumn('events', 'neshan_code', "TEXT DEFAULT ''");
+  ensureColumn('events', 'neshan_url', "TEXT DEFAULT ''");
+  const addedVenueSnapshot = ensureColumn('events', 'venue_snapshot_json', "TEXT DEFAULT '{}'");
 
   ensureColumn('event_sessions', 'end_time', "TEXT DEFAULT ''");
   ensureColumn('event_sessions', 'guest_count', 'INTEGER NOT NULL DEFAULT 0');
@@ -782,12 +1653,81 @@ function runNonDestructiveMigrations() {
   ensureColumn('event_sessions', 'badge_color', "TEXT DEFAULT 'violet'");
   ensureColumn('event_sessions', 'badge_active', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('event_sessions', 'allow_late_rep_sale', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('event_sessions', 'pricing_locked', 'INTEGER NOT NULL DEFAULT 0');
+  const addedAccessStatus = ensureColumn('event_sessions', 'access_status', "TEXT NOT NULL DEFAULT 'public'");
+  ensureColumn('event_sessions', 'rep_access_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('event_sessions', 'online_sale_status', "TEXT NOT NULL DEFAULT 'active'");
+  ensureColumn('event_sessions', 'timer_enabled', 'INTEGER NOT NULL DEFAULT 0');
+
+  if (addedAccessStatus) {
+    const nowIso = new Date().toISOString();
+    const existingSessions = db
+      .prepare('SELECT id, status, sale_starts_at FROM event_sessions')
+      .all() as { id: number; status: string; sale_starts_at: string | null }[];
+    const updSess = db.prepare(
+      `UPDATE event_sessions SET access_status = ?, rep_access_enabled = ?, online_sale_status = ?, timer_enabled = ? WHERE id = ?`
+    );
+    for (const s of existingSessions) {
+      const hasFutureStart = Boolean(s.sale_starts_at && new Date(s.sale_starts_at).toISOString() > nowIso);
+      if (s.status === 'cancelled') {
+        updSess.run('draft', 0, 'disabled', 0, s.id);
+      } else if (s.status === 'paused') {
+        updSess.run('public', 1, 'paused', 0, s.id);
+      } else if (s.status === 'sold_out') {
+        updSess.run('public', 1, 'sold_out', 0, s.id);
+      } else if (s.status === 'closed') {
+        updSess.run('public', 1, 'disabled', 0, s.id);
+      } else if (s.status === 'scheduled' || hasFutureStart) {
+        updSess.run('public', 1, 'scheduled', 1, s.id);
+      } else {
+        updSess.run('public', 1, 'active', 0, s.id);
+      }
+    }
+  }
+
+  if (addedVenueSnapshot) {
+    const existingEvents = db
+      .prepare(
+        `SELECT id, hall_map_id, venue_name, complex_name, province, city, district, address,
+                postal_code, venue_phone, venue_description, neshan_code, neshan_url, geo_lat, geo_lng, venue_snapshot_json
+         FROM events`
+      )
+      .all() as any[];
+    const updEvSnap = db.prepare(`UPDATE events SET venue_snapshot_json = ?, venue_source = ? WHERE id = ?`);
+    for (const ev of existingEvents) {
+      if (ev.venue_snapshot_json && ev.venue_snapshot_json !== '{}') continue;
+      // Avoid inventing a Neshan pin from legacy schema default 35.6892 / 51.3890 when no Neshan link/code was entered
+      const isLegacyDefaultCoords =
+        Math.abs(Number(ev.geo_lat) - 35.6892) < 0.0001 &&
+        Math.abs(Number(ev.geo_lng) - 51.389) < 0.0001 &&
+        !ev.neshan_code &&
+        !ev.neshan_url;
+      const snap = buildVenueSnapshot({
+        ...ev,
+        geo_lat: isLegacyDefaultCoords ? null : ev.geo_lat,
+        geo_lng: isLegacyDefaultCoords ? null : ev.geo_lng,
+      });
+      updEvSnap.run(JSON.stringify(snap), snap.venue_source, ev.id);
+    }
+  }
 
   ensureColumn('orders', 'site_fee_toman', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('orders', 'site_fee_percent', 'REAL NOT NULL DEFAULT 5.0');
   ensureColumn('orders', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('orders', 'terms_version_id', 'INTEGER');
+  ensureColumn('orders', 'terms_version_number', 'INTEGER NOT NULL DEFAULT 1');
 
   ensureColumn('tickets', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('tickets', 'issued_by_rep_id', 'INTEGER');
+  ensureColumn('tickets', 'row_label', "TEXT DEFAULT ''");
+  ensureColumn('tickets', 'seat_number', "TEXT DEFAULT ''");
+  ensureColumn('tickets', 'sale_type', "TEXT DEFAULT 'seated'");
+  ensureColumn('tickets', 'template_version', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('tickets', 'template_snapshot_json', "TEXT DEFAULT ''");
+  ensureColumn('tickets', 'deleted_at', 'TEXT');
+  ensureColumn('tickets', 'deleted_by_user_id', 'INTEGER');
+  ensureColumn('tickets', 'deleted_by_rep_id', 'INTEGER');
+  ensureColumn('tickets', 'delete_reason', "TEXT DEFAULT ''");
 
   ensureColumn('event_reviews', 'status', "TEXT NOT NULL DEFAULT 'pending'");
   ensureColumn('event_reviews', 'rejection_reason', "TEXT DEFAULT ''");
@@ -795,13 +1735,97 @@ function runNonDestructiveMigrations() {
   ensureColumn('event_reviews', 'moderated_by_user_id', 'INTEGER');
   ensureColumn('event_reviews', 'moderated_at', 'TEXT');
 
-  // Safely upgrade hall_seats if old CHECK constraint lacked 'guest' and 'locked'
+  ensureColumn('cms_pages', 'draft_title', "TEXT DEFAULT ''");
+  ensureColumn('cms_pages', 'draft_content', "TEXT DEFAULT ''");
+  ensureColumn('cms_pages', 'content_style_json', "TEXT DEFAULT '{}'");
+  ensureColumn('cms_pages', 'contact_info_json', "TEXT DEFAULT '{}'");
+  ensureColumn('cms_pages', 'about_sections_json', "TEXT DEFAULT '{}'");
+  ensureColumn('cms_pages', 'current_version', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('cms_pages', 'published_at', 'TEXT');
+  ensureColumn('cms_pages', 'published_by_user_id', 'INTEGER');
+  ensureColumn('cms_pages', 'published_by_name', "TEXT DEFAULT ''");
+
+  ensureColumn('event_pricing_rules', 'permanent_locked_seats_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('event_pricing_rules', 'permanent_lock_reasons_json', "TEXT NOT NULL DEFAULT '{}'");
+
+  // Phase 3: Checkout, OTP ownership, automatic customer account creation, and server-verified payment columns (lossless!)
+  ensureColumn('users', 'first_name', "TEXT DEFAULT ''");
+  ensureColumn('users', 'last_name', "TEXT DEFAULT ''");
+  ensureColumn('otp_codes', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('orders', 'buyer_first_name', "TEXT DEFAULT ''");
+  ensureColumn('orders', 'buyer_last_name', "TEXT DEFAULT ''");
+  ensureColumn('orders', 'payment_authority', "TEXT DEFAULT ''");
+  ensureColumn('tickets', 'user_id', 'INTEGER');
+  ensureColumn('payment_transactions', 'gateway_state', "TEXT DEFAULT 'pending'");
+  ensureColumn('payment_transactions', 'gateway_receipt_sig', "TEXT DEFAULT ''");
+  ensureColumn('payment_transactions', 'verified_at', 'TEXT');
+
+  // Phase 4: Per-event pre-show ticket notice, independent per-ticket reservation codes, and template secondary color (lossless!)
+  ensureColumn('events', 'pre_show_notice_html', "TEXT DEFAULT ''");
+  ensureColumn('events', 'pre_show_notice_style_json', "TEXT DEFAULT '{}'");
+  ensureColumn('tickets', 'reservation_code', "TEXT DEFAULT ''");
+  ensureColumn('ticket_templates', 'secondary_color', "TEXT DEFAULT '#0F172A'");
+
+  // Phase 5: Automatic & manual event archive control (lossless!)
+  ensureColumn('events', 'archive_override', "TEXT NOT NULL DEFAULT 'auto'");
+  ensureColumn('events', 'archived_at', "TEXT DEFAULT ''");
+
+  // PDF & Ticket Numbering Phase: Shared 8-digit purely numeric ticket number per order/batch + check-in log (lossless!)
+  ensureColumn('orders', 'ticket_number', "TEXT DEFAULT ''");
+  ensureColumn('orders', 'pdf_generated_at', 'TEXT');
+  ensureColumn('tickets', 'ticket_number', "TEXT DEFAULT ''");
+  ensureColumn('tickets', 'rep_batch_key', "TEXT DEFAULT ''");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ticket_number_registry (
+      ticket_number TEXT PRIMARY KEY CHECK (length(ticket_number) = 8 AND ticket_number GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'),
+      order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+      rep_batch_key TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS ticket_checkins (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_number TEXT NOT NULL,
+      order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+      session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
+      tickets_count INTEGER NOT NULL DEFAULT 1,
+      operator_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      operator_name TEXT NOT NULL DEFAULT '',
+      method TEXT NOT NULL DEFAULT 'manual',
+      checked_in_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ticket_number ON orders(ticket_number) WHERE COALESCE(ticket_number, '') != '';
+    CREATE INDEX IF NOT EXISTS idx_tickets_ticket_number ON tickets(ticket_number) WHERE COALESCE(ticket_number, '') != '';
+    CREATE INDEX IF NOT EXISTS idx_ticket_checkins_number ON ticket_checkins(ticket_number);
+  `);
+
+  // Preserve legacy index without mutating existing reservation_code values
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_reservation_code ON tickets(reservation_code) WHERE reservation_code != ''`);
+
+  // Losslessly remove temporary seat locks ('held', 'locked', held_by_session, held_until, lock_id, seat_locks table)
+  // while 100% preserving sold, guest, blocked, permanent_locked, and available seats!
   const hallSeatsMeta = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='hall_seats'`).get() as { sql: string } | undefined;
-  if (hallSeatsMeta && !hallSeatsMeta.sql.includes("'guest'")) {
+  const seatLocksTableExists = Boolean(
+    db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='seat_locks'`).get()
+  );
+  if (
+    seatLocksTableExists ||
+    (hallSeatsMeta &&
+      (hallSeatsMeta.sql.includes("'held'") ||
+        hallSeatsMeta.sql.includes("'locked'") ||
+        hallSeatsMeta.sql.includes('held_by_session') ||
+        hallSeatsMeta.sql.includes('lock_id') ||
+        !hallSeatsMeta.sql.includes("'permanent_locked'")))
+  ) {
+    const existingCols = (db.prepare('PRAGMA table_info(hall_seats)').all() as { name: string }[]).map((c) => c.name);
+    const colExpr = (name: string, fallback: string) => (existingCols.includes(name) ? name : `${fallback} AS ${name}`);
     db.pragma('foreign_keys = OFF');
-    const migrateSeats = db.transaction(() => {
+    const migrateNoTempLocks = db.transaction(() => {
+      db.exec(`DROP TABLE IF EXISTS seat_locks;`);
       db.exec(`
-        CREATE TABLE hall_seats_v2 (
+        CREATE TABLE hall_seats_v4 (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
           section_name TEXT NOT NULL,
@@ -809,9 +1833,7 @@ function runNonDestructiveMigrations() {
           seat_number INTEGER NOT NULL,
           seat_code TEXT NOT NULL,
           price_toman INTEGER NOT NULL,
-          status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'held', 'sold', 'blocked', 'guest', 'locked')),
-          held_by_session TEXT,
-          held_until TEXT,
+          status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'sold', 'blocked', 'guest', 'permanent_locked')),
           order_id INTEGER,
           pos_x INTEGER DEFAULT 0,
           pos_y INTEGER DEFAULT 0,
@@ -819,17 +1841,40 @@ function runNonDestructiveMigrations() {
           is_guest_zone INTEGER DEFAULT 0,
           guest_ticket_id INTEGER,
           issued_by_rep_id INTEGER,
-          lock_id INTEGER,
+          row_id TEXT DEFAULT '',
+          section_id TEXT DEFAULT '',
+          seat_size INTEGER DEFAULT 32,
+          rotation REAL DEFAULT 0,
+          permanent_lock_reason TEXT DEFAULT '',
           UNIQUE(session_id, seat_code)
         );
-        INSERT INTO hall_seats_v2 (id, session_id, section_name, row_label, seat_number, seat_code, price_toman, status, held_by_session, held_until, order_id)
-        SELECT id, session_id, section_name, row_label, seat_number, seat_code, price_toman, status, held_by_session, held_until, order_id FROM hall_seats;
+        INSERT INTO hall_seats_v4 (
+          id, session_id, section_name, row_label, seat_number, seat_code, price_toman, status,
+          order_id, pos_x, pos_y, section_color, is_guest_zone,
+          guest_ticket_id, issued_by_rep_id, row_id, section_id, seat_size, rotation, permanent_lock_reason
+        )
+        SELECT
+          id, session_id, section_name, row_label, seat_number, seat_code, price_toman,
+          CASE WHEN status IN ('held', 'locked') THEN 'available' ELSE status END,
+          CASE WHEN status IN ('held', 'locked') THEN NULL ELSE ${colExpr('order_id', 'NULL')} END,
+          ${colExpr('pos_x', '0')},
+          ${colExpr('pos_y', '0')},
+          ${colExpr('section_color', "'#7C3AED'")},
+          ${colExpr('is_guest_zone', '0')},
+          ${colExpr('guest_ticket_id', 'NULL')},
+          CASE WHEN status IN ('held', 'locked') THEN NULL ELSE ${colExpr('issued_by_rep_id', 'NULL')} END,
+          ${colExpr('row_id', "''")},
+          ${colExpr('section_id', "''")},
+          ${colExpr('seat_size', '32')},
+          ${colExpr('rotation', '0')},
+          ${colExpr('permanent_lock_reason', "''")}
+        FROM hall_seats;
         DROP TABLE hall_seats;
-        ALTER TABLE hall_seats_v2 RENAME TO hall_seats;
+        ALTER TABLE hall_seats_v4 RENAME TO hall_seats;
         CREATE INDEX IF NOT EXISTS idx_hall_seats_session ON hall_seats(session_id, status);
       `);
     });
-    migrateSeats();
+    migrateNoTempLocks();
     db.pragma('foreign_keys = ON');
   } else {
     ensureColumn('hall_seats', 'pos_x', 'INTEGER DEFAULT 0');
@@ -838,7 +1883,66 @@ function runNonDestructiveMigrations() {
     ensureColumn('hall_seats', 'is_guest_zone', 'INTEGER DEFAULT 0');
     ensureColumn('hall_seats', 'guest_ticket_id', 'INTEGER');
     ensureColumn('hall_seats', 'issued_by_rep_id', 'INTEGER');
-    ensureColumn('hall_seats', 'lock_id', 'INTEGER');
+    ensureColumn('hall_seats', 'row_id', "TEXT DEFAULT ''");
+    ensureColumn('hall_seats', 'section_id', "TEXT DEFAULT ''");
+    ensureColumn('hall_seats', 'seat_size', 'INTEGER DEFAULT 32');
+    ensureColumn('hall_seats', 'rotation', 'REAL DEFAULT 0');
+    ensureColumn('hall_seats', 'permanent_lock_reason', "TEXT DEFAULT ''");
+  }
+
+  // Clean obsolete temporary-hold settings keys if present
+  db.prepare(`DELETE FROM system_config WHERE key IN ('seat_hold_minutes', 'max_rep_lock_minutes', 'seat_color_held', 'seat_color_locked')`).run();
+
+  // Strip obsolete 'lock_seats' permission from all permission_groups & custom rep permissions without altering any other permissions
+  const pgRows = db.prepare('SELECT id, slug, permissions_json FROM permission_groups').all() as {
+    id: number;
+    slug: string;
+    permissions_json: string;
+  }[];
+  for (const pg of pgRows) {
+    try {
+      const parsed: string[] = JSON.parse(pg.permissions_json || '[]');
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.filter((p) => p !== 'lock_seats');
+        // Ensure clean Seller Panel 4-section permissions align cleanly with existing groups on first upgrade
+        const nextSet = new Set(cleaned);
+        if (cleaned.some((p) => ['issue_ticket', 'issue_guest_ticket', 'sell_ticket'].includes(p))) {
+          nextSet.add('rep_issue_ticket');
+        }
+        if (cleaned.includes('view_own_orders')) {
+          nextSet.add('rep_view_tickets');
+        }
+        if (cleaned.some((p) => ['view_sales', 'view_financial_reports'].includes(p))) {
+          nextSet.add('rep_view_online_report');
+        }
+        if (pg.slug === 'executive_partner' || pg.slug === 'vip_rep' || pg.slug === 'sales_manager') {
+          nextSet.add('rep_check_in');
+        }
+        const nextJson = JSON.stringify(Array.from(nextSet));
+        if (nextJson !== pg.permissions_json) {
+          db.prepare('UPDATE permission_groups SET permissions_json = ? WHERE id = ?').run(nextJson, pg.id);
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  const repRows = db.prepare('SELECT id, custom_permissions_json FROM sales_representatives').all() as {
+    id: number;
+    custom_permissions_json: string;
+  }[];
+  for (const r of repRows) {
+    try {
+      const parsed: string[] = JSON.parse(r.custom_permissions_json || '[]');
+      if (Array.isArray(parsed) && parsed.includes('lock_seats')) {
+        db.prepare('UPDATE sales_representatives SET custom_permissions_json = ? WHERE id = ?').run(
+          JSON.stringify(parsed.filter((p) => p !== 'lock_seats')),
+          r.id
+        );
+      }
+    } catch {
+      // ignore
+    }
   }
 
   // Safely upgrade tickets table if order_id was NOT NULL (guest tickets don't require payment orders)
@@ -887,16 +1991,14 @@ function runNonDestructiveMigrations() {
 
 function seedInitialDefaults() {
   const setCfg = db.prepare('INSERT OR IGNORE INTO system_config (key, value) VALUES (?, ?)');
-  setCfg.run('app_version', '2.0.0');
-  setCfg.run('schema_version', '2026.12.03');
+  setCfg.run('app_version', '3.0.0');
+  setCfg.run('schema_version', '2026.12.06');
   setCfg.run('installation_locked', '0');
   setCfg.run('seat_color_available', '#10B981');
   setCfg.run('seat_color_sold', '#EF4444');
   setCfg.run('seat_color_guest', '#8B5CF6');
-  setCfg.run('seat_color_locked', '#F97316');
-  setCfg.run('seat_color_held', '#EAB308');
-  setCfg.run('max_rep_lock_minutes', '120');
   setCfg.run('cutoff_minutes', '20');
+  setCfg.run('pre_payment_warning_text', 'بعد از پرداخت امکان کنسلی و جابجایی نیست.\n\n● قبل از پرداخت VPN را خاموش کنید.');
   setCfg.run('default_site_fee_percent', '5');
   setCfg.run('timezone', 'Asia/Tehran');
   setCfg.run('bestsellers_enabled', '1');
@@ -906,40 +2008,44 @@ function seedInitialDefaults() {
   setCfg.run('bestsellers_show_image', '1');
   setCfg.run('bestsellers_show_count', '1');
 
+  // Bump stored app_version on upgrade
+  db.prepare(`UPDATE system_config SET value = '4.0.0', updated_at = datetime('now') WHERE key = 'app_version'`).run();
+
   db.prepare(`INSERT OR IGNORE INTO brand_settings (id) VALUES (1)`).run();
   db.prepare(`INSERT OR IGNORE INTO wp_bridge_config (id) VALUES (1)`).run();
+  db.prepare(`INSERT OR IGNORE INTO homepage_intro_settings (id) VALUES (1)`).run();
 
-  // Seed reusable Hall Maps if empty
-  const hmCount = (db.prepare('SELECT COUNT(*) as c FROM hall_maps').get() as { c: number }).c;
-  if (hmCount === 0) {
-    const vahdatSections: HallMapSectionSpec[] = [
-      { id: 'sec-vip', name: 'جایگاه ویژه VIP', color: '#7C3AED', price_toman: 980000, zone_type: 'vip', x: 110, y: 90, rows: 2, cols: 10, row_gap: 10, seat_gap: 6, start_row_label: 'A', aisle_after_col: 5, numbering_mode: 'auto' },
-      { id: 'sec-main', name: 'همکف استاندارد', color: '#38BDF8', price_toman: 720000, zone_type: 'standard', x: 110, y: 205, rows: 3, cols: 10, row_gap: 10, seat_gap: 6, start_row_label: 'C', aisle_after_col: 5, numbering_mode: 'auto' },
-      { id: 'sec-guest', name: 'جایگاه مهمانان ویژه', color: '#A855F7', price_toman: 0, zone_type: 'guest', x: 110, y: 365, rows: 1, cols: 8, row_gap: 10, seat_gap: 8, start_row_label: 'G', aisle_after_col: 4, numbering_mode: 'auto' },
-    ];
-    const blackboxSections: HallMapSectionSpec[] = [
-      { id: 'sec-front', name: 'ردیف‌های جلو صحنه', color: '#7C3AED', price_toman: 420000, zone_type: 'vip', x: 130, y: 100, rows: 2, cols: 8, row_gap: 12, seat_gap: 8, start_row_label: 'A', aisle_after_col: 4, numbering_mode: 'auto' },
-      { id: 'sec-balcony', name: 'پشت و بالکن', color: '#10B981', price_toman: 300000, zone_type: 'balcony', x: 130, y: 220, rows: 3, cols: 8, row_gap: 12, seat_gap: 8, start_row_label: 'C', aisle_after_col: 4, numbering_mode: 'auto' },
-    ];
-    const insMap = db.prepare(`
-      INSERT INTO hall_maps (name, venue_name, city, canvas_width, canvas_height, stage_label, sections_json, disabled_seats_json, total_seats, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 1)
-    `);
-    insMap.run('تالار وحدت — چیدمان ارکسترال', 'تالار وحدت تهران', 'تهران', 760, 460, 'صحنه اصلی ارکستر / STAGE', JSON.stringify(vahdatSections), buildSeatsFromHallMapLayout(vahdatSections).length);
-    insMap.run('تماشاخانه ایرانشهر — سالن بلک‌باکس', 'تماشاخانه ایرانشهر', 'تهران', 680, 420, 'صحنه تئاتر / STAGE', JSON.stringify(blackboxSections), buildSeatsFromHallMapLayout(blackboxSections).length);
+  // Phase 5 Palette Upgrade: transition untouched legacy default purple palette to approved Midnight Slate & Royal Cobalt
+  db.prepare(`
+    UPDATE brand_settings
+    SET primary_color = '#3B6BFF',
+        secondary_color = '#2754E6',
+        accent_color = '#E6A23C',
+        bg_dark = '#090B10',
+        surface_dark = '#121620',
+        text_dark = '#F4F6FA',
+        button_color = '#3B6BFF',
+        default_theme = 'dark',
+        updated_at = datetime('now')
+    WHERE id = 1 AND UPPER(primary_color) = '#7C3AED'
+  `).run();
+  db.prepare(`
+    UPDATE homepage_intro_settings
+    SET search_button_bg = '#3B6BFF',
+        bg_color = CASE WHEN UPPER(COALESCE(bg_color, '')) IN ('#090B14', '#0F172A', '#121524') THEN '#090B10' ELSE bg_color END
+    WHERE id = 1 AND UPPER(COALESCE(search_button_bg, '')) = '#7C3AED'
+  `).run();
+
+  // Ensure default TIKAMA Ticket Template exists (structural system template, NOT demo data)
+  const defTpl = db.prepare(`SELECT id FROM ticket_templates WHERE event_id IS NULL`).get();
+  if (!defTpl) {
+    db.prepare(`
+      INSERT INTO ticket_templates (event_id, name, bg_color, card_color, primary_color, accent_color, text_color, font_family, show_poster, show_logo, layout_style, version)
+      VALUES (NULL, 'قالب استاندارد تیکاما', '#0F172A', '#1E293B', '#7C3AED', '#38BDF8', '#F8FAFC', 'Vazirmatn', 1, 1, 'poster_hero', 1)
+    `).run();
   }
 
-  // Seed Media Library with our generated editorial imagery
-  const medCount = (db.prepare('SELECT COUNT(*) as c FROM media_library').get() as { c: number }).c;
-  if (medCount === 0) {
-    const insMedia = db.prepare(`INSERT INTO media_library (title, url, mime_type, size_bytes) VALUES (?, ?, 'image/jpeg', 240000)`);
-    insMedia.run('کنسرت سمفونیک تالار وحدت', '/src/assets/images/hero_concert_stage_1796331385306.jpg');
-    insMedia.run('صحنه تئاتر معاصر', '/src/assets/images/event_theater_stage_1796331389055.jpg');
-    insMedia.run('رسیتال پیانو و ویولن‌سل', '/src/assets/images/event_music_festival_1796331387736.jpg');
-    insMedia.run('نمایشگاه نور و هنر دیجیتال', '/src/assets/images/event_art_exhibition_1796331389056.jpg');
-    insMedia.run('اکران جشنواره سینما', '/src/assets/images/event_cinema_premiere_1796331387288.jpg');
-    insMedia.run('همایش و کارگاه معماری', '/src/assets/images/event_workshop_summit_1796331390681.jpg');
-  }
+  // NOTE: Production mode NEVER seeds demo events, demo sessions, demo users, demo banners, demo hall maps, or demo discounts.
 
   // Categories
   const catCount = (db.prepare('SELECT COUNT(*) as c FROM categories').get() as { c: number }).c;
@@ -968,32 +2074,32 @@ function seedInitialDefaults() {
       [
         'نماینده عادی',
         'standard_rep',
-        'فروش بلیت رویدادهای منتخب، صدور بلیت مهمان و قفل صندلی',
-        JSON.stringify(['view_selected_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'issue_guest_ticket', 'lock_seats', 'view_own_orders', 'view_sales', 'view_commissions']),
+        'صدور بلیت، مشاهده و مدیریت بلیت‌های صادرشده و بررسی فروش اینترنتی رویدادهای منتخب',
+        JSON.stringify(['view_selected_events', 'rep_issue_ticket', 'rep_view_tickets', 'rep_view_online_report', 'rep_check_in', 'issue_ticket', 'sell_ticket', 'view_own_orders', 'view_sales']),
       ],
       [
         'نماینده ویژه',
         'vip_rep',
-        'دسترسی به تمام رویدادها، صدور بلیت مهمان، قفل صندلی و گزارش مالی شخصی',
-        JSON.stringify(['view_all_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'issue_guest_ticket', 'lock_seats', 'cancel_order', 'view_own_orders', 'view_sales', 'view_commissions', 'view_financial_reports', 'manage_customers', 'view_customer_contacts']),
+        'دسترسی کامل به تمام رویدادها، صدور و مدیریت بلیت، گزارش فروش اینترنتی و چک بلیت',
+        JSON.stringify(['view_all_events', 'rep_issue_ticket', 'rep_view_tickets', 'rep_view_online_report', 'rep_check_in', 'issue_ticket', 'sell_ticket', 'view_own_orders', 'view_sales', 'view_financial_reports']),
       ],
       [
         'مدیر فروش',
         'sales_manager',
-        'نظارت کامل بر سفارش‌ها، فروش همه کانال‌ها و گزارش‌های مالی',
-        JSON.stringify(['view_all_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'issue_guest_ticket', 'lock_seats', 'cancel_order', 'view_own_orders', 'view_other_orders', 'view_sales', 'view_commissions', 'view_financial_reports', 'manage_customers', 'view_customer_contacts']),
+        'دسترسی کامل به همه بخش‌های پنل نماینده فروش و گزارش‌های فروش اینترنتی',
+        JSON.stringify(['view_all_events', 'rep_issue_ticket', 'rep_view_tickets', 'rep_view_online_report', 'rep_check_in', 'issue_ticket', 'sell_ticket', 'view_own_orders', 'view_sales', 'view_financial_reports']),
       ],
       [
         'اپراتور فروش',
         'sales_operator',
-        'ثبت سفارش حضوری و صدور سریع بلیت در گیشه',
-        JSON.stringify(['view_all_events', 'view_prices', 'view_capacity', 'create_order', 'sell_ticket', 'issue_ticket', 'view_own_orders']),
+        'صدور مستقیم بلیت و مدیریت بلیت‌های صادرشده خود',
+        JSON.stringify(['view_all_events', 'rep_issue_ticket', 'rep_view_tickets', 'issue_ticket', 'sell_ticket', 'view_own_orders']),
       ],
       [
         'همکار اجرایی',
         'executive_partner',
-        'مشاهده ظرفیت و رویدادهای منتخب جهت هماهنگی سالن و کنترل ورود',
-        JSON.stringify(['view_selected_events', 'view_capacity', 'view_own_orders']),
+        'چک بلیت در گیت ورودی و مشاهده بلیت‌های صادرشده رویدادهای منتخب',
+        JSON.stringify(['view_selected_events', 'rep_view_tickets', 'rep_check_in', 'view_own_orders']),
       ],
     ];
     const stmt = db.prepare('INSERT INTO permission_groups (name, slug, description, permissions_json) VALUES (?, ?, ?, ?)');
@@ -1070,264 +2176,170 @@ function seedInitialDefaults() {
     for (const t of tpls) stmt.run(...t);
   }
 
-  // CMS Pages
-  const cmsCount = (db.prepare('SELECT COUNT(*) as c FROM cms_pages').get() as { c: number }).c;
-  if (cmsCount === 0) {
-    const pages = [
-      ['about', 'درباره تیکاما', 'page', 'تیکاما پلتفرم مستقل و نسل جدید فروش بلیت و مدیریت رویدادهای فرهنگی، هنری و سرگرمی است که با هدف ارتقای تجربه مخاطبان، برگزارکنندگان و نمایندگان فروش طراحی شده است.', 'درباره تیکاما | پلتفرم فروش بلیت', 'آشنایی با ماموریت و معماری مستقل تیکاما'],
-      ['terms', 'قوانین و مقررات خرید بلیت', 'page', 'تمامی بلیت‌های صادرشده در تیکاما دارای شناسه یکتا و QR Code اختصاصی هستند. پس از اسکن در گیت ورودی، بلیت مصرف‌شده تلقی می‌شود. استرداد بلیت مطابق با قوانین هر رویداد از طریق پنل کاربری قابل پیگیری است.', 'قوانین و مقررات | تیکاما', 'شرایط خرید، استرداد و حضور در رویدادهای تیکاما'],
-      ['contact', 'تماس با ما', 'page', 'پشتیبانی تیکاما همه‌روزه از ساعت ۹ تا ۲۳ پاسخگوی مخاطبان و برگزارکنندگان رویداد است. تلفن: ۰۲۱-۸۸۹۰۱۲۳۴ | ایمیل: hello@tikama.ir', 'تماس با پشتیبانی تیکاما', 'راه‌های ارتباطی و پشتیبانی تیکاما'],
-      ['faq', 'سوالات متداول', 'faq', 'چگونه بلیت خود را دریافت کنم؟ بلافاصله پس از پرداخت موفق، بلیت دیجیتال به همراه QR Code اختصاصی در حساب کاربری شما فعال و از طریق پیامک ارسال می‌شود.', 'سوالات متداول | تیکاما', 'پاسخ به پرسش‌های پرتکرار خرید بلیت'],
-    ];
-    const stmt = db.prepare('INSERT INTO cms_pages (slug, title, page_type, content, seo_title, seo_description) VALUES (?, ?, ?, ?, ?, ?)');
-    for (const p of pages) stmt.run(...p);
+  // Ensure core CMS static pages exist (non-destructive)
+  const corePages: [string, string, string, string, string, string][] = [
+    [
+      'about',
+      'درباره تیکاما',
+      'page',
+      '<p>تیکاما پلتفرم مستقل و نسل جدید فروش بلیت و مدیریت رویدادهای فرهنگی، هنری و سرگرمی است که با هدف ارتقای تجربه مخاطبان و برگزارکنندگان طراحی شده است.</p>',
+      'درباره تیکاما | پلتفرم فروش بلیت',
+      'آشنایی با ماموریت و معماری مستقل تیکاما',
+    ],
+    [
+      'terms',
+      'قوانین و مقررات خرید بلیت',
+      'page',
+      '<p>تمامی بلیت‌های صادرشده در تیکاما دارای شناسه یکتا و QR Code اختصاصی هستند. پس از اسکن در گیت ورودی، بلیت مصرف‌شده تلقی می‌شود.</p><p>استرداد بلیت مطابق با قوانین هر رویداد از طریق پنل کاربری قابل پیگیری است.</p>',
+      'قوانین و مقررات | تیکاما',
+      'شرایط خرید، استرداد و حضور در رویدادهای تیکاما',
+    ],
+    [
+      'contact',
+      'تماس با ما',
+      'page',
+      '<p>تیم پشتیبانی تیکاما همه‌روزه پاسخگوی مخاطبان و برگزارکنندگان رویداد است. از طریق راه‌های ارتباطی زیر می‌توانید با ما در تماس باشید.</p>',
+      'تماس با پشتیبانی تیکاما',
+      'راه‌های ارتباطی و پشتیبانی تیکاما',
+    ],
+    [
+      'faq',
+      'سوالات متداول',
+      'faq',
+      '<p>در این بخش پاسخ پرسش‌های پرتکرار درباره خرید بلیت، دریافت فایل PDF و ورود به سالن را مطالعه کنید.</p>',
+      'سوالات متداول | تیکاما',
+      'پاسخ به پرسش‌های پرتکرار خرید بلیت',
+    ],
+  ];
+  const insCms = db.prepare(
+    `INSERT OR IGNORE INTO cms_pages (slug, title, page_type, content, draft_title, draft_content, seo_title, seo_description, is_published, current_version, published_at, published_by_name)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'), 'سیستم')`
+  );
+  for (const p of corePages) {
+    insCms.run(p[0], p[1], p[2], p[3], p[1], p[3], p[4], p[5]);
   }
 
-  // Seed initial catalog events only if DB is brand new
-  const evCount = (db.prepare('SELECT COUNT(*) as c FROM events').get() as { c: number }).c;
-  if (evCount === 0) {
-    const getCat = (slug: string) => (db.prepare('SELECT id FROM categories WHERE slug = ?').get(slug) as { id: number }).id;
+  // Ensure initial default contact info JSON on 'contact' page if empty
+  const contactPage = db.prepare(`SELECT id, contact_info_json FROM cms_pages WHERE slug = 'contact'`).get() as { id: number; contact_info_json?: string } | undefined;
+  if (contactPage && (!contactPage.contact_info_json || contactPage.contact_info_json === '{}')) {
+    const defaultContact = {
+      phone: '۰۲۱-۸۸۹۰۱۲۳۴',
+      email: 'support@tikama.ir',
+      address: 'تهران، خیابان ولیعصر، مرکز مدیریت رویدادهای تیکاما',
+      working_hours: 'همه‌روزه از ساعت ۹:۰۰ تا ۲۳:۰۰',
+      support_info: 'پاسخگویی سریع برای خریداران بلیت و پشتیبانی اختصاصی برگزارکنندگان در روزهای اجرا.',
+      intro_text: 'برای هرگونه پرسش درباره سفارش‌ها، استرداد یا همکاری برگزاری رویداد با ما در ارتباط باشید.',
+      socials: [
+        { label: 'اینستاگرام', url: '' },
+        { label: 'تلگرام', url: '' },
+      ],
+    };
+    db.prepare(`UPDATE cms_pages SET contact_info_json = ? WHERE id = ?`).run(JSON.stringify(defaultContact), contactPage.id);
+  }
 
-    const initialEvents = [
-      {
-        title: 'سمفونی شبانه تهران — ارکستر مجلسی و تلفیقی',
-        slug: 'tehran-nocturne-symphony',
-        category_id: getCat('concert'),
-        organizer: 'بنیاد موسیقی معاصر تهران',
-        director: 'شهرام ناظری‌پور',
-        artists: 'ارکستر مجلسی تهران، سارا بهرامی (ویولن‌سل)، کیهان رستگار (پیانو)',
-        cover_image: '/src/assets/images/hero_concert_stage_1796331385306.jpg',
-        summary: 'اجرای باشکوه قطعات منتخب سمفونیک و موسیقی معاصر ایران در تالار وحدت با طراحی نور معماری و صدابرداری اختصاصی.',
-        description: 'سمفونی شبانه تهران روایتی موسیقایی از تلاقی سازهای ارکسترال و نغمه‌های مدرن ایرانی است. این اجرا در دو بخش پنجاه‌دقیقه‌ای با رهبری شهرام ناظری‌پور و همراهی ۴۵ نوازنده برجسته روی صحنه می‌رود.',
-        venue_name: 'تالار وحدت تهران',
-        city: 'تهران',
-        address: 'تهران، خیابان حافظ، خیابان استاد شهریار، تالار وحدت',
-        start_date: '2026-12-18',
-        end_date: '2026-12-20',
-        jalali_date_label: '۲۷ تا ۲۹ آذر ۱۴۰۵',
-        duration_minutes: 115,
-        age_limit: 'بالای ۸ سال',
-        total_capacity: 120,
-        base_price_toman: 780000,
-        has_seat_map: 1,
-        is_featured: 1,
-        is_bestseller: 1,
-        is_recommended: 1,
-        is_special_offer: 0,
-        sessions: [
-          { title: 'سانس اول — پنج‌شنبه ۲۷ آذر', date: '2026-12-18', jalali: '۱۴۰۵/۰۹/۲۷', time: '19:00', end: '21:00', price: 780000, badge: 'سانس ویژه', color: 'violet' },
-          { title: 'سانس دوم — پنج‌شنبه ۲۷ آذر', date: '2026-12-18', jalali: '۱۴۰۵/۰۹/۲۷', time: '21:45', end: '23:30', price: 850000, badge: 'تمدید شد', color: 'emerald' },
-          { title: 'سانس ویژه — جمعه ۲۸ آذر', date: '2026-12-19', jalali: '۱۴۰۵/۰۹/۲۸', time: '20:30', end: '22:30', price: 920000, badge: 'ظرفیت محدود', color: 'amber' },
-        ],
-      },
-      {
-        title: 'نمایش «سایه‌های خاکستری» — تئاتر معاصر',
-        slug: 'grey-shadows-theater',
-        category_id: getCat('theater'),
-        organizer: 'گروه تئاتر پالت',
-        director: 'آرش دادگرنیا',
-        artists: 'پگاه فرهادی، نیما شریفی، مریم کاظمی',
-        cover_image: '/src/assets/images/event_theater_stage_1796331389055.jpg',
-        summary: 'درام فلسفی و تجربی با طراحی صحنه مینیمال و نورپردازی نقطه‌ای، برگزیده جشنواره تئاتر مستقل.',
-        description: '«سایه‌های خاکستری» به کاوش در حافظه، انتخاب و تکرار در زندگی انسان معاصر می‌پردازد. طراحی صحنه این اثر با تکیه بر فرم‌های سنگی و یک منبع نور متمرکز، تجربه‌ای نزدیک و بی‌واسطه برای تماشاگران خلق می‌کند.',
-        venue_name: 'تماشاخانه ایرانشهر — سالن استاد سمندریان',
-        city: 'تهران',
-        address: 'تهران، خیابان طالقانی، خیابان موسوی شمالی، پارک هنرمندان',
-        start_date: '2026-12-14',
-        end_date: '2026-12-30',
-        jalali_date_label: '۲۳ آذر تا ۹ دی ۱۴۰۵',
-        duration_minutes: 85,
-        age_limit: 'بالای ۱۵ سال',
-        total_capacity: 120,
-        base_price_toman: 320000,
-        has_seat_map: 1,
-        is_featured: 1,
-        is_bestseller: 1,
-        is_recommended: 1,
-        is_special_offer: 1,
-        sessions: [
-          { title: 'اجرای عصر — سه‌شنبه ۲۵ آذر', date: '2026-12-16', jalali: '۱۴۰۵/۰۹/۲۵', time: '18:30', end: '20:00', price: 320000, badge: 'آخرین فرصت', color: 'rose' },
-          { title: 'اجرای شب — چهارشنبه ۲۶ آذر', date: '2026-12-17', jalali: '۱۴۰۵/۰۹/۲۶', time: '20:30', end: '22:00', price: 350000, badge: '', color: 'violet' },
-        ],
-      },
-      {
-        title: 'رسیتال پیانو و ویولن‌سل «شب‌های سکوت»',
-        slug: 'silent-nights-piano-cello',
-        category_id: getCat('live-music'),
-        organizer: 'مؤسسه هنری آوای نو',
-        director: 'دانیال مهرآیین',
-        artists: 'دانیال مهرآیین (پیانو)، الناز طباطبایی (ویولن‌سل)',
-        cover_image: '/src/assets/images/event_music_festival_1796331387736.jpg',
-        summary: 'اجرای آکوستیک و صمیمی آثار نئوکلاسیک و امبینت در فضایی با آکوستیک معماری بی‌نظیر.',
-        description: 'در این رسیتال دوئت، قطعاتی از آلبوم تازه «شب‌های سکوت» به همراه بازآفرینی آثار نئوکلاسیک جهان بدون تقویت‌کننده دیجیتال و با طنین طبیعی سالن اجرا می‌شود.',
-        venue_name: 'تالار رودکی',
-        city: 'تهران',
-        address: 'تهران، خیابان حافظ، خیابان استاد شهریار، تالار رودکی',
-        start_date: '2026-12-21',
-        end_date: '2026-12-22',
-        jalali_date_label: '۳۰ آذر و ۱ دی ۱۴۰۵',
-        duration_minutes: 95,
-        age_limit: 'بالای ۱۰ سال',
-        total_capacity: 120,
-        base_price_toman: 540000,
-        has_seat_map: 1,
-        is_featured: 0,
-        is_bestseller: 1,
-        is_recommended: 1,
-        is_special_offer: 0,
-        sessions: [
-          { title: 'سانس شب یلدا — ۳۰ آذر', date: '2026-12-21', jalali: '۱۴۰۵/۰۹/۳۰', time: '20:00', end: '21:40', price: 580000, badge: 'سانس فوق‌العاده', color: 'sky' },
-          { title: 'سانس دوم — ۱ دی', date: '2026-12-22', jalali: '۱۴۰۵/۱۰/۰۱', time: '19:30', end: '21:10', price: 540000, badge: '', color: 'violet' },
-        ],
-      },
-      {
-        title: 'نمایشگاه چیدمان نور و هنر دیجیتال «منشور»',
-        slug: 'prism-digital-light-exhibition',
-        category_id: getCat('exhibition'),
-        organizer: 'موزه هنرهای معاصر و استودیو منشور',
-        director: 'کیوریتور: سحر منتظری',
-        artists: '۱۲ هنرمند رسانه‌های نوین از تهران، اصفهان و شیراز',
-        cover_image: '/src/assets/images/event_art_exhibition_1796331389056.jpg',
-        summary: 'چیدمان‌های تعاملی نور، هندسه و صدا در گالری مرکزی با امکان بازدید در بازه‌های زمانی اختصاصی.',
-        description: 'نمایشگاه «منشور» جدیدترین آثار مجسمه‌سازی نوری و هنر تعاملی دیجیتال را گرد هم آورده است. برای حفظ کیفیت تجربه بصری، ورود به گالری صرفاً در سانس‌های زمان‌بندی‌شده انجام می‌شود.',
-        venue_name: 'مجموعه گالری معاصر آبان',
-        city: 'اصفهان',
-        address: 'اصفهان، خیابان چهارباغ عباسی، خانه هنر معاصر',
-        start_date: '2026-12-10',
-        end_date: '2027-01-10',
-        jalali_date_label: '۱۹ آذر تا ۲۰ دی ۱۴۰۵',
-        duration_minutes: 60,
-        age_limit: 'همه سنین',
-        total_capacity: 200,
-        base_price_toman: 180000,
-        has_seat_map: 0,
-        is_featured: 1,
-        is_bestseller: 0,
-        is_recommended: 1,
-        is_special_offer: 1,
-        sessions: [
-          { title: 'بازه بازدید عصر — ۱۶:۰۰ تا ۱۸:۰۰', date: '2026-12-15', jalali: '۱۴۰۵/۰۹/۲۴', time: '16:00', end: '18:00', price: 180000, badge: 'فروش ویژه', color: 'emerald' },
-          { title: 'بازه بازدید شب — ۱۸:۳۰ تا ۲۰:۳۰', date: '2026-12-15', jalali: '۱۴۰۵/۰۹/۲۴', time: '18:30', end: '20:30', price: 210000, badge: '', color: 'violet' },
-        ],
-      },
-      {
-        title: 'جشنواره فیلم‌های مستقل «قاب سفید»',
-        slug: 'white-frame-film-festival',
-        category_id: getCat('festival'),
-        organizer: 'انجمن سینمای مستقل ایران',
-        director: 'بهرام توکلی‌راد',
-        artists: 'اکران ۱۸ فیلم کوتاه و بلند به همراه نشست نقد و بررسی',
-        cover_image: '/src/assets/images/event_cinema_premiere_1796331387288.jpg',
-        summary: 'اکران اختصاصی آثار برگزیده سینمای مستقل با حضور کارگردانان و جلسات پرسش و پاسخ پس از نمایش.',
-        description: 'دهمین دوره جشنواره «قاب سفید» میزبان سینماگران مستقل و علاقه‌مندان سینمای هنر و تجربه در پردیس سینمایی شیراز است.',
-        venue_name: 'پردیس سینمایی هنر شیراز',
-        city: 'شیراز',
-        address: 'شیراز، بلوار چمران، مجموعه فرهنگی هنر',
-        start_date: '2026-12-19',
-        end_date: '2026-12-25',
-        jalali_date_label: '۲۸ آذر تا ۴ دی ۱۴۰۵',
-        duration_minutes: 130,
-        age_limit: 'بالای ۱۲ سال',
-        total_capacity: 120,
-        base_price_toman: 240000,
-        has_seat_map: 1,
-        is_featured: 0,
-        is_bestseller: 0,
-        is_recommended: 1,
-        is_special_offer: 0,
-        sessions: [
-          { title: 'افتتاحیه و اکران اول — ۲۸ آذر', date: '2026-12-19', jalali: '۱۴۰۵/۰۹/۲۸', time: '17:30', end: '19:40', price: 240000, badge: '', color: 'violet' },
-          { title: 'بخش مسابقه شب — ۲۹ آذر', date: '2026-12-20', jalali: '۱۴۰۵/۰۹/۲۹', time: '20:00', end: '22:10', price: 240000, badge: '', color: 'violet' },
-        ],
-      },
-      {
-        title: 'همایش و کارگاه طراحی تجربه و معماری دیجیتال ۱۴۰۵',
-        slug: 'digital-architecture-summit-1405',
-        category_id: getCat('conference'),
-        organizer: 'انجمن طراحان خلاق ایران',
-        director: 'دکتر مهران سروش',
-        artists: 'سخنرانان کلیدی از استودیوهای معماری و طراحی محصول',
-        cover_image: '/src/assets/images/event_workshop_summit_1796331390681.jpg',
-        summary: 'رویداد یک‌روزه تخصصی شامل پنل‌های گفتگو، کارگاه‌های عملی و شبکه‌سازی میان طراحان و مدیران محصول.',
-        description: 'این همایش با تمرکز بر پیوند تایپوگرافی مدرن، معماری فضاهای فرهنگی و سیستم‌های طراحی دیجیتال در سالن آمفی‌تئاتر مرکز همایش‌های رازی برگزار می‌شود.',
-        venue_name: 'مرکز همایش‌های بین‌المللی رازی',
-        city: 'مشهد',
-        address: 'مشهد، بلوار وکیل‌آباد، مجتمع فرهنگی و همایشی رازی',
-        start_date: '2026-12-24',
-        end_date: '2026-12-24',
-        jalali_date_label: '۳ دی ۱۴۰۵',
-        duration_minutes: 360,
-        age_limit: 'بالای ۱۶ سال',
-        total_capacity: 180,
-        base_price_toman: 650000,
-        has_seat_map: 0,
-        is_featured: 0,
-        is_bestseller: 1,
-        is_recommended: 0,
-        is_special_offer: 1,
-        sessions: [
-          { title: 'ثبت‌نام کامل همایش + کارگاه عصر', date: '2026-12-24', jalali: '۱۴۰۵/۱۰/۰۳', time: '09:00', end: '15:00', price: 650000, badge: 'ظرفیت محدود', color: 'amber' },
-        ],
-      },
-    ];
-
-    const insEvent = db.prepare(`
-      INSERT INTO events (
-        title, slug, category_id, organizer, director, artists, cover_image, summary, description,
-        venue_name, city, address, start_date, end_date, jalali_date_label, duration_minutes, age_limit,
-        total_capacity, base_price_toman, has_seat_map, sale_status, is_featured, is_bestseller, is_recommended, is_special_offer,
-        seo_title, seo_description
-      ) VALUES (
-        @title, @slug, @category_id, @organizer, @director, @artists, @cover_image, @summary, @description,
-        @venue_name, @city, @address, @start_date, @end_date, @jalali_date_label, @duration_minutes, @age_limit,
-        @total_capacity, @base_price_toman, @has_seat_map, 'on_sale', @is_featured, @is_bestseller, @is_recommended, @is_special_offer,
-        @seo_title, @seo_description
-      )
-    `);
-    const insSession = db.prepare(`
-      INSERT INTO event_sessions (
-        event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
-        sale_type, badge_text, badge_color, badge_active, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'on_sale')
-    `);
-
-    for (const ev of initialEvents) {
-      const info = insEvent.run({
-        ...ev,
-        seo_title: `${ev.title} | خرید بلیت از تیکاما`,
-        seo_description: ev.summary,
-      });
-      const eventId = Number(info.lastInsertRowid);
-      for (const s of ev.sessions) {
-        const cap = ev.has_seat_map ? 60 : ev.total_capacity;
-        const sInfo = insSession.run(
-          eventId,
-          s.title,
-          s.date,
-          s.jalali,
-          s.time,
-          s.end,
-          cap,
-          s.price,
-          ev.has_seat_map ? 'seated' : 'capacity',
-          s.badge || '',
-          s.color || 'violet',
-          s.badge ? 1 : 0
-        );
-        if (ev.has_seat_map) {
-          generateSeatsForSession(Number(sInfo.lastInsertRowid), s.price, 6, 10);
-        }
-      }
+  // Ensure initial version #1 exists in cms_page_versions for every core page
+  const allCmsPages = db.prepare(`SELECT * FROM cms_pages`).all() as any[];
+  const checkVer = db.prepare(`SELECT COUNT(*) as c FROM cms_page_versions WHERE page_id = ?`);
+  const insVer = db.prepare(`
+    INSERT INTO cms_page_versions (page_id, page_slug, version_number, title, content, meta_json, status, change_note, created_by_name, published_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'published', 'نسخه اولیه سیستم', 'سیستم', COALESCE(?, datetime('now')))
+  `);
+  for (const cp of allCmsPages) {
+    const vc = (checkVer.get(cp.id) as { c: number }).c;
+    if (vc === 0) {
+      insVer.run(
+        cp.id,
+        cp.slug,
+        cp.current_version || 1,
+        cp.title,
+        cp.content,
+        JSON.stringify({
+          content_style_json: cp.content_style_json || '{}',
+          contact_info_json: cp.contact_info_json || '{}',
+          about_sections_json: cp.about_sections_json || '{}',
+        }),
+        cp.published_at || cp.updated_at || null
+      );
     }
   }
 
-  const discCount = (db.prepare('SELECT COUNT(*) as c FROM discounts').get() as { c: number }).c;
-  if (discCount === 0) {
-    db.prepare(`
-      INSERT INTO discounts (code, type, value, max_uses, per_customer_limit, is_active)
-      VALUES ('TIKAMA15', 'percent', 15, 200, 2, 1)
-    `).run();
-  }
+  // No demo events or sample discounts seeded in production!
+}
+
+/**
+ * Safely removes ONLY confirmed legacy seeded demo records while preserving all real user/order/event data.
+ * Any event that has real orders or tickets is NEVER deleted.
+ */
+export function purgeConfirmedDemoData(): { removedEvents: number; removedDiscounts: number; removedMedia: number; removedHallMaps: number; skippedRealEvents: number } {
+  const demoSlugs = [
+    'tehran-nocturne-symphony',
+    'grey-shadows-theater',
+    'silent-nights-piano-cello',
+    'prism-digital-light-exhibition',
+    'white-frame-film-festival',
+    'digital-architecture-summit-1405',
+  ];
+  const demoMediaUrls = [
+    '/src/assets/images/hero_concert_stage_1796331385306.jpg',
+    '/src/assets/images/event_theater_stage_1796331389055.jpg',
+    '/src/assets/images/event_music_festival_1796331387736.jpg',
+    '/src/assets/images/event_art_exhibition_1796331389056.jpg',
+    '/src/assets/images/event_cinema_premiere_1796331387288.jpg',
+    '/src/assets/images/event_workshop_summit_1796331390681.jpg',
+  ];
+  const demoHallMapNames = [
+    'تالار وحدت — چیدمان ارکسترال',
+    'تماشاخانه ایرانشهر — سالن بلک‌باکس',
+  ];
+
+  let removedEvents = 0;
+  let skippedRealEvents = 0;
+  let removedDiscounts = 0;
+  let removedMedia = 0;
+  let removedHallMaps = 0;
+
+  const tx = db.transaction(() => {
+    for (const slug of demoSlugs) {
+      const ev = db.prepare('SELECT id FROM events WHERE slug = ?').get(slug) as { id: number } | undefined;
+      if (!ev) continue;
+      const hasOrders = (db.prepare('SELECT COUNT(*) as c FROM orders WHERE event_id = ?').get(ev.id) as { c: number }).c;
+      const hasTickets = (db.prepare('SELECT COUNT(*) as c FROM tickets WHERE event_id = ?').get(ev.id) as { c: number }).c;
+      if (hasOrders > 0 || hasTickets > 0) {
+        skippedRealEvents += 1;
+        continue;
+      }
+      db.prepare('DELETE FROM events WHERE id = ?').run(ev.id);
+      removedEvents += 1;
+    }
+
+    // Remove sample discount only if unused
+    const disc = db.prepare(`SELECT id, used_count FROM discounts WHERE code = 'TIKAMA15'`).get() as { id: number; used_count: number } | undefined;
+    if (disc && disc.used_count === 0) {
+      db.prepare('DELETE FROM discounts WHERE id = ?').run(disc.id);
+      removedDiscounts += 1;
+    }
+
+    // Remove seeded demo media rows
+    for (const u of demoMediaUrls) {
+      const info = db.prepare('DELETE FROM media_library WHERE url = ?').run(u);
+      removedMedia += info.changes;
+    }
+
+    // Remove seeded demo hall maps ONLY if unreferenced by any remaining event or session
+    for (const name of demoHallMapNames) {
+      const hm = db.prepare('SELECT id FROM hall_maps WHERE name = ?').get(name) as { id: number } | undefined;
+      if (!hm) continue;
+      const refEv = (db.prepare('SELECT COUNT(*) as c FROM events WHERE hall_map_id = ?').get(hm.id) as { c: number }).c;
+      const refSes = (db.prepare('SELECT COUNT(*) as c FROM event_sessions WHERE hall_map_id = ?').get(hm.id) as { c: number }).c;
+      if (refEv === 0 && refSes === 0) {
+        db.prepare('DELETE FROM hall_maps WHERE id = ?').run(hm.id);
+        removedHallMaps += 1;
+      }
+    }
+  });
+  tx();
+
+  return { removedEvents, removedDiscounts, removedMedia, removedHallMaps, skippedRealEvents };
 }
 
 export function writeAuditLog(
@@ -1350,4 +2362,27 @@ export function getSystemSettingsMap(): Record<string, string> {
   const out: Record<string, string> = {};
   for (const r of rows) out[r.key] = r.value;
   return out;
+}
+
+/**
+ * Generates a globally unique, cryptographically random, non-sequential 8-digit purely numeric ticket number (10000000..99999999).
+ * Uniqueness is strictly enforced at the database level via ticket_number_registry PRIMARY KEY + retry on collision.
+ */
+export function generateUnique8DigitTicketNumber(orderId: number | null = null, repBatchKey = ''): string {
+  const ins = db.prepare(`INSERT INTO ticket_number_registry (ticket_number, order_id, rep_batch_key) VALUES (?, ?, ?)`);
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const candidate = String(crypto.randomInt(10000000, 100000000));
+    try {
+      ins.run(candidate, orderId, repBatchKey || '');
+      return candidate;
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      const code = String(err?.code || '');
+      if (msg.includes('UNIQUE') || msg.includes('PRIMARY KEY') || code.includes('CONSTRAINT')) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('امکان تولید شماره بلیت ۸ رقمی یکتا در این لحظه فراهم نشد. لطفاً مجدداً تلاش کنید.');
 }

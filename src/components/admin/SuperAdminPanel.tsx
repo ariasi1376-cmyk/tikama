@@ -12,7 +12,6 @@ import {
   Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
-  Lock,
   MessageSquare,
   MessageSquareText,
   Palette,
@@ -29,20 +28,26 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { apiRequest, formatJalaliFromIso, formatNumberFa, formatToman, getAuthToken, statusLabelFa } from '../../lib/api';
 import type { BrandSettings, Category, EventItem } from '../../types/tikama';
+import { AdminBannersManager } from './AdminBannersManager';
 import { AdminBrandManager } from './AdminBrandManager';
+import { AdminCmsPagesManager } from './AdminCmsPagesManager';
+import { AdminEventContentEditor } from './AdminEventContentEditor';
+import { AdminEventEditModal } from './AdminEventEditModal';
+import { AdminEventPricingEditor } from './AdminEventPricingEditor';
 import { AdminEventWizard } from './AdminEventWizard';
 import { AdminHallMapEditor } from './AdminHallMapEditor';
+import { AdminHomepageIntroManager } from './AdminHomepageIntroManager';
 import { AdminIntegrationsCenter } from './AdminIntegrationsCenter';
 import {
   AdminMediaLibrary,
   AdminPermissionsManager,
   AdminReviewsModerator,
-  AdminSeatLocksManager,
   AdminSessionsManager,
   AdminSiteSettings,
   AdminTicketsManager,
 } from './AdminOperationsPanels';
 import { AdminRepresentatives } from './AdminRepresentatives';
+import { AdminTicketTemplateEditor } from './AdminTicketTemplateEditor';
 
 interface SuperAdminPanelProps {
   brand: BrandSettings;
@@ -58,7 +63,6 @@ type AdminSection =
   | 'sessions'
   | 'orders'
   | 'tickets'
-  | 'seat_locks'
   | 'reps'
   | 'users'
   | 'reviews'
@@ -66,6 +70,9 @@ type AdminSection =
   | 'discounts'
   | 'payment_gateways'
   | 'sms_gateways'
+  | 'banners'
+  | 'homepage_intro'
+  | 'ticket_templates'
   | 'cms'
   | 'media'
   | 'brand'
@@ -84,7 +91,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
   const [chartPeriod, setChartPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'yearly'>('daily');
   const [dashV2, setDashV2] = useState<any>(null);
   const [eventsData, setEventsData] = useState<{ events: EventItem[]; categories: Category[] }>({ events: [], categories: [] });
-  const [eventSubTab, setEventSubTab] = useState<'all' | 'on_sale' | 'draft' | 'paused' | 'categories' | 'wizard'>('all');
+  const [eventSubTab, setEventSubTab] = useState<'all' | 'on_sale' | 'draft' | 'paused' | 'archived' | 'categories' | 'wizard'>('all');
   const [newCatName, setNewCatName] = useState('');
   const [orders, setOrders] = useState<any[]>([]);
   const [orderFilter, setOrderFilter] = useState({ status: 'all', channel: 'all', search: '' });
@@ -96,6 +103,13 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
   const [reports, setReports] = useState<{ byEvent: any[]; auditLogs: any[] }>({ byEvent: [], auditLogs: [] });
   const [releaseInfo, setReleaseInfo] = useState<any>(null);
   const [feedback, setFeedback] = useState('');
+  const [errorFeedback, setErrorFeedback] = useState('');
+  const [editEventId, setEditEventId] = useState<number | null>(null);
+  const [deleteEventTarget, setDeleteEventTarget] = useState<EventItem | null>(null);
+  const [pricingModalEventId, setPricingModalEventId] = useState<number | null>(null);
+  const [contentModalEvent, setContentModalEvent] = useState<{ id: number; title: string } | null>(null);
+  const [ticketTemplateEventId, setTicketTemplateEventId] = useState<number | null>(null);
+  const [sessionsEventFilterId, setSessionsEventFilterId] = useState<number | null>(null);
 
   async function loadDashboardV2(period = chartPeriod) {
     const res = await apiRequest(`/api/admin/dashboard-v2?period=${period}`);
@@ -133,8 +147,9 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
 
   useEffect(() => {
     setFeedback('');
+    setErrorFeedback('');
     if (section === 'dashboard') loadDashboardV2(chartPeriod);
-    if (section === 'events' || section === 'reps') loadEvents();
+    if (section === 'events' || section === 'reps' || section === 'banners' || section === 'ticket_templates') loadEvents();
     if (section === 'orders') loadOrders();
     if (section === 'discounts') loadDiscounts();
     if (section === 'cms') loadCms();
@@ -142,6 +157,50 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
     if (section === 'reports' || section === 'audit') loadReports();
     if (section === 'release') loadRelease();
   }, [section]);
+
+  async function handleArchiveOverrideChange(ev: EventItem, mode: 'auto' | 'archived' | 'active') {
+    setErrorFeedback('');
+    setFeedback('');
+    const res = await apiRequest<{ event: { is_archived: number; archive_override: string } }>(
+      `/api/admin/events/${ev.id}/archive-override`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ archive_override: mode }),
+      }
+    );
+    const label =
+      mode === 'auto'
+        ? 'خودکار (بر اساس پایان تمام سانس‌ها)'
+        : mode === 'archived'
+          ? 'آرشیو دستی'
+          : 'فعال دستی (خارج از آرشیو)';
+    setFeedback(`حالت آرشیو رویداد «${ev.title}» روی «${label}» تنظیم شد.`);
+    loadEvents();
+    onCatalogChanged();
+  }
+
+  async function handleDeleteEvent(ev: EventItem) {
+    setErrorFeedback('');
+    setFeedback('');
+    const token = getAuthToken();
+    const res = await fetch(`/api/admin/events/${ev.id}`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setDeleteEventTarget(null);
+      setErrorFeedback(data.error || 'حذف این رویداد مجاز نیست.');
+      return;
+    }
+    setDeleteEventTarget(null);
+    setFeedback(`رویداد «${ev.title}» با موفقیت از دیتابیس حذف شد.`);
+    loadEvents();
+    onCatalogChanged();
+  }
 
   useEffect(() => {
     if (section === 'dashboard') loadDashboardV2(chartPeriod);
@@ -177,9 +236,10 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
 
   const filteredEvents = useMemo(() => {
     if (eventSubTab === 'all') return eventsData.events;
-    if (eventSubTab === 'on_sale') return eventsData.events.filter((e) => e.sale_status === 'on_sale');
+    if (eventSubTab === 'on_sale') return eventsData.events.filter((e) => e.sale_status === 'on_sale' && !e.is_archived);
     if (eventSubTab === 'draft') return eventsData.events.filter((e) => e.sale_status === 'draft');
     if (eventSubTab === 'paused') return eventsData.events.filter((e) => e.sale_status === 'paused' || e.sale_status === 'ended');
+    if (eventSubTab === 'archived') return eventsData.events.filter((e) => Boolean(e.is_archived));
     return eventsData.events;
   }, [eventsData.events, eventSubTab]);
 
@@ -209,7 +269,6 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
       items: [
         { id: 'orders', label: '۵. مدیریت سفارش‌ها', icon: Receipt },
         { id: 'tickets', label: '۶. مدیریت بلیت‌ها', icon: Ticket },
-        { id: 'seat_locks', label: 'قفل صندلی‌ها', icon: Lock },
         { id: 'reps', label: '۷. مدیریت نمایندگان', icon: UserCheck },
         { id: 'users', label: '۸. مدیریت کاربران', icon: Users },
         { id: 'reviews', label: '۹. نظرات و دیدگاه‌ها', icon: MessageSquare },
@@ -227,7 +286,10 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
     {
       title: 'محتوا، برند و سیستم',
       items: [
-        { id: 'cms', label: '۱۴. صفحات و محتوا', icon: FileText },
+        { id: 'homepage_intro', label: 'معرفی صفحه اصلی و جست‌وجو', icon: LayoutDashboard },
+        { id: 'banners', label: 'بنرهای صفحه اصلی', icon: ImageIcon },
+        { id: 'ticket_templates', label: 'طراحی بلیت اختصاصی', icon: Ticket },
+        { id: 'cms', label: '۱۴. مدیریت صفحات سایت', icon: FileText },
         { id: 'media', label: '۱۵. رسانه و تصاویر', icon: ImageIcon },
         { id: 'brand', label: '۱۶. هویت بصری', icon: Palette },
         { id: 'settings', label: '۱۷. تنظیمات سایت', icon: Settings },
@@ -283,6 +345,11 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
           {feedback && (
             <div className="p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
               {feedback}
+            </div>
+          )}
+          {errorFeedback && (
+            <div className="p-3.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs font-semibold text-rose-700 dark:text-rose-300">
+              {errorFeedback}
             </div>
           )}
 
@@ -417,7 +484,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                   categories={eventsData.categories}
                   onDone={() => {
                     setEventSubTab('all');
-                    setFeedback('رویداد جدید از طریق ویزارد ۴ مرحله‌ای با موفقیت در دیتابیس ثبت شد.');
+                    setFeedback('رویداد جدید از طریق ویزارد ۶ مرحله‌ای با موفقیت در دیتابیس ثبت شد.');
                     loadEvents();
                     onCatalogChanged();
                   }}
@@ -430,6 +497,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                       {[
                         { id: 'all' as const, label: `تمام رویدادها (${formatNumberFa(eventsData.events.length)})` },
                         { id: 'on_sale' as const, label: 'منتشرشده' },
+                        { id: 'archived' as const, label: `آرشیوشده (${formatNumberFa(eventsData.events.filter((e) => Boolean(e.is_archived)).length)})` },
                         { id: 'draft' as const, label: 'پیش‌نویس‌ها' },
                         { id: 'paused' as const, label: 'متوقف‌شده' },
                         { id: 'categories' as const, label: 'مدیریت دسته‌بندی‌ها' },
@@ -441,7 +509,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                           className={`px-3.5 py-2 rounded-xl font-bold ${
                             eventSubTab === t.id
                               ? 'bg-[var(--tikama-primary)] text-white'
-                              : 'bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10'
+                              : 'bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10'
                           }`}
                         >
                           {t.label}
@@ -454,7 +522,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                       className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-500"
                     >
                       <Plus className="w-4 h-4" />
-                      ایجاد رویداد جدید (ویزارد ۴ مرحله‌ای)
+                      ایجاد رویداد جدید (ویزارد ۶ مرحله‌ای)
                     </button>
                   </div>
 
@@ -492,65 +560,188 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#121524]">
-                      <table className="w-full text-right text-xs">
-                        <thead className="border-b border-slate-200 dark:border-white/10 text-slate-500">
-                          <tr>
-                            <th className="p-3.5">عنوان رویداد</th>
-                            <th className="p-3.5">دسته / شهر</th>
-                            <th className="p-3.5">قیمت پایه</th>
-                            <th className="p-3.5">سانس‌ها / فروش</th>
-                            <th className="p-3.5">وضعیت انتشار</th>
-                            <th className="p-3.5">حضور در ۱۰ پرفروش</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-                          {filteredEvents.map((ev) => (
-                            <tr key={ev.id}>
-                              <td className="p-3.5 font-bold text-slate-900 dark:text-white">{ev.title}</td>
-                              <td className="p-3.5 text-slate-500">{ev.category_name} · {ev.city}</td>
-                              <td className="p-3.5 font-data">{formatToman(ev.base_price_toman)}</td>
-                              <td className="p-3.5 font-data">{formatNumberFa(ev.session_count)} سانس · {formatNumberFa(ev.sold_total)} بلیت</td>
-                              <td className="p-3.5">
-                                <select
-                                  value={ev.sale_status}
-                                  onChange={async (e) => {
-                                    await apiRequest(`/api/admin/events/${ev.id}/status`, {
-                                      method: 'PUT',
-                                      body: JSON.stringify({ sale_status: e.target.value }),
-                                    });
-                                    loadEvents();
-                                    onCatalogChanged();
-                                  }}
-                                  className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-xs"
-                                >
-                                  <option value="on_sale">منتشرشده (در حال فروش)</option>
-                                  <option value="paused">توقف فروش</option>
-                                  <option value="sold_out">ظرفیت تکمیل</option>
-                                  <option value="draft">پیش‌نویس</option>
-                                </select>
-                              </td>
-                              <td className="p-3.5">
-                                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={!ev.exclude_from_bestsellers}
-                                    onChange={async (e) => {
-                                      await apiRequest(`/api/admin/events/${ev.id}/bestseller-flag`, {
-                                        method: 'PUT',
-                                        body: JSON.stringify({ exclude_from_bestsellers: !e.target.checked }),
-                                      });
-                                      loadEvents();
-                                      onCatalogChanged();
-                                    }}
-                                  />
-                                  <span>{ev.exclude_from_bestsellers ? 'حذف‌شده' : 'مجاز'}</span>
-                                </label>
-                              </td>
+                    <div className="space-y-3">
+                      {deleteEventTarget && (
+                        <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border-2 border-rose-500/40 space-y-2.5 text-xs">
+                          <div className="font-extrabold text-rose-700 dark:text-rose-300">
+                            تایید حذف رویداد «{deleteEventTarget.title}»
+                          </div>
+                          <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                            این رویداد هیچ بلیت فروخته‌شده یا مهمانی ندارد و حذف آن بلامانع است. آیا از حذف دائمی آن اطمینان دارید؟
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteEvent(deleteEventTarget)}
+                              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                            >
+                              تایید و حذف دائمی رویداد
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteEventTarget(null)}
+                              className="px-4 py-2 rounded-xl border border-slate-300 dark:border-white/15 font-bold cursor-pointer"
+                            >
+                              انصراف
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#121524]">
+                        <table className="w-full text-right text-xs">
+                          <thead className="border-b border-slate-200 dark:border-white/10 text-slate-500">
+                            <tr>
+                              <th className="p-3.5">عنوان رویداد</th>
+                              <th className="p-3.5">دسته / شهر</th>
+                              <th className="p-3.5">قیمت پایه</th>
+                              <th className="p-3.5">سانس‌ها / فروش</th>
+                              <th className="p-3.5">وضعیت انتشار</th>
+                              <th className="p-3.5">حضور در ۱۰ پرفروش</th>
+                              <th className="p-3.5">مدیریت اختصاصی رویداد</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+                            {filteredEvents.map((ev) => {
+                              const hasIssued = Number(ev.issued_tickets_count || 0) > 0;
+                              return (
+                                <tr key={ev.id} className={ev.is_archived ? 'opacity-65 bg-slate-50/70 dark:bg-white/[0.02]' : ''}>
+                                  <td className="p-3.5 font-bold text-slate-900 dark:text-white">
+                                    <div>{ev.title}</div>
+                                    {Boolean(ev.is_archived) && (
+                                      <span className="inline-block mt-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px]">
+                                        {ev.archive_override === 'archived' ? 'آرشیو دستی (منتقل‌شده به آرشیو)' : 'آرشیو خودکار (پایان سانس‌ها)'}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="p-3.5 text-slate-500">{ev.category_name} · {ev.city}</td>
+                                  <td className="p-3.5 font-data">{formatToman(ev.base_price_toman)}</td>
+                                  <td className="p-3.5 font-data">
+                                    {formatNumberFa(ev.session_count)} سانس · {formatNumberFa(ev.sold_total)} بلیت
+                                    {hasIssued && (
+                                      <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                                        {formatNumberFa(Number(ev.issued_tickets_count))} بلیت صادرشده
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="p-3.5">
+                                    <select
+                                      value={ev.sale_status}
+                                      onChange={async (e) => {
+                                        await apiRequest(`/api/admin/events/${ev.id}/status`, {
+                                          method: 'PUT',
+                                          body: JSON.stringify({ sale_status: e.target.value }),
+                                        });
+                                        loadEvents();
+                                        onCatalogChanged();
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-xs"
+                                    >
+                                      <option value="on_sale">منتشرشده (در حال فروش)</option>
+                                      <option value="paused">توقف فروش</option>
+                                      <option value="sold_out">ظرفیت تکمیل</option>
+                                      <option value="ended">پایان‌یافته</option>
+                                      <option value="draft">پیش‌نویس</option>
+                                    </select>
+                                  </td>
+                                  <td className="p-3.5">
+                                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={!ev.exclude_from_bestsellers}
+                                        onChange={async (e) => {
+                                          await apiRequest(`/api/admin/events/${ev.id}/bestseller-flag`, {
+                                            method: 'PUT',
+                                            body: JSON.stringify({ exclude_from_bestsellers: !e.target.checked }),
+                                          });
+                                          loadEvents();
+                                          onCatalogChanged();
+                                        }}
+                                      />
+                                      <span>{ev.exclude_from_bestsellers ? 'حذف‌شده' : 'مجاز'}</span>
+                                    </label>
+                                  </td>
+                                  <td className="p-3.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditEventId(ev.id)}
+                                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold hover:bg-emerald-500/25 cursor-pointer"
+                                      >
+                                        ویرایش رویداد
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSessionsEventFilterId(ev.id);
+                                          setSection('sessions');
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-[#3B6BFF]/15 text-[#3B6BFF] font-bold hover:bg-[#3B6BFF]/25 cursor-pointer"
+                                      >
+                                        سانس‌ها
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setPricingModalEventId(ev.id)}
+                                        className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 font-bold hover:bg-amber-500/25 cursor-pointer"
+                                      >
+                                        قیمت‌گذاری
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setContentModalEvent({ id: ev.id, title: ev.title })}
+                                        className="px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-300 font-bold hover:bg-sky-500/25 cursor-pointer"
+                                      >
+                                        اطلاعیه‌ها
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setTicketTemplateEventId(ev.id);
+                                          setSection('ticket_templates');
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-violet-500/15 text-violet-700 dark:text-violet-300 font-bold hover:bg-violet-500/25 cursor-pointer"
+                                      >
+                                        قالب بلیت
+                                      </button>
+                                      <select
+                                        aria-label="مدیریت آرشیو رویداد"
+                                        value={ev.archive_override || 'auto'}
+                                        onChange={(e) => handleArchiveOverrideChange(ev, e.target.value as 'auto' | 'archived' | 'active')}
+                                        className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-[#090B10] border border-slate-200 dark:border-white/15 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                                      >
+                                        <option value="auto">آرشیو: خودکار (پس از سانس‌ها)</option>
+                                        <option value="archived">آرشیو: دستی (ارسال به آرشیو)</option>
+                                        <option value="active">آرشیو: فعال دستی (نگه داشتن در سایت)</option>
+                                      </select>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (hasIssued) {
+                                            setErrorFeedback(
+                                              `رویداد «${ev.title}» دارای ${formatNumberFa(Number(ev.issued_tickets_count))} بلیت صادرشده (فروخته‌شده یا مهمان) است و حذف مستقیم آن مجاز نیست. از گزینه‌های «توقف فروش» یا «آرشیو» استفاده کنید.`
+                                            );
+                                            return;
+                                          }
+                                          setDeleteEventTarget(ev);
+                                        }}
+                                        className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                                          hasIssued
+                                            ? 'bg-slate-100 dark:bg-white/5 text-slate-400 cursor-not-allowed'
+                                            : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 hover:bg-rose-500/25'
+                                        }`}
+                                        title={hasIssued ? 'غیرقابل حذف (دارای بلیت صادرشده)' : 'حذف رویداد'}
+                                      >
+                                        حذف
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   )}
                 </>
@@ -562,7 +753,9 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
           {section === 'hall_maps' && <AdminHallMapEditor />}
 
           {/* 4. SESSIONS */}
-          {section === 'sessions' && <AdminSessionsManager onChanged={onCatalogChanged} />}
+          {section === 'sessions' && (
+            <AdminSessionsManager initialEventId={sessionsEventFilterId} onChanged={onCatalogChanged} />
+          )}
 
           {/* 5. ORDERS */}
           {section === 'orders' && (
@@ -660,9 +853,6 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
 
           {/* 6. TICKETS */}
           {section === 'tickets' && <AdminTicketsManager />}
-
-          {/* SEAT LOCKS */}
-          {section === 'seat_locks' && <AdminSeatLocksManager />}
 
           {/* 7. REPRESENTATIVES */}
           {section === 'reps' && <AdminRepresentatives events={eventsData.events} />}
@@ -786,49 +976,28 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
           {/* 12 & 13. PAYMENT & SMS GATEWAYS */}
           {(section === 'payment_gateways' || section === 'sms_gateways') && <AdminIntegrationsCenter />}
 
-          {/* 14. CMS & HOMEPAGE SECTIONS */}
+          {/* HOMEPAGE INTRO & SEARCH BAR MANAGER */}
+          {section === 'homepage_intro' && (
+            <AdminHomepageIntroManager onChanged={onPublicSettingsChanged} />
+          )}
+
+          {/* 14. STATIC PAGES CMS, FAQ MANAGER & VERSIONING */}
           {section === 'cms' && (
-            <div className="space-y-5 text-xs">
-              <div className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3">
-                <h2 className="text-base font-black text-slate-900 dark:text-white">کنترل بخش‌های صفحه اصلی</h2>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {cmsData.sections.map((sec) => (
-                    <div key={sec.id} className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 flex items-center justify-between gap-3">
-                      <div>
-                        <div className="font-bold text-slate-900 dark:text-white">{sec.title}</div>
-                        <div className="text-[11px] text-slate-400 font-data">{sec.section_key}</div>
-                      </div>
-                      <button
-                        onClick={async () => {
-                          await apiRequest(`/api/admin/homepage-sections/${sec.id}`, {
-                            method: 'PUT',
-                            body: JSON.stringify({ ...sec, is_active: sec.is_active ? 0 : 1 }),
-                          });
-                          loadCms();
-                          onCatalogChanged();
-                        }}
-                        className={`px-3 py-1.5 rounded-lg font-bold cursor-pointer ${
-                          sec.is_active ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-slate-200 dark:bg-white/10 text-slate-500'
-                        }`}
-                      >
-                        {sec.is_active ? 'فعال' : 'غیرفعال'}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-              <div className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3">
-                <h3 className="text-sm font-black text-slate-900 dark:text-white">صفحات محتوایی CMS ({formatNumberFa(cmsData.pages.length)})</h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {cmsData.pages.map((p) => (
-                    <div key={p.id} className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10">
-                      <div className="font-bold text-slate-900 dark:text-white">{p.title}</div>
-                      <div className="font-data text-[11px] text-slate-400 mt-0.5">/{p.slug} · {p.page_type}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <AdminCmsPagesManager onChanged={onCatalogChanged} />
+          )}
+
+          {/* HERO BANNERS MANAGER */}
+          {section === 'banners' && (
+            <AdminBannersManager events={eventsData.events} onChanged={onPublicSettingsChanged} />
+          )}
+
+          {/* CUSTOM TICKET TEMPLATES */}
+          {section === 'ticket_templates' && (
+            <AdminTicketTemplateEditor
+              brand={brand}
+              events={eventsData.events}
+              initialEventId={ticketTemplateEventId}
+            />
           )}
 
           {/* 15. MEDIA LIBRARY */}
@@ -904,6 +1073,21 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                       بازسازی فایل ZIP
                     </button>
                     <button
+                      onClick={async () => {
+                        const res = await apiRequest<{ removed: { events: number; hallMaps: number; discounts: number; media: number } }>(
+                          '/api/admin/system/purge-demo-data',
+                          { method: 'POST' }
+                        );
+                        setFeedback(
+                          `پاک‌سازی امن داده‌های آزمایشی انجام شد (${formatNumberFa(res.removed.events)} رویداد، ${formatNumberFa(res.removed.hallMaps)} نقشه، ${formatNumberFa(res.removed.discounts)} تخفیف؛ داده‌های واقعی کاملاً حفظ شدند).`
+                        );
+                        onCatalogChanged();
+                      }}
+                      className="px-4 py-2.5 rounded-xl border border-rose-500/40 text-rose-600 dark:text-rose-400 font-bold cursor-pointer"
+                    >
+                      پاک‌سازی داده‌های نمایشی قدیمی
+                    </button>
+                    <button
                       onClick={() => handleDownloadFile('/api/admin/system/download-cpanel-zip', 'TIKAMA-INSTALLER.zip')}
                       style={{ backgroundColor: 'var(--tikama-button)' }}
                       className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-white font-bold cursor-pointer"
@@ -917,6 +1101,40 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
           )}
         </main>
       </div>
+
+      {/* Full Published Event Editor Modal */}
+      {editEventId !== null && (
+        <AdminEventEditModal
+          eventId={editEventId}
+          categories={eventsData.categories}
+          onClose={() => setEditEventId(null)}
+          onSaved={() => {
+            loadEvents();
+            onCatalogChanged();
+          }}
+        />
+      )}
+
+      {/* Event-level Pricing Modal */}
+      {pricingModalEventId !== null && (
+        <AdminEventPricingEditor
+          eventId={pricingModalEventId}
+          onClose={() => setPricingModalEventId(null)}
+          onSaved={() => {
+            loadEvents();
+            onCatalogChanged();
+          }}
+        />
+      )}
+
+      {/* Event Page Announcements & Content Blocks Modal */}
+      {contentModalEvent && (
+        <AdminEventContentEditor
+          eventId={contentModalEvent.id}
+          eventTitle={contentModalEvent.title}
+          onClose={() => setContentModalEvent(null)}
+        />
+      )}
     </div>
   );
 };

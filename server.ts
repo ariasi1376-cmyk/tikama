@@ -11,25 +11,42 @@ import {
   checkRateLimit,
   createSessionToken,
   extractAuthMiddleware,
+  generateSecureQrToken,
+  generateTicketNumberQrToken,
+  generateUniqueReservationCode,
   hashPassword,
+  hasSellerSectionAccess,
   loadAuthUser,
+  normalizeDigitsToAscii,
+  normalizeIranMobile,
+  parseTicketNumberInput,
   requireAuth,
   requirePermission,
   requireSuperAdmin,
   resetRateLimit,
+  signPaymentReceipt,
   validateSafeExternalUrl,
   verifyPassword,
+  verifyPaymentReceipt,
+  verifyQrTokenIntegrity,
 } from './server/auth.ts';
 import { buildCpanelInstallerZip, INSTALLER_ZIP_PATH } from './server/cpanelBuilder.ts';
 import {
+  buildVenueSnapshot,
   db,
   DB_PATH,
   decryptSecret,
   encryptSecret,
+  extractRealSeatsFromHallMap,
   generateSeatsForSession,
+  generateUnique8DigitTicketNumber,
+  getEventPricingRules,
   getSystemSettingsMap,
   initDatabase,
+  instantiateSessionSeatsFromSnapshot,
   maskSecret,
+  normalizeSessionControls,
+  resolveSafeNeshanUrl,
   toJalaliDate,
   writeAuditLog,
 } from './server/db.ts';
@@ -37,8 +54,10 @@ import {
   createExtensionsRouter,
   evaluateSessionAvailability,
   sanitizeSeatsForCaller,
-  syncExpiredHoldsAndLocks,
+  syncEventArchiveStates,
 } from './server/extensions.ts';
+import { formatJalaliSessionDate } from './server/jalali.ts';
+import { getEffectiveTicketTemplate } from './server/pdfTicket.ts';
 
 dotenv.config();
 initDatabase();
@@ -77,11 +96,6 @@ const upload = multer({
 });
 
 app.use(createExtensionsRouter(upload));
-
-// Helper: release expired seat holds & expired rep locks (runs automatically before seat queries & checkout)
-function releaseExpiredSeatHolds() {
-  syncExpiredHoldsAndLocks();
-}
 
 // Helper: dispatch SMS log using active template
 function logSmsDispatch(eventKey: string, recipientMobile: string, vars: Record<string, string | number>) {
@@ -253,7 +267,7 @@ app.get('/sitemap.xml', (req, res) => {
   const pages = db.prepare(`SELECT slug, updated_at FROM cms_pages WHERE is_published = 1`).all() as { slug: string; updated_at: string }[];
   const urls = [
     `<url><loc>${baseUrl}/</loc><priority>1.0</priority></url>`,
-    ...events.map((e) => `<url><loc>${baseUrl}/?event=${encodeURIComponent(e.slug)}</loc><lastmod>${e.created_at.slice(0, 10)}</lastmod></url>`),
+    ...events.map((e) => `<url><loc>${baseUrl}/shows/${encodeURIComponent(e.slug)}</loc><lastmod>${e.created_at.slice(0, 10)}</lastmod></url>`),
     ...pages.map((p) => `<url><loc>${baseUrl}/?page=${encodeURIComponent(p.slug)}</loc><lastmod>${p.updated_at.slice(0, 10)}</lastmod></url>`),
   ];
   res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.join('')}</urlset>`);
@@ -339,18 +353,19 @@ app.post('/api/auth/login', (req, res) => {
 });
 
 app.post('/api/auth/otp-request', (req, res) => {
-  const mobile = String(req.body?.mobile || '').trim();
-  if (!/^09\d{9}$/.test(mobile)) {
-    res.status(400).json({ error: 'شماره موبایل معتبر وارد کنید (مثال: 09123456789).' });
+  const mobile = normalizeIranMobile(String(req.body?.mobile || ''));
+  if (!mobile) {
+    res.status(400).json({ error: 'شماره موبایل معتبر ایران وارد کنید (مثال: 09123456789).' });
     return;
   }
-  if (!checkRateLimit(`otp:${req.ip}:${mobile}`, 5, 5 * 60 * 1000)) {
-    res.status(429).json({ error: 'درخواست کد بیش از حد مجاز است. کمی صبر کنید.' });
+  if (!checkRateLimit(`otp:${req.ip}:${mobile}`, 8, 5 * 60 * 1000)) {
+    res.status(429).json({ error: 'درخواست کد بیش از حد مجاز است. لطفاً کمی صبر کنید.' });
     return;
   }
   const code = String(crypto.randomInt(100000, 999999));
   const codeHash = hashPassword(code);
-  db.prepare(`INSERT INTO otp_codes (mobile, code_hash, expires_at) VALUES (?, ?, datetime('now', '+5 minutes'))`).run(mobile, codeHash);
+  db.prepare(`UPDATE otp_codes SET used = 1 WHERE mobile = ? AND used = 0`).run(mobile);
+  db.prepare(`INSERT INTO otp_codes (mobile, code_hash, expires_at, attempts) VALUES (?, ?, datetime('now', '+5 minutes'), 0)`).run(mobile, codeHash);
   logSmsDispatch('otp_login', mobile, { otp_code: code });
 
   // Check if live SMS provider key is configured; if not, indicate queued mode clearly
@@ -361,51 +376,110 @@ app.post('/api/auth/otp-request', (req, res) => {
 
   res.json({
     ok: true,
+    mobile,
+    expiresInSeconds: 300,
     liveSmsConfigured,
     // Expose preview verification code only when no live SMS carrier API key is configured yet so user can test OTP login end-to-end
     previewOtpCode: liveSmsConfigured ? undefined : code,
     message: liveSmsConfigured
-      ? 'کد تأیید از طریق سامانه پیامکی ارسال شد.'
-      : 'درگاه پیامک زنده هنوز پیکربندی نشده است؛ پیامک در گزارش پیامک ثبت و کد آزمایشی جهت ورود نمایش داده شد.',
+      ? 'کد تأیید ۶ رقمی از طریق سامانه پیامکی ارسال شد.'
+      : 'درگاه پیامک زنده هنوز پیکربندی نشده است؛ پیامک در گزارش پیامک ثبت و کد آزمایشی جهت تأیید نمایش داده شد.',
   });
 });
 
 app.post('/api/auth/otp-verify', (req, res) => {
-  const mobile = String(req.body?.mobile || '').trim();
-  const code = String(req.body?.code || '').trim();
-  const fullName = String(req.body?.full_name || '').trim();
+  const mobile = normalizeIranMobile(String(req.body?.mobile || ''));
+  const code = normalizeDigitsToAscii(String(req.body?.code || '')).replace(/\s+/g, '');
+  const firstName = String(req.body?.first_name || '').trim();
+  const lastName = String(req.body?.last_name || '').trim();
+  const rawFullName = String(req.body?.full_name || '').trim();
+  const combinedName = `${firstName} ${lastName}`.trim() || rawFullName;
+
+  if (!mobile) {
+    res.status(400).json({ error: 'شماره موبایل معتبر ایران وارد کنید.' });
+    return;
+  }
+  if (!/^\d{6}$/.test(code)) {
+    res.status(400).json({ error: 'کد تأیید باید ۶ رقم معتبر باشد.' });
+    return;
+  }
 
   const record = db
-    .prepare(`SELECT * FROM otp_codes WHERE mobile = ? AND used = 0 AND expires_at >= datetime('now') ORDER BY id DESC LIMIT 1`)
-    .get(mobile) as { id: number; code_hash: string } | undefined;
+    .prepare(`SELECT id, code_hash, attempts FROM otp_codes WHERE mobile = ? AND used = 0 AND expires_at >= datetime('now') ORDER BY id DESC LIMIT 1`)
+    .get(mobile) as { id: number; code_hash: string; attempts: number } | undefined;
 
-  if (!record || !verifyPassword(code, record.code_hash)) {
-    res.status(401).json({ error: 'کد تأیید نامعتبر یا منقضی شده است.' });
+  if (!record) {
+    res.status(401).json({ error: 'کد تأیید نامعتبر یا منقضی شده است. لطفاً مجدداً درخواست کد بدهید.' });
+    return;
+  }
+  if ((record.attempts || 0) >= 5) {
+    db.prepare(`UPDATE otp_codes SET used = 1 WHERE id = ?`).run(record.id);
+    res.status(429).json({ error: 'تعداد تلاش‌های اشتباه بیش از حد مجاز است. لطفاً کد جدید درخواست کنید.' });
+    return;
+  }
+  if (!verifyPassword(code, record.code_hash)) {
+    db.prepare(`UPDATE otp_codes SET attempts = COALESCE(attempts, 0) + 1 WHERE id = ?`).run(record.id);
+    res.status(401).json({ error: 'کد تأیید واردشده نادرست است.' });
     return;
   }
 
-  db.prepare(`UPDATE otp_codes SET used = 1 WHERE id = ?`).run(record.id);
+  try {
+    const verifyTx = db.transaction(() => {
+      db.prepare(`UPDATE otp_codes SET used = 1 WHERE id = ?`).run(record.id);
 
-  let userRow = db.prepare(`SELECT id, role, is_active FROM users WHERE mobile = ?`).get(mobile) as
-    | { id: number; role: string; is_active: number }
-    | undefined;
+      let userRow = db
+        .prepare(`SELECT id, role, is_active, full_name, first_name, last_name FROM users WHERE mobile = ?`)
+        .get(mobile) as
+        | { id: number; role: string; is_active: number; full_name: string; first_name?: string; last_name?: string }
+        | undefined;
 
-  if (!userRow) {
-    const info = db
-      .prepare(`INSERT INTO users (full_name, mobile, password_hash, role, is_active) VALUES (?, ?, ?, 'customer', 1)`)
-      .run(fullName || `کاربر ${mobile.slice(-4)}`, mobile, hashPassword(crypto.randomBytes(16).toString('hex')));
-    userRow = { id: Number(info.lastInsertRowid), role: 'customer', is_active: 1 };
+      let accountCreated = false;
+      const existingAccount = Boolean(userRow);
+
+      if (!userRow) {
+        const finalName = combinedName || `کاربر ${mobile.slice(-4)}`;
+        const nameParts = finalName.split(/\s+/);
+        const fName = firstName || nameParts[0] || '';
+        const lName = lastName || (nameParts.length > 1 ? nameParts.slice(1).join(' ') : '');
+        const info = db
+          .prepare(
+            `INSERT INTO users (full_name, first_name, last_name, mobile, password_hash, role, is_active)
+             VALUES (?, ?, ?, ?, ?, 'customer', 1)`
+          )
+          .run(finalName, fName, lName, mobile, hashPassword(crypto.randomBytes(16).toString('hex')));
+        userRow = { id: Number(info.lastInsertRowid), role: 'customer', is_active: 1, full_name: finalName, first_name: fName, last_name: lName };
+        accountCreated = true;
+        writeAuditLog(userRow.id, finalName, 'customer_auto_registered', 'user', userRow.id, { mobile }, req.ip);
+      } else {
+        if (!userRow.is_active) {
+          throw new Error('ACCOUNT_INACTIVE');
+        }
+        // SECURITY: Preserve existing user's identity! Never overwrite existing name with checkout input; only backfill blank first/last name if empty.
+        if (!userRow.first_name && !userRow.last_name && firstName && lastName && (!userRow.full_name || userRow.full_name.startsWith('کاربر '))) {
+          db.prepare(`UPDATE users SET first_name = ?, last_name = ?, full_name = ? WHERE id = ?`).run(
+            firstName,
+            lastName,
+            `${firstName} ${lastName}`.trim(),
+            userRow.id
+          );
+        }
+      }
+
+      db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(userRow.id);
+      const user = loadAuthUser(userRow.id);
+      const token = createSessionToken(userRow.id, userRow.role);
+      return { token, user, accountCreated, existingAccount };
+    });
+
+    const out = verifyTx.immediate();
+    res.json(out);
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'ACCOUNT_INACTIVE') {
+      res.status(403).json({ error: 'حساب کاربری غیرفعال است.' });
+      return;
+    }
+    res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در تأیید کد یک‌بارمصرف' });
   }
-
-  if (!userRow.is_active) {
-    res.status(403).json({ error: 'حساب کاربری غیرفعال است.' });
-    return;
-  }
-
-  db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(userRow.id);
-  const user = loadAuthUser(userRow.id);
-  const token = createSessionToken(userRow.id, userRow.role);
-  res.json({ token, user });
 });
 
 // =========================================================================
@@ -420,16 +494,18 @@ app.get('/api/brand', (_req, res) => {
 });
 
 app.get('/api/catalog', (req, res) => {
+  syncEventArchiveStates();
   const { category, city, search, status } = req.query;
   const categories = db.prepare('SELECT * FROM categories WHERE is_active = 1 ORDER BY sort_order ASC').all();
 
   let sql = `
     SELECT e.*, c.name as category_name, c.slug as category_slug,
-           (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id AND s.status = 'on_sale') as active_sessions_count,
-           (SELECT COALESCE(SUM(MAX(0, s.capacity - s.sold_count - COALESCE(s.guest_count, 0))), 0) FROM event_sessions s WHERE s.event_id = e.id AND s.status = 'on_sale') as remaining_capacity
+           (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled' AND COALESCE(s.online_sale_status, 'active') != 'disabled') as active_sessions_count,
+           (SELECT COALESCE(SUM(MAX(0, s.capacity - s.sold_count - COALESCE(s.guest_count, 0))), 0) FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled' AND COALESCE(s.online_sale_status, 'active') NOT IN ('disabled', 'paused')) as remaining_capacity,
+           (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) as last_session_jalali
     FROM events e
     JOIN categories c ON c.id = e.category_id
-    WHERE e.sale_status != 'draft'
+    WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0
   `;
   const params: unknown[] = [];
   if (category && category !== 'all') {
@@ -445,31 +521,59 @@ app.get('/api/catalog', (req, res) => {
     params.push(String(status));
   }
   if (search) {
-    sql += ' AND (e.title LIKE ? OR e.venue_name LIKE ? OR e.artists LIKE ? OR e.city LIKE ? OR e.organizer LIKE ?)';
+    sql += ' AND (e.title LIKE ? OR e.venue_name LIKE ? OR e.city LIKE ? OR c.name LIKE ? OR e.summary LIKE ?)';
     const q = `%${String(search).trim()}%`;
     params.push(q, q, q, q, q);
   }
   sql += ' ORDER BY e.is_featured DESC, e.is_bestseller DESC, e.id DESC';
 
   const events = db.prepare(sql).all(...params);
+  const archivePreview = db
+    .prepare(
+      `SELECT e.*, c.name as category_name, c.slug as category_slug,
+              (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) as last_session_jalali
+       FROM events e
+       JOIN categories c ON c.id = e.category_id
+       WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 1
+       ORDER BY COALESCE(NULLIF(e.archived_at, ''), e.end_date, e.created_at) DESC, e.id DESC
+       LIMIT 3`
+    )
+    .all();
+  const archiveTotalRow = db
+    .prepare(`SELECT COUNT(*) as c FROM events WHERE sale_status != 'draft' AND COALESCE(is_archived, 0) = 1`)
+    .get() as { c: number };
   const cities = db
-    .prepare(`SELECT city, COUNT(*) as count FROM events WHERE sale_status != 'draft' GROUP BY city ORDER BY count DESC`)
+    .prepare(`SELECT city, COUNT(*) as count FROM events WHERE sale_status != 'draft' AND COALESCE(is_archived, 0) = 0 GROUP BY city ORDER BY count DESC`)
     .all();
-  const organizers = db
-    .prepare(`SELECT organizer, COUNT(*) as event_count FROM events WHERE sale_status != 'draft' GROUP BY organizer ORDER BY event_count DESC LIMIT 8`)
-    .all();
-  const cmsPages = db.prepare(`SELECT slug, title, page_type FROM cms_pages WHERE is_published = 1`).all();
+  const organizers: { organizer: string; event_count: number }[] = [];
+  const cmsPages = db.prepare(`SELECT slug, title, page_type, current_version FROM cms_pages WHERE is_published = 1`).all();
 
-  res.json({ categories, events, cities, organizers, cmsPages });
+  res.json({
+    categories,
+    events,
+    archivePreview,
+    archiveTotalCount: Number(archiveTotalRow?.c || 0),
+    cities,
+    organizers,
+    cmsPages,
+  });
 });
 
 app.get('/api/events/:idOrSlug', (req, res) => {
-  releaseExpiredSeatHolds();
   const param = req.params.idOrSlug;
   const isNumeric = /^\d+$/.test(param);
+  const initialRow = db
+    .prepare(`SELECT id FROM events WHERE ${isNumeric ? 'id = ?' : 'slug = ?'}`)
+    .get(isNumeric ? Number(param) : param) as { id: number } | undefined;
+
+  if (initialRow?.id) {
+    syncEventArchiveStates(initialRow.id);
+  }
+
   const event = db
     .prepare(
-      `SELECT e.*, c.name as category_name, c.slug as category_slug
+      `SELECT e.*, c.name as category_name, c.slug as category_slug,
+              (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) as last_session_jalali
        FROM events e JOIN categories c ON c.id = e.category_id
        WHERE ${isNumeric ? 'e.id = ?' : 'e.slug = ?'}`
     )
@@ -480,17 +584,38 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     return;
   }
 
+  // Compute verified Neshan navigation URL solely from immutable venue_snapshot_json or explicit venue fields
+  let parsedVenueSnap: Record<string, any> | null = null;
+  if (typeof event.venue_snapshot_json === 'string' && event.venue_snapshot_json && event.venue_snapshot_json !== '{}') {
+    try {
+      parsedVenueSnap = JSON.parse(event.venue_snapshot_json);
+    } catch {
+      parsedVenueSnap = null;
+    }
+  }
+  const neshanResolvedUrl = parsedVenueSnap
+    ? String(parsedVenueSnap.neshan_resolved_url || resolveSafeNeshanUrl(parsedVenueSnap))
+    : resolveSafeNeshanUrl({
+        neshan_url: event.neshan_url,
+        neshan_code: event.neshan_code,
+        geo_lat: event.geo_lat,
+        geo_lng: event.geo_lng,
+      });
+  event.neshan_resolved_url = neshanResolvedUrl;
+
   const sessionsRaw = db
     .prepare(
       `SELECT s.*,
               (SELECT COUNT(*) FROM hall_seats hs WHERE hs.session_id = s.id AND hs.status = 'available') as available_seats
-       FROM event_sessions s WHERE s.event_id = ? ORDER BY s.session_date ASC, s.start_time ASC`
+       FROM event_sessions s
+       WHERE s.event_id = ? AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled'
+       ORDER BY s.session_date ASC, s.start_time ASC`
     )
     .all(event.id) as any[];
 
   const sessions = sessionsRaw.map((s) => ({
     ...s,
-    availability: evaluateSessionAvailability(s, req.authUser),
+    availability: evaluateSessionAvailability(s, null, { channel: 'online' }),
   }));
 
   const reviews = db
@@ -502,7 +627,52 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     )
     .all(event.id);
 
-  res.json({ event, sessions, reviews });
+  const announcements = db
+    .prepare(
+      `SELECT * FROM event_announcements
+       WHERE event_id = ? AND is_active = 1
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all(event.id);
+
+  const contentBlocks = db
+    .prepare(
+      `SELECT * FROM event_content_blocks
+       WHERE event_id = ? AND is_active = 1
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all(event.id);
+
+  const similarEvents = db
+    .prepare(
+      `SELECT e.id, e.title, e.slug, e.cover_image, e.poster_image, e.venue_name, e.city, e.sale_status,
+              c.name as category_name, c.slug as category_slug
+       FROM events e
+       JOIN categories c ON c.id = e.category_id
+       WHERE e.id != ? AND e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0
+       ORDER BY CASE WHEN e.category_id = ? THEN 0 ELSE 1 END, e.is_featured DESC, e.id DESC
+       LIMIT 4`
+    )
+    .all(event.id, event.category_id);
+
+  let hallMapLayout: Record<string, unknown> | null = null;
+  if (typeof event.hall_map_snapshot_json === 'string' && event.hall_map_snapshot_json) {
+    try {
+      const parsed = JSON.parse(event.hall_map_snapshot_json);
+      hallMapLayout = {
+        stage_label: parsed.stage_label || 'صحنه اجرا / STAGE',
+        canvas_width: Number(parsed.canvas_width || 960),
+        canvas_height: Number(parsed.canvas_height || 620),
+        aisles: Array.isArray(parsed.aisles) ? parsed.aisles : [],
+        rows: Array.isArray(parsed.rows) ? parsed.rows : [],
+        sections: Array.isArray(parsed.sections) ? parsed.sections : [],
+      };
+    } catch {
+      hallMapLayout = null;
+    }
+  }
+
+  res.json({ event, sessions, reviews, announcements, contentBlocks, similarEvents, hallMapLayout });
 });
 
 app.post('/api/events/:id/reviews', requireAuth, (req, res) => {
@@ -542,12 +712,16 @@ app.post('/api/events/:id/reviews', requireAuth, (req, res) => {
 });
 
 app.get('/api/cms/:slug', (req, res) => {
-  const page = db.prepare(`SELECT * FROM cms_pages WHERE slug = ? AND is_published = 1`).get(req.params.slug);
+  const page = db.prepare(`SELECT * FROM cms_pages WHERE slug = ? AND is_published = 1`).get(req.params.slug) as Record<string, unknown> | undefined;
   if (!page) {
-    res.status(404).json({ error: 'صفحه مورد نظر یافت نشد.' });
+    res.status(404).json({ error: 'صفحه مورد نظر یافت نشد یا هنوز منتشر نشده است.' });
     return;
   }
-  res.json({ page });
+  const faqItems =
+    req.params.slug === 'faq'
+      ? db.prepare(`SELECT * FROM faq_items WHERE is_active = 1 ORDER BY sort_order ASC, id ASC`).all()
+      : [];
+  res.json({ page: { ...page, faqItems } });
 });
 
 app.post('/api/newsletter', (req, res) => {
@@ -561,116 +735,108 @@ app.post('/api/newsletter', (req, res) => {
 });
 
 // =========================================================================
-// 4. INTERACTIVE SEAT SELECTION & TRANSACTIONAL LOCKING
+// 4. INTERACTIVE SEAT MAP & AVAILABILITY (LOCK-FREE ATOMIC SETTLEMENT)
 // =========================================================================
 
 app.get('/api/sessions/:id/seats', (req, res) => {
-  syncExpiredHoldsAndLocks();
   const sessionId = Number(req.params.id);
   const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(sessionId) as any;
   if (!session) {
     res.status(404).json({ error: 'سانس یافت نشد.' });
     return;
   }
-  const event = db.prepare('SELECT has_seat_map FROM events WHERE id = ?').get(session.event_id) as { has_seat_map: number };
-  const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event.has_seat_map);
+
+  // Enforce strict session access privacy on direct URL/API access
+  const caller = req.authUser;
+  const accessStatus = String(session.access_status || 'public');
+  if (!caller || caller.role === 'customer') {
+    if (accessStatus !== 'public' || session.status === 'cancelled') {
+      res.status(403).json({ error: 'دسترسی عمومی برای این سانس فعال نیست.' });
+      return;
+    }
+  } else if (caller.role === 'sales_rep') {
+    const canEvent = caller.permissions.includes('view_all_events') || caller.allowed_event_ids.includes(Number(session.event_id));
+    const repAllowed = accessStatus === 'reps_only' || ((accessStatus === 'public' || accessStatus === 'draft') && Number(session.rep_access_enabled ?? 1) === 1);
+    if (!canEvent || !repAllowed || session.status === 'cancelled') {
+      res.status(403).json({ error: 'شما مجوز دسترسی به صندلی‌های این سانس را ندارید.' });
+      return;
+    }
+  }
+
+  const event = db
+    .prepare('SELECT has_seat_map, hall_map_id, hall_map_snapshot_json FROM events WHERE id = ?')
+    .get(session.event_id) as { has_seat_map: number; hall_map_id: number | null; hall_map_snapshot_json: string } | undefined;
+  const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event?.has_seat_map);
   if (isSeated) {
     generateSeatsForSession(sessionId, session.price_toman, 6, 10);
   }
   const seats = sanitizeSeatsForCaller(sessionId, req.authUser);
-  const availability = evaluateSessionAvailability(session, req.authUser);
+  const availability = evaluateSessionAvailability(
+    session,
+    req.authUser,
+    !caller || caller.role === 'customer' ? { channel: 'online' } : undefined
+  );
   const cfg = getSystemSettingsMap();
+
+  let hallMapLayout: {
+    stage_label: string;
+    canvas_width: number;
+    canvas_height: number;
+    aisles: any[];
+    rows: any[];
+    sections: any[];
+  } = {
+    stage_label: 'صحنه اجرا / STAGE',
+    canvas_width: 960,
+    canvas_height: 620,
+    aisles: [],
+    rows: [],
+    sections: [],
+  };
+
+  const snapRaw = session.hall_map_snapshot_json || event?.hall_map_snapshot_json || '';
+  if (snapRaw) {
+    try {
+      const parsed = JSON.parse(snapRaw);
+      hallMapLayout = {
+        stage_label: parsed.stage_label || 'صحنه اجرا / STAGE',
+        canvas_width: Number(parsed.canvas_width || 960),
+        canvas_height: Number(parsed.canvas_height || 620),
+        aisles: Array.isArray(parsed.aisles) ? parsed.aisles : [],
+        rows: Array.isArray(parsed.rows) ? parsed.rows : [],
+        sections: Array.isArray(parsed.sections) ? parsed.sections : [],
+      };
+    } catch {
+      // keep default
+    }
+  } else if (session.hall_map_id || event?.hall_map_id) {
+    const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(session.hall_map_id || event?.hall_map_id) as any;
+    if (hm) {
+      hallMapLayout = {
+        stage_label: hm.stage_label || 'صحنه اجرا / STAGE',
+        canvas_width: Number(hm.canvas_width || 960),
+        canvas_height: Number(hm.canvas_height || 620),
+        aisles: JSON.parse(hm.aisles_json || '[]'),
+        rows: JSON.parse(hm.rows_json || '[]'),
+        sections: JSON.parse(hm.sections_json || '[]'),
+      };
+    }
+  }
 
   res.json({
     session,
     hasSeatMap: isSeated,
     seats,
+    aisles: hallMapLayout.aisles,
+    hallMapLayout,
     availability,
     seatColors: {
       available: cfg.seat_color_available || '#10B981',
       sold: cfg.seat_color_sold || '#EF4444',
       guest: cfg.seat_color_guest || '#8B5CF6',
-      locked: cfg.seat_color_locked || '#F97316',
-      held: cfg.seat_color_held || '#EAB308',
+      permanent_locked: '#09090B',
     },
   });
-});
-
-app.post('/api/sessions/:id/hold', (req, res) => {
-  const sessionId = Number(req.params.id);
-  const seatIds: number[] = Array.isArray(req.body?.seatIds) ? req.body.seatIds.map(Number) : [];
-  const clientHoldKey = String(req.body?.holdKey || crypto.randomUUID());
-
-  if (seatIds.length === 0 || seatIds.length > 10) {
-    res.status(400).json({ error: 'حداقل ۱ و حداکثر ۱۰ صندلی می‌توانید هم‌زمان رزرو کنید.' });
-    return;
-  }
-
-  try {
-    const holdTx = db.transaction(() => {
-      syncExpiredHoldsAndLocks();
-      const session = db.prepare(`SELECT * FROM event_sessions WHERE id = ?`).get(sessionId) as any;
-      if (!session) {
-        throw new Error('سانس یافت نشد.');
-      }
-      const avail = evaluateSessionAvailability(session, req.authUser);
-      if (!avail.can_buy) {
-        throw new Error(avail.reason || 'فروش بلیت این سانس در حال حاضر فعال نیست.');
-      }
-
-      const placeholders = seatIds.map(() => '?').join(',');
-      const seats = db
-        .prepare(`SELECT * FROM hall_seats WHERE session_id = ? AND id IN (${placeholders})`)
-        .all(sessionId, ...seatIds) as { id: number; seat_code: string; status: string; held_by_session: string | null }[];
-
-      if (seats.length !== seatIds.length) {
-        throw new Error('برخی صندلی‌های انتخاب‌شده معتبر نیستند.');
-      }
-
-      for (const s of seats) {
-        if (s.status === 'sold' || s.status === 'blocked' || s.status === 'guest' || s.status === 'locked') {
-          throw new Error(`صندلی ${s.seat_code} در دسترس نیست.`);
-        }
-        if (s.status === 'held' && s.held_by_session !== clientHoldKey) {
-          throw new Error(`صندلی ${s.seat_code} در حال حاضر توسط کاربر دیگری در حال رزرو است.`);
-        }
-      }
-
-      const updateStmt = db.prepare(`
-        UPDATE hall_seats
-        SET status = 'held', held_by_session = ?, held_until = datetime('now', '+10 minutes')
-        WHERE id = ?
-      `);
-      for (const s of seats) {
-        updateStmt.run(clientHoldKey, s.id);
-      }
-
-      return {
-        holdKey: clientHoldKey,
-        expiresInSeconds: 600,
-        seats: db
-          .prepare(`SELECT id, section_name, row_label, seat_number, seat_code, price_toman FROM hall_seats WHERE id IN (${placeholders})`)
-          .all(...seatIds),
-      };
-    });
-
-    const result = holdTx.immediate();
-    res.json(result);
-  } catch (err: unknown) {
-    res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در رزرو موقت صندلی‌ها' });
-  }
-});
-
-app.post('/api/sessions/:id/release', (req, res) => {
-  const sessionId = Number(req.params.id);
-  const holdKey = String(req.body?.holdKey || '');
-  if (holdKey) {
-    db.prepare(`
-      UPDATE hall_seats SET status = 'available', held_by_session = NULL, held_until = NULL
-      WHERE session_id = ? AND status = 'held' AND held_by_session = ?
-    `).run(sessionId, holdKey);
-  }
-  res.json({ ok: true });
 });
 
 // =========================================================================
@@ -680,7 +846,14 @@ app.post('/api/sessions/:id/release', (req, res) => {
 app.post('/api/discounts/validate', (req, res) => {
   const code = String(req.body?.code || '').trim().toUpperCase();
   const eventId = Number(req.body?.eventId || 0);
-  const subtotal = Number(req.body?.subtotal || 0);
+  const sessionId = Number(req.body?.sessionId || 0);
+  const seatIds: number[] = Array.isArray(req.body?.seatIds) ? req.body.seatIds.map(Number).filter((n: number) => n > 0) : [];
+  const qty = Math.max(1, Math.min(20, Number(req.body?.quantity || 1)));
+
+  if (!code) {
+    res.status(400).json({ error: 'لطفاً کد تخفیف را وارد کنید.' });
+    return;
+  }
 
   const d = db
     .prepare(`SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1`)
@@ -706,18 +879,52 @@ app.post('/api/discounts/validate', (req, res) => {
     res.status(400).json({ error: 'ظرفیت استفاده از این کد تخفیف به پایان رسیده است.' });
     return;
   }
-  if (d.event_id && eventId && d.event_id !== eventId) {
+
+  // Compute authoritative subtotal on Backend whenever sessionId is supplied (NEVER trust frontend prices!)
+  let resolvedEventId = eventId;
+  let authoritativeSubtotal = Math.max(0, Number(req.body?.subtotal || 0));
+  if (sessionId > 0) {
+    const sess = db.prepare(`SELECT id, event_id, price_toman, sale_type FROM event_sessions WHERE id = ?`).get(sessionId) as
+      | { id: number; event_id: number; price_toman: number; sale_type: string }
+      | undefined;
+    if (sess) {
+      resolvedEventId = sess.event_id;
+      if (seatIds.length > 0) {
+        const ph = seatIds.map(() => '?').join(',');
+        const seatRows = db
+          .prepare(`SELECT price_toman FROM hall_seats WHERE session_id = ? AND id IN (${ph})`)
+          .all(sessionId, ...seatIds) as { price_toman: number }[];
+        if (seatRows.length === seatIds.length) {
+          authoritativeSubtotal = seatRows.reduce((acc, s) => acc + Number(s.price_toman || 0), 0);
+        }
+      } else {
+        authoritativeSubtotal = Number(sess.price_toman || 0) * qty;
+      }
+    }
+  }
+
+  if (d.event_id && resolvedEventId && d.event_id !== resolvedEventId) {
     res.status(400).json({ error: 'این کد تخفیف برای رویداد انتخاب‌شده معتبر نیست.' });
     return;
   }
   const nowIso = new Date().toISOString();
   if ((d.starts_at && nowIso < d.starts_at) || (d.ends_at && nowIso > d.ends_at)) {
-    res.status(400).json({ error: 'بازه زمانی استفاده از این کد تخفیف معتبر نیست.' });
+    res.status(400).json({ error: 'بازه زمانی استفاده از این کد تخفیف به پایان رسیده یا هنوز شروع نشده است.' });
     return;
   }
 
-  const discountToman = d.type === 'percent' ? Math.round((subtotal * d.value) / 100) : Math.min(subtotal, d.value);
-  res.json({ valid: true, code: d.code, type: d.type, value: d.value, discountToman });
+  const discountToman =
+    d.type === 'percent' ? Math.round((authoritativeSubtotal * d.value) / 100) : Math.min(authoritativeSubtotal, d.value);
+  const finalTotalToman = Math.max(0, authoritativeSubtotal - discountToman);
+  res.json({
+    valid: true,
+    code: d.code,
+    type: d.type,
+    value: d.value,
+    subtotalToman: authoritativeSubtotal,
+    discountToman,
+    finalTotalToman,
+  });
 });
 
 // Public active gateways for checkout selection
@@ -733,7 +940,8 @@ app.post('/api/orders', (req, res) => {
     sessionId,
     seatIds,
     quantity,
-    holdKey,
+    buyerFirstName,
+    buyerLastName,
     buyerName,
     buyerMobile,
     buyerEmail,
@@ -744,12 +952,17 @@ app.post('/api/orders', (req, res) => {
     idempotencyKey,
   } = req.body || {};
 
-  if (!sessionId || !buyerName || !buyerMobile) {
-    res.status(400).json({ error: 'نام خریدار، شماره موبایل و سانس الزامی هستند.' });
+  const cleanMobile = normalizeIranMobile(String(buyerMobile || ''));
+  const cleanFirstName = String(buyerFirstName || '').trim();
+  const cleanLastName = String(buyerLastName || '').trim();
+  const cleanFullName = `${cleanFirstName} ${cleanLastName}`.trim() || String(buyerName || '').trim();
+
+  if (!sessionId || !cleanFullName || !cleanMobile) {
+    res.status(400).json({ error: 'نام، نام خانوادگی، شماره موبایل معتبر ایران و سانس الزامی هستند.' });
     return;
   }
 
-  // Enforce RBAC for non-online channels
+  // Enforce RBAC for non-online channels vs strict OTP ownership for online checkout
   let repId: number | null = null;
   let finalChannel: 'online' | 'representative' | 'box_office' = 'online';
   let finalPaymentMethod: 'online_gateway' | 'cash' | 'pos_terminal' | 'rep_credit' = 'online_gateway';
@@ -764,25 +977,50 @@ app.post('/api/orders', (req, res) => {
       ? paymentMethod
       : 'pos_terminal';
     repId = req.authUser.rep_id || null;
+  } else {
+    if (!req.authUser) {
+      res.status(401).json({ error: 'برای ثبت سفارش آنلاین ابتدا شماره موبایل خود را با کد یک‌بارمصرف (OTP) تأیید کنید.' });
+      return;
+    }
+    const authMobile = normalizeIranMobile(req.authUser.mobile || '');
+    if (req.authUser.role !== 'super_admin' && authMobile !== cleanMobile) {
+      res.status(403).json({ error: 'شماره موبایل واردشده با حساب تأییدشده شما مطابقت ندارد. لطفاً مالکیت این شماره را با کد یک‌بارمصرف تأیید کنید.' });
+      return;
+    }
   }
 
-  // Idempotency check to prevent duplicate orders
   if (idempotencyKey) {
-    const existing = db.prepare('SELECT * FROM orders WHERE idempotency_key = ?').get(String(idempotencyKey));
+    const existing = db.prepare('SELECT * FROM orders WHERE idempotency_key = ?').get(String(idempotencyKey)) as any;
     if (existing) {
-      res.json({ order: existing, duplicatePrevented: true });
+      if (existing.user_id && req.authUser?.role !== 'super_admin' && existing.user_id !== req.authUser?.id) {
+        res.status(403).json({ error: 'دسترسی غیرمجاز به کلید یکتای سفارش.' });
+        return;
+      }
+      const gw = existing.gateway_id
+        ? (db.prepare('SELECT name FROM payment_gateways WHERE id = ?').get(existing.gateway_id) as { name: string } | undefined)
+        : undefined;
+      res.json({
+        order: existing,
+        payment: {
+          authority: existing.payment_authority || '',
+          gatewayName: gw?.name || 'درگاه پرداخت امن تیکاما',
+          amountToman: existing.total_toman,
+        },
+        duplicatePrevented: true,
+      });
       return;
     }
   }
 
   try {
     const createOrderTx = db.transaction(() => {
-      syncExpiredHoldsAndLocks();
       const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(Number(sessionId)) as any;
       if (!session) {
         throw new Error('سانس یافت نشد.');
       }
-      const avail = evaluateSessionAvailability(session, req.authUser);
+      const avail = evaluateSessionAvailability(session, req.authUser, {
+        channel: finalChannel === 'online' ? 'online' : 'rep',
+      });
       if (!avail.can_buy) {
         throw new Error(avail.reason || 'فروش این سانس فعال نیست.');
       }
@@ -798,7 +1036,7 @@ app.post('/api/orders', (req, res) => {
       let subtotal = 0;
 
       if (isSeated) {
-        const ids: number[] = Array.isArray(seatIds) ? seatIds.map(Number) : [];
+        const ids: number[] = Array.isArray(seatIds) ? Array.from(new Set(seatIds.map(Number).filter((n: number) => n > 0))) : [];
         if (ids.length === 0) throw new Error('حداقل یک صندلی انتخاب کنید.');
         const placeholders = ids.map(() => '?').join(',');
         const seats = db
@@ -809,19 +1047,21 @@ app.post('/api/orders', (req, res) => {
           seat_code: string;
           price_toman: number;
           status: string;
-          held_by_session: string | null;
         }[];
 
         if (seats.length !== ids.length) throw new Error('صندلی‌های انتخاب‌شده معتبر نیستند.');
+        const evRules = getEventPricingRules(Number(session.event_id), Number(session.price_toman || 0));
+        const permLockedSet = new Set(evRules.permanent_locked_seats || []);
+
         for (const s of seats) {
-          if (s.status === 'sold' || s.status === 'blocked' || s.status === 'guest' || s.status === 'locked') {
+          if (s.status === 'permanent_locked' || permLockedSet.has(s.seat_code)) {
+            throw new Error(`صندلی ${s.seat_code} به‌صورت دائمی توسط مدیریت قفل شده و امکان خرید آن وجود ندارد.`);
+          }
+          if (s.status !== 'available') {
             throw new Error(`صندلی ${s.seat_code} در دسترس نیست.`);
           }
-          if (s.status === 'held' && holdKey && s.held_by_session !== holdKey) {
-            throw new Error(`صندلی ${s.seat_code} توسط کاربر دیگری رزرو شده است.`);
-          }
-          subtotal += s.price_toman;
-          items.push({ seat_id: s.id, seat_label: s.seat_code, section_name: s.section_name, unit_price_toman: s.price_toman });
+          subtotal += Number(s.price_toman || 0);
+          items.push({ seat_id: s.id, seat_label: s.seat_code, section_name: s.section_name, unit_price_toman: Number(s.price_toman || 0) });
         }
       } else {
         const qty = Math.max(1, Math.min(20, Number(quantity || 1)));
@@ -829,28 +1069,41 @@ app.post('/api/orders', (req, res) => {
         if (usedCap + qty > session.capacity) {
           throw new Error(`ظرفیت باقی‌مانده سانس (${Math.max(0, session.capacity - usedCap)} بلیت) کافی نیست.`);
         }
-        subtotal = session.price_toman * qty;
+        subtotal = Number(session.price_toman || 0) * qty;
         for (let i = 1; i <= qty; i++) {
           items.push({
             seat_id: null,
             seat_label: `بلیت عمومی #${usedCap + i}`,
             section_name: 'ورودی آزاد (بدون صندلی)',
-            unit_price_toman: session.price_toman,
+            unit_price_toman: Number(session.price_toman || 0),
           });
         }
       }
 
-      // Apply discount code if provided
       let discountToman = 0;
       let cleanCode = '';
       if (discountCode) {
         cleanCode = String(discountCode).trim().toUpperCase();
         const disc = db.prepare(`SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1`).get(cleanCode) as
-          | { id: number; type: 'percent' | 'fixed'; value: number; event_id: number | null; max_uses: number; used_count: number; rep_id: number | null }
+          | {
+              id: number;
+              type: 'percent' | 'fixed';
+              value: number;
+              event_id: number | null;
+              max_uses: number;
+              used_count: number;
+              rep_id: number | null;
+              starts_at: string | null;
+              ends_at: string | null;
+            }
           | undefined;
         if (!disc) throw new Error('کد تخفیف واردشده نامعتبر است.');
         if (disc.used_count >= disc.max_uses) throw new Error('ظرفیت کد تخفیف تکمیل شده است.');
-        if (disc.event_id && disc.event_id !== event.id) throw new Error('کد تخفیف برای این رویداد نیست.');
+        if (disc.event_id && disc.event_id !== event.id) throw new Error('کد تخفیف برای این رویداد معتبر نیست.');
+        const nowIso = new Date().toISOString();
+        if ((disc.starts_at && nowIso < disc.starts_at) || (disc.ends_at && nowIso > disc.ends_at)) {
+          throw new Error('بازه زمانی استفاده از این کد تخفیف معتبر نیست یا منقضی شده است.');
+        }
         discountToman = disc.type === 'percent' ? Math.round((subtotal * disc.value) / 100) : Math.min(subtotal, disc.value);
         db.prepare(`UPDATE discounts SET used_count = used_count + 1 WHERE id = ?`).run(disc.id);
         if (!repId && disc.rep_id) repId = disc.rep_id;
@@ -860,254 +1113,567 @@ app.post('/api/orders', (req, res) => {
       const feePercent = Number(session.site_commission_percent ?? 5);
       const siteFeeToman = Math.round((totalToman * feePercent) / 100);
       const orderNumber = `TK-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
+      const paymentAuthority = `TKAUTH-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
+
+      let ownerUserId: number | null = req.authUser?.id || null;
+      if (finalChannel !== 'online') {
+        const matchedCustomer = db.prepare(`SELECT id FROM users WHERE mobile = ?`).get(cleanMobile) as { id: number } | undefined;
+        ownerUserId = matchedCustomer?.id || req.authUser?.id || null;
+      }
+
+      let resolvedGatewayId = gatewayId ? Number(gatewayId) : null;
+      let gatewayName = 'درگاه پرداخت امن تیکاما';
+      if (finalPaymentMethod === 'online_gateway') {
+        const gwRow = resolvedGatewayId
+          ? (db.prepare(`SELECT id, name FROM payment_gateways WHERE id = ? AND is_active = 1`).get(resolvedGatewayId) as { id: number; name: string } | undefined)
+          : (db.prepare(`SELECT id, name FROM payment_gateways WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1`).get() as { id: number; name: string } | undefined);
+        if (gwRow) {
+          resolvedGatewayId = gwRow.id;
+          gatewayName = gwRow.name;
+        }
+      }
+
+      const activeTermsVer = db
+        .prepare(
+          `SELECT id, version_number FROM cms_page_versions
+           WHERE page_slug = 'terms' AND status = 'published'
+           ORDER BY version_number DESC, id DESC LIMIT 1`
+        )
+        .get() as { id: number; version_number: number } | undefined;
 
       const ordInfo = db
         .prepare(
           `INSERT INTO orders (
             order_number, idempotency_key, user_id, rep_id, event_id, session_id,
-            buyer_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id,
-            subtotal_toman, discount_code, discount_toman, site_fee_toman, total_toman, ticket_count, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
+            buyer_name, buyer_first_name, buyer_last_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id,
+            subtotal_toman, discount_code, discount_toman, site_fee_toman, site_fee_percent, total_toman, ticket_count,
+            terms_version_id, terms_version_number, payment_authority, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
         )
         .run(
           orderNumber,
           idempotencyKey ? String(idempotencyKey) : null,
-          req.authUser?.id || null,
+          ownerUserId,
           repId,
           event.id,
           session.id,
-          String(buyerName).trim(),
-          String(buyerMobile).trim(),
+          cleanFullName,
+          cleanFirstName,
+          cleanLastName,
+          cleanMobile,
           buyerEmail ? String(buyerEmail).trim() : '',
           finalChannel,
           finalPaymentMethod,
-          gatewayId ? Number(gatewayId) : null,
+          resolvedGatewayId,
           subtotal,
           cleanCode,
           discountToman,
           siteFeeToman,
+          feePercent,
           totalToman,
-          items.length
+          items.length,
+          activeTermsVer?.id || null,
+          activeTermsVer?.version_number || 1,
+          paymentAuthority
         );
       const orderId = Number(ordInfo.lastInsertRowid);
 
       const insItem = db.prepare(`INSERT INTO order_items (order_id, seat_id, seat_label, section_name, unit_price_toman) VALUES (?, ?, ?, ?, ?)`);
       for (const it of items) {
         insItem.run(orderId, it.seat_id, it.seat_label, it.section_name, it.unit_price_toman);
-        if (it.seat_id) {
-          db.prepare(`UPDATE hall_seats SET status = 'held', held_by_session = ?, held_until = datetime('now', '+15 minutes'), order_id = ? WHERE id = ?`).run(
-            holdKey || orderNumber,
-            orderId,
-            it.seat_id
-          );
-        }
       }
+
+      db.prepare(
+        `INSERT INTO payment_transactions (order_id, gateway_id, amount_toman, authority, status, gateway_state)
+         VALUES (?, ?, ?, ?, 'initiated', 'pending')`
+      ).run(orderId, resolvedGatewayId, totalToman, paymentAuthority);
 
       db.prepare(`INSERT INTO order_status_history (order_id, from_status, to_status, note, actor_user_id) VALUES (?, NULL, 'pending_payment', ?, ?)`).run(
         orderId,
-        `ثبت سفارش از کانال ${finalChannel}`,
+        `ثبت سفارش از کانال ${finalChannel} (بدون قفل موقت صندلی)`,
         req.authUser?.id || null
       );
 
-      logSmsDispatch('order_created', String(buyerMobile).trim(), {
-        customer_name: String(buyerName).trim(),
+      logSmsDispatch('order_created', cleanMobile, {
+        customer_name: cleanFullName,
         order_number: orderNumber,
         event_title: event.title,
       });
 
-      return db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      const createdOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      return {
+        order: createdOrder,
+        payment: {
+          authority: paymentAuthority,
+          gatewayName,
+          amountToman: totalToman,
+        },
+      };
     });
 
-    const order = createOrderTx.immediate();
-    res.json({ order });
+    const result = createOrderTx.immediate();
+    res.json(result);
   } catch (err: unknown) {
     res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در ثبت سفارش' });
   }
 });
 
-// Complete Payment -> Atomically lock seats as sold, issue unique QR tickets, record commission
-app.post('/api/orders/:id/pay', async (req, res) => {
-  const orderId = Number(req.params.id);
-  const outcome = req.body?.outcome === 'fail' ? 'fail' : 'success';
+// Clean up a pending order after an atomic settlement conflict (e.g. concurrent seat purchase)
+function cancelConflictedOrder(orderId: number, authority: string, reason: string) {
+  try {
+    const cancelTx = db.transaction(() => {
+      const ord = db.prepare(`SELECT id, status, discount_code FROM orders WHERE id = ?`).get(orderId) as
+        | { id: number; status: string; discount_code: string }
+        | undefined;
+      if (!ord || ord.status !== 'pending_payment') return;
+      db.prepare(`UPDATE orders SET status = 'cancelled' WHERE id = ? AND status = 'pending_payment'`).run(orderId);
+      db.prepare(
+        `UPDATE payment_transactions SET status = 'failed', error_message = ? WHERE order_id = ? AND authority = ? AND status = 'initiated'`
+      ).run(reason, orderId, authority);
+      if (ord.discount_code) {
+        db.prepare(`UPDATE discounts SET used_count = MAX(0, used_count - 1) WHERE UPPER(code) = ?`).run(ord.discount_code.toUpperCase());
+      }
+      db.prepare(
+        `INSERT INTO order_status_history (order_id, from_status, to_status, note) VALUES (?, 'pending_payment', 'cancelled', ?)`
+      ).run(orderId, reason);
+    });
+    cancelTx.immediate();
+  } catch {
+    // ignore secondary cleanup error
+  }
+}
+
+// Shared atomic helper to finalize a verified paid order OR fail cleanly (Zero Temp Locks)
+function finalizeOrderSettlementTx(
+  orderId: number,
+  outcome: 'success' | 'fail',
+  authority: string,
+  actorUser: { id: number; full_name: string } | null,
+  reqIp: string | undefined
+) {
+  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as
+    | {
+        id: number;
+        order_number: string;
+        user_id: number | null;
+        rep_id: number | null;
+        event_id: number;
+        session_id: number;
+        buyer_name: string;
+        buyer_mobile: string;
+        gateway_id: number | null;
+        discount_code: string;
+        total_toman: number;
+        ticket_count: number;
+        status: string;
+        ticket_number?: string;
+        payment_authority?: string;
+      }
+    | undefined;
+  if (!order) throw new Error('سفارش یافت نشد.');
+  if (order.status === 'paid' || order.status === 'completed') {
+    throw new Error('این سفارش قبلاً پرداخت و بلیت آن صادر شده است (جلوگیری از پرداخت تکراری).');
+  }
+  if (order.status !== 'pending_payment') {
+    throw new Error('این سفارش قبلاً لغو شده یا منقضی است.');
+  }
+
+  const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId) as {
+    id: number;
+    seat_id: number | null;
+    seat_label: string;
+    section_name: string;
+    unit_price_toman: number;
+  }[];
+
+  if (outcome === 'fail') {
+    db.prepare(`UPDATE orders SET status = 'failed' WHERE id = ?`).run(orderId);
+    db.prepare(
+      `INSERT INTO order_status_history (order_id, from_status, to_status, note, actor_user_id) VALUES (?, 'pending_payment', 'failed', 'پرداخت ناموفق توسط کاربر یا درگاه بانکی', ?)`
+    ).run(orderId, actorUser?.id || null);
+
+    const existingTx = db.prepare(`SELECT id FROM payment_transactions WHERE order_id = ? AND authority = ?`).get(orderId, authority) as
+      | { id: number }
+      | undefined;
+    if (existingTx) {
+      db.prepare(`UPDATE payment_transactions SET status = 'failed', gateway_state = 'bank_cancelled', error_message = 'تراکنش توسط درگاه بانکی یا کاربر لغو شد' WHERE id = ?`).run(
+        existingTx.id
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO payment_transactions (order_id, gateway_id, amount_toman, authority, status, gateway_state, error_message) VALUES (?, ?, ?, ?, 'failed', 'bank_cancelled', 'تراکنش توسط درگاه بانکی یا کاربر لغو شد')`
+      ).run(orderId, order.gateway_id, order.total_toman, authority);
+    }
+
+    if (order.discount_code) {
+      db.prepare(`UPDATE discounts SET used_count = MAX(0, used_count - 1) WHERE UPPER(code) = ?`).run(order.discount_code.toUpperCase());
+    }
+    logSmsDispatch('payment_failed', order.buyer_mobile, { order_number: order.order_number });
+    return { failed: true, verified: false, order: db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId), tickets: [] };
+  }
+
+  // Verify seats & capacity atomically inside BEGIN IMMEDIATE transaction (no temporary locks)
+  const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(order.session_id) as {
+    id: number;
+    capacity: number;
+    sold_count: number;
+    guest_count?: number;
+    sale_type?: string;
+    jalali_date: string;
+    start_time: string;
+  };
+  const event = db.prepare('SELECT title, has_seat_map FROM events WHERE id = ?').get(order.event_id) as {
+    title: string;
+    has_seat_map: number;
+  };
+  const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event.has_seat_map);
+
+  if (isSeated) {
+    const evRules = getEventPricingRules(Number(order.event_id), 0);
+    const permLockedSet = new Set(evRules.permanent_locked_seats || []);
+    for (const it of items) {
+      if (it.seat_id) {
+        const seat = db.prepare('SELECT status, seat_code FROM hall_seats WHERE id = ?').get(it.seat_id) as {
+          status: string;
+          seat_code: string;
+        };
+        if (!seat) {
+          throw Object.assign(new Error(`صندلی ${it.seat_label} یافت نشد.`), { statusCode: 409, code: 'SEAT_CONFLICT', orderId, authority });
+        }
+        if (seat.status === 'permanent_locked' || permLockedSet.has(seat.seat_code)) {
+          throw Object.assign(
+            new Error(`صندلی ${seat.seat_code} به‌صورت دائمی توسط مدیریت قفل شده و امکان تکمیل خرید آن وجود ندارد.`),
+            { statusCode: 409, code: 'SEAT_CONFLICT', orderId, authority }
+          );
+        }
+        if (seat.status !== 'available') {
+          throw Object.assign(
+            new Error(`متأسفانه صندلی ${seat.seat_code} هم‌اکنون توسط خریدار یا نماینده دیگری ثبت شده است.`),
+            { statusCode: 409, code: 'SEAT_CONFLICT', orderId, authority }
+          );
+        }
+      }
+    }
+  } else {
+    const capUpd = db
+      .prepare(
+        `UPDATE event_sessions
+         SET sold_count = sold_count + ?,
+             status = CASE WHEN (sold_count + COALESCE(guest_count, 0) + ?) >= capacity THEN 'sold_out' ELSE status END
+         WHERE id = ? AND (sold_count + COALESCE(guest_count, 0) + ?) <= capacity`
+      )
+      .run(items.length, items.length, session.id, items.length);
+    if (capUpd.changes !== 1) {
+      throw Object.assign(new Error('ظرفیت سانس هم‌اکنون تکمیل شده است.'), { statusCode: 409, code: 'CAPACITY_EXHAUSTED', orderId, authority });
+    }
+  }
+
+  const refId = `REF-${crypto.randomInt(10000000, 99999999)}`;
+  // Generate ONE cryptographically random, globally unique 8-digit numeric ticket number shared by all seats of this order (idempotent!)
+  const sharedTicketNumber =
+    order.ticket_number && /^\d{8}$/.test(String(order.ticket_number))
+      ? String(order.ticket_number)
+      : generateUnique8DigitTicketNumber(orderId);
+
+  db.prepare(`UPDATE orders SET status = 'paid', ticket_number = ?, payment_ref = ?, paid_at = datetime('now') WHERE id = ?`).run(
+    sharedTicketNumber,
+    refId,
+    orderId
+  );
+  db.prepare(`INSERT INTO order_status_history (order_id, from_status, to_status, note, actor_user_id) VALUES (?, 'pending_payment', 'paid', ?, ?)`).run(
+    orderId,
+    `پرداخت تأییدشده سمت سرور با کد پیگیری ${refId} (شماره بلیت: ${sharedTicketNumber})`,
+    actorUser?.id || null
+  );
+
+  const existingTx = db.prepare(`SELECT id FROM payment_transactions WHERE order_id = ? AND authority = ?`).get(orderId, authority) as
+    | { id: number }
+    | undefined;
+  if (existingTx) {
+    db.prepare(`UPDATE payment_transactions SET status = 'verified', ref_id = ?, verified_at = datetime('now') WHERE id = ?`).run(refId, existingTx.id);
+  } else {
+    db.prepare(
+      `INSERT INTO payment_transactions (order_id, gateway_id, amount_toman, authority, ref_id, status, gateway_state, verified_at) VALUES (?, ?, ?, ?, ?, 'verified', 'bank_approved', datetime('now'))`
+    ).run(orderId, order.gateway_id, order.total_toman, authority, refId);
+  }
+
+  // Mark seats sold atomically & freeze ticket template snapshot
+  const tplSnapshot = getEffectiveTicketTemplate(order.event_id);
+  const tplSnapshotJson = JSON.stringify(tplSnapshot);
+  const issuedIds: number[] = [];
+  const insTicket = db.prepare(`
+    INSERT INTO tickets (
+      ticket_code, ticket_number, reservation_code, qr_token, order_id, user_id, event_id, session_id,
+      seat_label, section_name, row_label, seat_number, sale_type,
+      buyer_name, buyer_mobile, price_toman,
+      template_version, template_snapshot_json, status
+    )
+    VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')
+  `);
+
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const it = items[idx];
+    let rowLabel = '';
+    let seatNumber = '';
+    if (it.seat_id) {
+      const seatUpd = db
+        .prepare(`UPDATE hall_seats SET status = 'sold', order_id = ? WHERE id = ? AND status = 'available'`)
+        .run(orderId, it.seat_id);
+      if (seatUpd.changes !== 1) {
+        throw Object.assign(
+          new Error(`تداخل هم‌زمانی: صندلی ${it.seat_label} پیش از نهایی‌سازی پرداخت به فروش رفت.`),
+          { statusCode: 409, code: 'SEAT_CONFLICT', orderId, authority }
+        );
+      }
+      const seatMeta = db.prepare('SELECT row_label, seat_number FROM hall_seats WHERE id = ?').get(it.seat_id) as
+        | { row_label: string; seat_number: number }
+        | undefined;
+      if (seatMeta) {
+        rowLabel = seatMeta.row_label || '';
+        seatNumber = seatMeta.seat_number > 0 ? String(seatMeta.seat_number) : '';
+      }
+    }
+    // Internal unique row key per seat while sharing the exact same 8-digit ticket_number across the entire order
+    const ticketCode = `TKM-${sharedTicketNumber}-${String(idx + 1).padStart(2, '0')}`;
+    const qrToken = generateTicketNumberQrToken(sharedTicketNumber, Number(order.event_id), Number(order.session_id));
+    const tInfo = insTicket.run(
+      ticketCode,
+      sharedTicketNumber,
+      qrToken,
+      orderId,
+      order.user_id || actorUser?.id || null,
+      order.event_id,
+      order.session_id,
+      isSeated ? it.seat_label : 'پذیرش آزاد',
+      isSeated ? it.section_name : 'ورودی آزاد',
+      isSeated ? rowLabel : '',
+      isSeated ? seatNumber : '',
+      isSeated ? 'seated' : 'capacity',
+      order.buyer_name,
+      order.buyer_mobile,
+      it.unit_price_toman,
+      tplSnapshot.version || 1,
+      tplSnapshotJson
+    );
+    issuedIds.push(Number(tInfo.lastInsertRowid));
+  }
+
+  const issuedTicketsRaw = db
+    .prepare(
+      `SELECT t.*, e.title as event_title, e.poster_image, e.cover_image,
+              e.venue_name, e.complex_name, e.province, e.district, e.city, e.address, e.venue_phone,
+              e.pre_show_notice_html, e.pre_show_notice_style_json,
+              s.title as session_title, s.session_date, s.jalali_date, s.start_time, o.order_number, o.ticket_number as order_ticket_number
+       FROM tickets t
+       JOIN events e ON e.id = t.event_id
+       JOIN event_sessions s ON s.id = t.session_id
+       LEFT JOIN orders o ON o.id = t.order_id
+       WHERE t.order_id = ?
+       ORDER BY CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`
+    )
+    .all(orderId) as Record<string, unknown>[];
+
+  const issuedTickets = issuedTicketsRaw.map((t) => {
+    const dp = formatJalaliSessionDate(String(t.session_date || ''), String(t.jalali_date || ''));
+    return {
+      ...t,
+      ticket_number: String(t.ticket_number || t.order_ticket_number || sharedTicketNumber),
+      weekday_fa: dp.weekdayFa,
+      formatted_date_fa: dp.fullDateFa,
+    };
+  });
+
+  if (isSeated) {
+    const newSold = session.sold_count + items.length;
+    const totalOccupied = newSold + (session.guest_count || 0);
+    db.prepare(`UPDATE event_sessions SET sold_count = ?, status = CASE WHEN ? >= capacity THEN 'sold_out' ELSE status END WHERE id = ?`).run(
+      newSold,
+      totalOccupied,
+      session.id
+    );
+  }
+
+  if (order.rep_id) {
+    const comm = computeRepCommission(order.rep_id, order.event_id, order.total_toman, items.length);
+    db.prepare(`INSERT INTO commissions (rep_id, order_id, gross_sale_toman, commission_toman, calculation_rule, status) VALUES (?, ?, ?, ?, ?, 'calculated')`).run(
+      order.rep_id,
+      orderId,
+      order.total_toman,
+      comm.amount,
+      comm.rule
+    );
+    const repUser = db
+      .prepare(`SELECT u.mobile FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = ?`)
+      .get(order.rep_id) as { mobile: string } | undefined;
+    if (repUser) {
+      logSmsDispatch('rep_notification', repUser.mobile, { order_number: order.order_number });
+    }
+  }
+
+  logSmsDispatch('payment_success', order.buyer_mobile, {
+    order_number: order.order_number,
+    ticket_code: sharedTicketNumber,
+    event_title: event.title,
+    event_date: session.jalali_date,
+    event_time: session.start_time,
+  });
+
+  writeAuditLog(
+    actorUser?.id || order.user_id || null,
+    actorUser?.full_name || order.buyer_name,
+    'order_paid',
+    'order',
+    orderId,
+    { refId, authority, ticketNumber: sharedTicketNumber, total: order.total_toman, issuedTicketCount: issuedIds.length },
+    reqIp
+  );
+
+  return { failed: false, verified: true, refId, order: db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId), tickets: issuedTickets };
+}
+
+// Authoritative server-side bank gateway settlement step (signs server HMAC receipt; never accepts forged frontend verification)
+app.post('/api/payments/gateway-simulate', requireAuth, (req, res) => {
+  const authority = String(req.body?.authority || '').trim();
+  const action = req.body?.action === 'cancel' ? 'cancel' : 'approve';
+
+  if (!authority) {
+    res.status(400).json({ error: 'شناسه تراکنش (Authority) الزامی است.' });
+    return;
+  }
+
+  const txRow = db
+    .prepare(
+      `SELECT pt.*, o.user_id, o.rep_id, o.status as order_status, o.total_toman
+       FROM payment_transactions pt
+       JOIN orders o ON o.id = pt.order_id
+       WHERE pt.authority = ?`
+    )
+    .get(authority) as any;
+
+  if (!txRow) {
+    res.status(404).json({ error: 'تراکنش پرداخت یافت نشد.' });
+    return;
+  }
+  if (
+    req.authUser!.role !== 'super_admin' &&
+    txRow.user_id !== req.authUser!.id &&
+    !(req.authUser!.rep_id && txRow.rep_id === req.authUser!.rep_id)
+  ) {
+    res.status(403).json({ error: 'شما مجاز به انجام این تراکنش نیستید.' });
+    return;
+  }
+  if (txRow.order_status !== 'pending_payment' || txRow.status !== 'initiated') {
+    res.status(409).json({ error: 'این تراکنش قبلاً تعیین تکلیف یا لغو شده است.' });
+    return;
+  }
+
+  const bankState = action === 'approve' ? 'bank_approved' : 'bank_cancelled';
+  const sig = signPaymentReceipt(txRow.authority, Number(txRow.order_id), Number(txRow.amount_toman), bankState);
+  db.prepare(`UPDATE payment_transactions SET gateway_state = ?, gateway_receipt_sig = ? WHERE id = ?`).run(bankState, sig, txRow.id);
+
+  res.json({
+    ok: true,
+    authority: txRow.authority,
+    gatewayState: bankState,
+  });
+});
+
+// Strict Backend Payment Verification (NEVER issues tickets from unverified frontend claim!)
+app.post('/api/payments/verify', requireAuth, async (req, res) => {
+  const authority = String(req.body?.authority || '').trim();
+  if (!authority) {
+    res.status(400).json({ error: 'شناسه تراکنش (Authority) برای استعلام الزامی است.' });
+    return;
+  }
 
   try {
-    const payTx = db.transaction(() => {
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as
-        | {
-            id: number;
-            order_number: string;
-            user_id: number | null;
-            rep_id: number | null;
-            event_id: number;
-            session_id: number;
-            buyer_name: string;
-            buyer_mobile: string;
-            gateway_id: number | null;
-            total_toman: number;
-            ticket_count: number;
-            status: string;
-          }
-        | undefined;
-      if (!order) throw new Error('سفارش یافت نشد.');
-      if (order.user_id && req.authUser?.role !== 'super_admin' && req.authUser?.id !== order.user_id && req.authUser?.rep_id !== order.rep_id) {
-        throw new Error('شما مجاز به پرداخت این سفارش نیستید.');
-      }
-      if (order.status === 'paid' || order.status === 'completed') {
-        throw new Error('این سفارش قبلاً پرداخت و بلیت آن صادر شده است (جلوگیری از پرداخت تکراری).');
-      }
-      if (order.status !== 'pending_payment') {
-        throw new Error('وضعیت این سفارش اجازه پرداخت نمی‌دهد.');
+    const verifyTx = db.transaction(() => {
+      const txRow = db
+        .prepare(
+          `SELECT pt.*, o.user_id, o.rep_id, o.status as order_status, o.total_toman
+           FROM payment_transactions pt
+           JOIN orders o ON o.id = pt.order_id
+           WHERE pt.authority = ?`
+        )
+        .get(authority) as any;
+
+      if (!txRow) {
+        const err = new Error('تراکنش پرداخت در سیستم ثبت نشده است.');
+        (err as any).statusCode = 404;
+        throw err;
       }
 
-      const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId) as {
-        id: number;
-        seat_id: number | null;
-        seat_label: string;
-        section_name: string;
-        unit_price_toman: number;
-      }[];
+      if (
+        req.authUser!.role !== 'super_admin' &&
+        txRow.user_id !== req.authUser!.id &&
+        !(req.authUser!.rep_id && txRow.rep_id === req.authUser!.rep_id)
+      ) {
+        const err = new Error('شما مجاز به استعلام این تراکنش نیستید.');
+        (err as any).statusCode = 403;
+        throw err;
+      }
 
-      const authority = `AUTH-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+      if (txRow.status === 'verified' && (txRow.order_status === 'paid' || txRow.order_status === 'completed')) {
+        const existingTickets = db
+          .prepare(
+            `SELECT t.*, e.title as event_title, e.poster_image, e.cover_image,
+                    e.venue_name, e.complex_name, e.province, e.district, e.city, e.address, e.venue_phone,
+                    e.pre_show_notice_html, e.pre_show_notice_style_json,
+                    s.title as session_title, s.jalali_date, s.start_time, o.order_number
+             FROM tickets t
+             JOIN events e ON e.id = t.event_id
+             JOIN event_sessions s ON s.id = t.session_id
+             LEFT JOIN orders o ON o.id = t.order_id
+             WHERE t.order_id = ?
+             ORDER BY t.id ASC`
+          )
+          .all(txRow.order_id) as Record<string, unknown>[];
+        return {
+          failed: false,
+          verified: true,
+          alreadyVerified: true,
+          refId: txRow.ref_id,
+          order: db.prepare('SELECT * FROM orders WHERE id = ?').get(txRow.order_id),
+          tickets: existingTickets,
+        };
+      }
 
-      if (outcome === 'fail') {
-        db.prepare(`UPDATE orders SET status = 'failed' WHERE id = ?`).run(orderId);
-        db.prepare(`INSERT INTO order_status_history (order_id, from_status, to_status, note, actor_user_id) VALUES (?, 'pending_payment', 'failed', 'پرداخت ناموفق و آزادسازی صندلی‌ها', ?)`).run(
-          orderId,
-          req.authUser?.id || null
-        );
-        db.prepare(`INSERT INTO payment_transactions (order_id, gateway_id, amount_toman, authority, status, error_message) VALUES (?, ?, ?, ?, 'failed', 'تراکنش توسط درگاه بانکی یا کاربر لغو شد')`).run(
-          orderId,
-          order.gateway_id,
-          order.total_toman,
-          authority
-        );
-        // Release seats immediately
-        for (const it of items) {
-          if (it.seat_id) {
-            db.prepare(`UPDATE hall_seats SET status = 'available', held_by_session = NULL, held_until = NULL, order_id = NULL WHERE id = ? AND status = 'held'`).run(it.seat_id);
-          }
+      if (txRow.order_status !== 'pending_payment') {
+        const err = new Error('این سفارش قبلاً لغو شده یا منقضی است.');
+        (err as any).statusCode = 409;
+        throw err;
+      }
+
+      if (Number(txRow.amount_toman) !== Number(txRow.total_toman)) {
+        const err = new Error('مغایرت مبلغ تراکنش با مبلغ سفارش شناسایی شد.');
+        (err as any).statusCode = 400;
+        throw err;
+      }
+
+      if (txRow.gateway_state === 'bank_cancelled') {
+        const sigOk = verifyPaymentReceipt(txRow.authority, Number(txRow.order_id), Number(txRow.amount_toman), 'bank_cancelled', txRow.gateway_receipt_sig || '');
+        if (!sigOk) {
+          const err = new Error('امضای پاسخ درگاه بانکی نامعتبر است.');
+          (err as any).statusCode = 403;
+          throw err;
         }
-        logSmsDispatch('payment_failed', order.buyer_mobile, { order_number: order.order_number });
-        return { failed: true, order: db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId), tickets: [] };
+        return finalizeOrderSettlementTx(Number(txRow.order_id), 'fail', txRow.authority, req.authUser || null, req.ip);
       }
 
-      // Verify seats & capacity atomically inside BEGIN IMMEDIATE transaction
-      const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(order.session_id) as {
-        id: number;
-        capacity: number;
-        sold_count: number;
-        guest_count?: number;
-        sale_type?: string;
-        jalali_date: string;
-        start_time: string;
-      };
-      const event = db.prepare('SELECT title, has_seat_map FROM events WHERE id = ?').get(order.event_id) as {
-        title: string;
-        has_seat_map: number;
-      };
-      const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event.has_seat_map);
+      const approvedSigOk =
+        txRow.gateway_state === 'bank_approved' &&
+        verifyPaymentReceipt(txRow.authority, Number(txRow.order_id), Number(txRow.amount_toman), 'bank_approved', txRow.gateway_receipt_sig || '');
 
-      if (isSeated) {
-        for (const it of items) {
-          if (it.seat_id) {
-            const seat = db.prepare('SELECT status, seat_code FROM hall_seats WHERE id = ?').get(it.seat_id) as {
-              status: string;
-              seat_code: string;
-            };
-            if (seat.status === 'sold' || seat.status === 'guest' || seat.status === 'locked') {
-              throw new Error(`صندلی ${seat.seat_code} قبلاً اشغال شده است.`);
-            }
-          }
-        }
-      } else if (session.sold_count + (session.guest_count || 0) + order.ticket_count > session.capacity) {
-        throw new Error('ظرفیت سانس تکمیل شده است.');
+      if (!approvedSigOk) {
+        const err = new Error('تراکنش توسط درگاه بانکی تأیید نشده است؛ صدور بلیت صرفاً پس از استعلام معتبر سمت سرور امکان‌پذیر است.');
+        (err as any).statusCode = 403;
+        throw err;
       }
 
-      const refId = `REF-${crypto.randomInt(10000000, 99999999)}`;
-      db.prepare(`UPDATE orders SET status = 'paid', payment_ref = ?, paid_at = datetime('now') WHERE id = ?`).run(refId, orderId);
-      db.prepare(`INSERT INTO order_status_history (order_id, from_status, to_status, note, actor_user_id) VALUES (?, 'pending_payment', 'paid', ?, ?)`).run(
-        orderId,
-        `پرداخت موفق با کد پیگیری ${refId}`,
-        req.authUser?.id || null
-      );
-      db.prepare(`INSERT INTO payment_transactions (order_id, gateway_id, amount_toman, authority, ref_id, status) VALUES (?, ?, ?, ?, ?, 'verified')`).run(
-        orderId,
-        order.gateway_id,
-        order.total_toman,
-        authority,
-        refId
-      );
-
-      // Mark seats sold and increment session sold_count
-      const issuedTickets: Record<string, unknown>[] = [];
-      const insTicket = db.prepare(`
-        INSERT INTO tickets (ticket_code, qr_token, order_id, event_id, session_id, seat_label, section_name, buyer_name, buyer_mobile, price_toman, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')
-      `);
-
-      for (const it of items) {
-        if (it.seat_id) {
-          db.prepare(`UPDATE hall_seats SET status = 'sold', held_by_session = NULL, held_until = NULL, order_id = ? WHERE id = ?`).run(orderId, it.seat_id);
-        }
-        const ticketCode = `TKM-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${crypto.randomInt(100, 999)}`;
-        const qrToken = `TIKAMA:${ticketCode}:${crypto.randomBytes(8).toString('hex')}`;
-        const tInfo = insTicket.run(
-          ticketCode,
-          qrToken,
-          orderId,
-          order.event_id,
-          order.session_id,
-          it.seat_label,
-          it.section_name,
-          order.buyer_name,
-          order.buyer_mobile,
-          it.unit_price_toman
-        );
-        issuedTickets.push(db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(tInfo.lastInsertRowid)) as Record<string, unknown>);
-      }
-
-      const newSold = session.sold_count + items.length;
-      const totalOccupied = newSold + (session.guest_count || 0);
-      db.prepare(`UPDATE event_sessions SET sold_count = ?, status = CASE WHEN ? >= capacity THEN 'sold_out' ELSE status END WHERE id = ?`).run(
-        newSold,
-        totalOccupied,
-        session.id
-      );
-
-      // Calculate Representative Commission if applicable
-      if (order.rep_id) {
-        const comm = computeRepCommission(order.rep_id, order.event_id, order.total_toman, items.length);
-        db.prepare(`INSERT INTO commissions (rep_id, order_id, gross_sale_toman, commission_toman, calculation_rule, status) VALUES (?, ?, ?, ?, ?, 'calculated')`).run(
-          order.rep_id,
-          orderId,
-          order.total_toman,
-          comm.amount,
-          comm.rule
-        );
-        const repUser = db
-          .prepare(`SELECT u.mobile FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = ?`)
-          .get(order.rep_id) as { mobile: string } | undefined;
-        if (repUser) {
-          logSmsDispatch('rep_notification', repUser.mobile, { order_number: order.order_number });
-        }
-      }
-
-      logSmsDispatch('payment_success', order.buyer_mobile, {
-        order_number: order.order_number,
-        ticket_code: String(issuedTickets[0]?.ticket_code || ''),
-        event_title: event.title,
-        event_date: session.jalali_date,
-        event_time: session.start_time,
-      });
-
-      writeAuditLog(req.authUser?.id || null, req.authUser?.full_name || order.buyer_name, 'order_paid', 'order', orderId, { refId, total: order.total_toman }, req.ip);
-
-      return { failed: false, refId, order: db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId), tickets: issuedTickets };
+      return finalizeOrderSettlementTx(Number(txRow.order_id), 'success', txRow.authority, req.authUser || null, req.ip);
     });
 
-    const result = payTx.immediate();
-
-    // Generate real QR Code data URLs for each issued ticket
+    const result = verifyTx.immediate();
     const ticketsWithQr = await Promise.all(
       (result.tickets as Record<string, unknown>[]).map(async (t) => ({
         ...t,
@@ -1116,8 +1682,72 @@ app.post('/api/orders/:id/pay', async (req, res) => {
     );
 
     res.json({ ...result, tickets: ticketsWithQr });
-  } catch (err: unknown) {
-    res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در پردازش پرداخت' });
+  } catch (err: any) {
+    if ((err?.code === 'SEAT_CONFLICT' || err?.code === 'CAPACITY_EXHAUSTED') && err?.orderId) {
+      cancelConflictedOrder(Number(err.orderId), String(err.authority || authority), err.message);
+    }
+    res.status(err?.statusCode || 409).json({ error: err instanceof Error ? err.message : 'خطا در استعلام و تأیید پرداخت' });
+  }
+});
+
+// Complete Payment -> Supports offline channels (box_office / rep) & verified online authorities
+app.post('/api/orders/:id/pay', async (req, res) => {
+  const orderId = Number(req.params.id);
+  const outcome = req.body?.outcome === 'fail' ? 'fail' : 'success';
+
+  try {
+    const payTx = db.transaction(() => {
+      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as any;
+      if (!order) throw new Error('سفارش یافت نشد.');
+      if (order.user_id && req.authUser?.role !== 'super_admin' && req.authUser?.id !== order.user_id && req.authUser?.rep_id !== order.rep_id) {
+        const err = new Error('شما مجاز به پرداخت این سفارش نیستید.');
+        (err as any).statusCode = 403;
+        throw err;
+      }
+
+      const authority = String(req.body?.authority || order.payment_authority || `AUTH-${crypto.randomBytes(6).toString('hex').toUpperCase()}`);
+
+      if (outcome === 'fail') {
+        return finalizeOrderSettlementTx(orderId, 'fail', authority, req.authUser || null, req.ip);
+      }
+
+      if (order.payment_method === 'online_gateway') {
+        const txRow = db.prepare(`SELECT * FROM payment_transactions WHERE order_id = ? AND authority = ?`).get(orderId, authority) as any;
+        const verifiedByBank =
+          txRow &&
+          txRow.gateway_state === 'bank_approved' &&
+          verifyPaymentReceipt(txRow.authority, orderId, Number(txRow.amount_toman), 'bank_approved', txRow.gateway_receipt_sig || '');
+        if (!verifiedByBank) {
+          const err = new Error('پرداخت آنلاین بدون استعلام تأییدشده از درگاه بانکی قابل نهایی‌سازی نیست.');
+          (err as any).statusCode = 403;
+          throw err;
+        }
+      } else {
+        if (!req.authUser || (req.authUser.role !== 'super_admin' && !req.authUser.permissions.includes('create_order'))) {
+          const err = new Error('فقط مدیر یا نماینده مجاز امکان ثبت تسویه حضوری دارد.');
+          (err as any).statusCode = 403;
+          throw err;
+        }
+      }
+
+      return finalizeOrderSettlementTx(orderId, 'success', authority, req.authUser || null, req.ip);
+    });
+
+    const result = payTx.immediate();
+
+    const ticketsWithQr = await Promise.all(
+      (result.tickets as Record<string, unknown>[]).map(async (t) => ({
+        ...t,
+        qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 240, margin: 1 }),
+      }))
+    );
+
+    res.json({ ...result, tickets: ticketsWithQr });
+  } catch (err: any) {
+    if ((err?.code === 'SEAT_CONFLICT' || err?.code === 'CAPACITY_EXHAUSTED') && err?.orderId) {
+      cancelConflictedOrder(Number(err.orderId), String(err.authority || ''), err.message);
+    }
+    res.status(err?.statusCode || 409).json({ error: err instanceof Error ? err.message : 'خطا در پردازش پرداخت' });
   }
 });
 
@@ -1129,7 +1759,7 @@ app.get('/api/tickets/by-order/:orderNumber', requireAuth, async (req, res) => {
   const order = db
     .prepare(
       `SELECT o.*, e.title as event_title, e.venue_name, e.city, e.address, e.cover_image,
-              s.title as session_title, s.jalali_date, s.start_time
+              s.title as session_title, s.session_date, s.jalali_date, s.start_time
        FROM orders o
        JOIN events e ON e.id = o.event_id
        JOIN event_sessions s ON s.id = o.session_id
@@ -1146,71 +1776,607 @@ app.get('/api/tickets/by-order/:orderNumber', requireAuth, async (req, res) => {
     return;
   }
 
-  const tickets = db.prepare('SELECT * FROM tickets WHERE order_id = ?').all(order.id) as Record<string, unknown>[];
-  const enriched = await Promise.all(
-    tickets.map(async (t) => ({
-      ...t,
-      qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 240, margin: 1 }),
-    }))
-  );
-  res.json({ order, tickets: enriched });
-});
-
-// QR Entry Scanner (Super Admin, Scanner, or Sales Rep with permission)
-app.post('/api/scanner/verify', requireAuth, (req, res) => {
-  if (!['super_admin', 'scanner', 'sales_rep'].includes(req.authUser!.role)) {
-    res.status(403).json({ error: 'دسترسی به ماژول اسکنر ورود فقط برای اپراتورها و مدیران مجاز است.' });
-    return;
-  }
-  const code = String(req.body?.code || '').trim();
-  if (!code) {
-    res.status(400).json({ error: 'کد بلیت یا محتوای QR را وارد کنید.' });
-    return;
-  }
-  const ticket = db
+  const tickets = db
     .prepare(
-      `SELECT t.*, e.title as event_title, e.venue_name, s.title as session_title, s.jalali_date, s.start_time, o.order_number
+      `SELECT t.*, e.title as event_title, e.poster_image, e.cover_image,
+              e.venue_name, e.complex_name, e.province, e.district, e.city, e.address, e.venue_phone,
+              e.pre_show_notice_html, e.pre_show_notice_style_json,
+              s.title as session_title, s.session_date, s.jalali_date, s.start_time, o.order_number, o.ticket_number as order_ticket_number
        FROM tickets t
        JOIN events e ON e.id = t.event_id
        JOIN event_sessions s ON s.id = t.session_id
        LEFT JOIN orders o ON o.id = t.order_id
-       WHERE t.qr_token = ? OR t.ticket_code = ?`
+       WHERE t.order_id = ? AND t.deleted_at IS NULL
+       ORDER BY CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`
     )
-    .get(code, code.toUpperCase()) as Record<string, unknown> | undefined;
-
-  if (!ticket) {
-    res.status(404).json({ valid: false, error: 'بلیت با این شناسه در سیستم تیکاما ثبت نشده است.' });
-    return;
-  }
-  res.json({ valid: ticket.status === 'valid', ticket });
+    .all(order.id) as Record<string, unknown>[];
+  const enriched = await Promise.all(
+    tickets.map(async (t) => {
+      const dp = formatJalaliSessionDate(String(t.session_date || ''), String(t.jalali_date || ''));
+      return {
+        ...t,
+        ticket_number: String(t.ticket_number || t.order_ticket_number || ''),
+        weekday_fa: dp.weekdayFa,
+        formatted_date_fa: dp.fullDateFa,
+        qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 260, margin: 1, errorCorrectionLevel: 'M' }),
+      };
+    })
+  );
+  res.json({ order, tickets: enriched });
 });
 
+// Live Check-In Session Stats (zero financial fields)
+app.get('/api/scanner/session-stats', requireAuth, (req, res) => {
+  const user = req.authUser!;
+  if (!['super_admin', 'scanner', 'sales_rep'].includes(user.role)) {
+    res.status(403).json({ error: 'دسترسی غیرمجاز.' });
+    return;
+  }
+  if (user.role === 'sales_rep' && !hasSellerSectionAccess(user, 'check_in')) {
+    res.status(403).json({ error: 'شما مجوز دسترسی به بخش چک بلیت را ندارید.' });
+    return;
+  }
+  const sessionId = Number(req.query.sessionId || 0);
+  if (!sessionId) {
+    res.status(400).json({ error: 'شناسه سانس الزامی است.' });
+    return;
+  }
+  const session = db.prepare('SELECT id, event_id FROM event_sessions WHERE id = ?').get(sessionId) as { id: number; event_id: number } | undefined;
+  if (!session) {
+    res.status(404).json({ error: 'سانس یافت نشد.' });
+    return;
+  }
+  if (user.role === 'sales_rep' && !user.permissions.includes('view_all_events') && !user.allowed_event_ids.includes(session.event_id)) {
+    res.status(403).json({ error: 'شما به اطلاعات این رویداد دسترسی ندارید.' });
+    return;
+  }
+  const row = db
+    .prepare(
+      `SELECT
+         COUNT(*) as total_issued,
+         COALESCE(SUM(CASE WHEN status = 'used' THEN 1 ELSE 0 END), 0) as checked_in_count,
+         COALESCE(SUM(CASE WHEN status = 'valid' THEN 1 ELSE 0 END), 0) as remaining_check_in
+       FROM tickets
+       WHERE session_id = ? AND deleted_at IS NULL AND status IN ('valid', 'used')`
+    )
+    .get(sessionId) as { total_issued: number; checked_in_count: number; remaining_check_in: number };
+  res.json({ sessionId, ...row });
+});
+
+// Unified Check-In Helper: resolves an 8-digit shared ticket number (or TKM8 QR token, or legacy ticket_code/QR fallback)
+// Strictly NEVER accepts reservation_code or order_number!
+function loadScannerTicketGroup(rawInput: string): {
+  tickets: Record<string, any>[];
+  isLegacy: boolean;
+  isQrScan: boolean;
+  scannedTokenMismatch: boolean;
+  unpaidOrCancelledOrder: Record<string, any> | null;
+} {
+  const parsed = parseTicketNumberInput(rawInput);
+  const baseSelect = `
+    SELECT t.*, e.title as event_title, e.venue_name, e.city, e.sale_status as event_sale_status,
+           s.title as session_title, s.session_date, s.jalali_date, s.start_time, s.status as session_status,
+           o.status as order_status, o.ticket_number as order_ticket_number
+    FROM tickets t
+    JOIN events e ON e.id = t.event_id
+    JOIN event_sessions s ON s.id = t.session_id
+    LEFT JOIN orders o ON o.id = t.order_id
+  `;
+  const orderClause = `ORDER BY CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`;
+
+  // Path 1: New 8-digit shared ticket number (manual entry OR TKM8 QR scan)
+  if (parsed.ticketNumber) {
+    const groupRows = db
+      .prepare(`${baseSelect} WHERE t.ticket_number = ? ${orderClause}`)
+      .all(parsed.ticketNumber) as Record<string, any>[];
+
+    if (groupRows.length > 0) {
+      let scannedTokenMismatch = false;
+      if (parsed.isQrToken) {
+        const matchedRow = groupRows.find((r) => String(r.qr_token || '').toUpperCase() === parsed.rawNormalized);
+        if (
+          !matchedRow ||
+          !verifyQrTokenIntegrity(
+            String(matchedRow.qr_token || ''),
+            String(matchedRow.ticket_code || ''),
+            Number(matchedRow.event_id),
+            Number(matchedRow.session_id),
+            String(matchedRow.ticket_number || '')
+          )
+        ) {
+          scannedTokenMismatch = true;
+        }
+      }
+      return {
+        tickets: groupRows,
+        isLegacy: false,
+        isQrScan: parsed.isQrToken,
+        scannedTokenMismatch,
+        unpaidOrCancelledOrder: null,
+      };
+    }
+
+    // Check if an order with this 8-digit ticket_number exists without issued tickets (unpaid / cancelled / refunded)
+    const ord = db
+      .prepare(
+        `SELECT o.*, e.title as event_title, e.venue_name, e.city,
+                s.title as session_title, s.session_date, s.jalali_date, s.start_time, s.status as session_status
+         FROM orders o
+         JOIN events e ON e.id = o.event_id
+         JOIN event_sessions s ON s.id = o.session_id
+         WHERE o.ticket_number = ?`
+      )
+      .get(parsed.ticketNumber) as Record<string, any> | undefined;
+
+    return {
+      tickets: [],
+      isLegacy: false,
+      isQrScan: parsed.isQrToken,
+      scannedTokenMismatch: false,
+      unpaidOrCancelledOrder: ord || null,
+    };
+  }
+
+  // Path 2: Legacy compatibility ONLY (old TKM-... / REP-... ticket_code or legacy TKM2/TIKAMA QR token).
+  // STRICTLY does NOT search reservation_code or order_number!
+  const rawTrimmed = String(rawInput || '').trim();
+  const upperRaw = rawTrimmed.toUpperCase();
+  if (!rawTrimmed || upperRaw.startsWith('RSV-') || upperRaw.startsWith('TKM-ORD-')) {
+    return {
+      tickets: [],
+      isLegacy: false,
+      isQrScan: parsed.isQrToken,
+      scannedTokenMismatch: false,
+      unpaidOrCancelledOrder: null,
+    };
+  }
+
+  const legacySingle = db
+    .prepare(`${baseSelect} WHERE t.qr_token = ? OR UPPER(t.ticket_code) = ?`)
+    .get(rawTrimmed, upperRaw) as Record<string, any> | undefined;
+
+  if (!legacySingle) {
+    return {
+      tickets: [],
+      isLegacy: false,
+      isQrScan: parsed.isQrToken,
+      scannedTokenMismatch: false,
+      unpaidOrCancelledOrder: null,
+    };
+  }
+
+  // If this ticket actually has a shared 8-digit ticket_number, resolve its full group
+  if (legacySingle.ticket_number && /^\d{8}$/.test(String(legacySingle.ticket_number))) {
+    const groupRows = db
+      .prepare(`${baseSelect} WHERE t.ticket_number = ? ${orderClause}`)
+      .all(String(legacySingle.ticket_number)) as Record<string, any>[];
+    return {
+      tickets: groupRows,
+      isLegacy: false,
+      isQrScan: parsed.isQrToken,
+      scannedTokenMismatch: false,
+      unpaidOrCancelledOrder: null,
+    };
+  }
+
+  return {
+    tickets: [legacySingle],
+    isLegacy: true,
+    isQrScan: parsed.isQrToken,
+    scannedTokenMismatch: false,
+    unpaidOrCancelledOrder: null,
+  };
+}
+
+function buildScannerGroupPayload(
+  groupTickets: Record<string, any>[],
+  isLegacy: boolean,
+  _userRole: string
+): Record<string, any> {
+  const primary = groupTickets[0];
+  const displayNumber = String(primary.ticket_number || primary.ticket_code || '');
+  const dateParts = formatJalaliSessionDate(String(primary.session_date || ''), String(primary.jalali_date || ''));
+  const usedRows = groupTickets.filter((t) => t.status === 'used');
+  const cancelledRows = groupTickets.filter((t) => t.deleted_at || t.status === 'cancelled' || t.status === 'refunded');
+  const groupStatus =
+    cancelledRows.length === groupTickets.length
+      ? String(primary.status || 'cancelled')
+      : usedRows.length > 0
+      ? 'used'
+      : 'valid';
+  const usedAt = usedRows.map((t) => t.used_at).filter(Boolean)[0] || null;
+
+  const seats = groupTickets.map((t) => ({
+    id: t.id,
+    row_label: t.row_label || '',
+    seat_number: t.seat_number || '',
+    seat_label: t.seat_label || '',
+    section_name: t.section_name || '',
+    sale_type: t.sale_type || 'seated',
+    status: t.status,
+    used_at: t.used_at || null,
+  }));
+
+  // Strictly ZERO reservation_code, ZERO order_number, ZERO financial prices for operators
+  return {
+    id: primary.id,
+    ticket_number: displayNumber,
+    ticket_code: displayNumber,
+    is_legacy: isLegacy,
+    event_id: primary.event_id,
+    session_id: primary.session_id,
+    event_title: primary.event_title,
+    venue_name: primary.venue_name,
+    city: primary.city,
+    session_title: primary.session_title,
+    session_date: primary.session_date,
+    jalali_date: primary.jalali_date,
+    weekday_fa: dateParts.weekdayFa,
+    formatted_date_fa: dateParts.fullDateFa,
+    start_time: primary.start_time,
+    buyer_name: primary.buyer_name,
+    total_tickets_count: groupTickets.length,
+    seats,
+    seat_label: seats.map((s) => s.seat_label).filter(Boolean).join('، '),
+    section_name: primary.section_name,
+    row_label: primary.row_label,
+    seat_number: primary.seat_number,
+    sale_type: primary.sale_type,
+    status: groupStatus,
+    used_at: usedAt,
+    is_guest: primary.is_guest,
+  };
+}
+
+// Unified QR & 8-Digit Ticket Number Entry Scanner (Super Admin, Scanner, or Sales Rep with check_in permission)
+app.post('/api/scanner/verify', requireAuth, (req, res) => {
+  const user = req.authUser!;
+  if (!['super_admin', 'scanner', 'sales_rep'].includes(user.role)) {
+    res.status(403).json({ error: 'دسترسی به ماژول اسکنر ورود فقط برای اپراتورها و مدیران مجاز است.' });
+    return;
+  }
+  if (user.role === 'sales_rep' && !hasSellerSectionAccess(user, 'check_in')) {
+    res.status(403).json({ error: 'شما مجوز دسترسی به بخش چک بلیت را ندارید.' });
+    return;
+  }
+
+  const code = String(req.body?.code || req.body?.ticketNumber || '').trim();
+  const expectedEventId = req.body?.expectedEventId ? Number(req.body.expectedEventId) : null;
+  const expectedSessionId = req.body?.expectedSessionId ? Number(req.body.expectedSessionId) : null;
+
+  if (
+    expectedEventId &&
+    user.role === 'sales_rep' &&
+    !user.permissions.includes('view_all_events') &&
+    !user.allowed_event_ids.includes(expectedEventId)
+  ) {
+    res.status(403).json({ valid: false, outcome: 'invalid', error: 'شما به رویداد انتخاب‌شده دسترسی ندارید.' });
+    return;
+  }
+
+  if (!code) {
+    res.status(400).json({ error: 'شماره بلیت ۸ رقمی را وارد کنید یا کد QR را اسکن نمایید.' });
+    return;
+  }
+
+  const resolved = loadScannerTicketGroup(code);
+
+  if (resolved.tickets.length === 0) {
+    if (resolved.unpaidOrCancelledOrder) {
+      const ord = resolved.unpaidOrCancelledOrder;
+      res.status(409).json({
+        valid: false,
+        outcome: 'invalid',
+        reason:
+          ord.status === 'cancelled' || ord.status === 'refunded'
+            ? 'بلیت معتبر نیست — این سفارش لغو یا مسترد شده است.'
+            : 'بلیت معتبر نیست — پرداخت این سفارش نهایی نشده است.',
+        error: 'پرداخت این بلیت نهایی نشده یا سفارش لغو شده است.',
+      });
+      return;
+    }
+    res.status(404).json({
+      valid: false,
+      outcome: 'invalid',
+      reason: 'بلیت معتبر نیست — این شماره بلیت در سیستم تیکاما ثبت نشده است.',
+      error: 'بلیت با این شماره در سیستم تیکاما ثبت نشده است.',
+    });
+    return;
+  }
+
+  const primary = resolved.tickets[0];
+  if (
+    user.role === 'sales_rep' &&
+    !user.permissions.includes('view_all_events') &&
+    !user.allowed_event_ids.includes(Number(primary.event_id))
+  ) {
+    res.status(403).json({
+      valid: false,
+      outcome: 'invalid',
+      error: 'شما مجاز به بررسی بلیت‌های این رویداد نیستید.',
+      reason: 'شما مجاز به بررسی بلیت‌های این رویداد نیستید.',
+    });
+    return;
+  }
+
+  const activeGroup = resolved.tickets.filter((t) => !t.deleted_at);
+  const groupToInspect = activeGroup.length > 0 ? activeGroup : resolved.tickets;
+
+  const qrIntegrity =
+    !resolved.scannedTokenMismatch &&
+    groupToInspect.every((t) =>
+      verifyQrTokenIntegrity(
+        String(t.qr_token || ''),
+        String(t.ticket_code || ''),
+        Number(t.event_id),
+        Number(t.session_id),
+        t.ticket_number ? String(t.ticket_number) : undefined
+      )
+    );
+  const notDeleted =
+    activeGroup.length > 0 &&
+    activeGroup.every((t) => t.status !== 'cancelled' && t.status !== 'refunded');
+  const eventMatch = !expectedEventId || Number(primary.event_id) === expectedEventId;
+  const sessionMatch = !expectedSessionId || Number(primary.session_id) === expectedSessionId;
+  const sessionActive = primary.session_status !== 'cancelled';
+  const paymentValid =
+    Number(primary.is_guest || 0) === 1 ||
+    !primary.order_id ||
+    ['paid', 'completed'].includes(String(primary.order_status || ''));
+  const anyUsed = groupToInspect.some((t) => t.status === 'used');
+  const allValid = groupToInspect.length > 0 && groupToInspect.every((t) => t.status === 'valid');
+
+  let outcome: 'valid' | 'already_used' | 'wrong_session' | 'invalid' = 'valid';
+  let reason =
+    groupToInspect.length > 1
+      ? `بلیت معتبر است (${groupToInspect.length} صندلی در این سفارش آماده ثبت ورود است).`
+      : 'بلیت معتبر و آماده ثبت ورود است.';
+
+  if (!qrIntegrity) {
+    outcome = 'invalid';
+    reason = 'بلیت معتبر نیست — امضای امنیتی کد QR نامعتبر است.';
+  } else if (!notDeleted) {
+    outcome = 'invalid';
+    reason = 'بلیت معتبر نیست — این بلیت حذف، لغو یا مسترد شده است.';
+  } else if (!sessionActive) {
+    outcome = 'invalid';
+    reason = 'بلیت معتبر نیست — این سانس لغو شده است.';
+  } else if (!paymentValid) {
+    outcome = 'invalid';
+    reason = 'بلیت معتبر نیست — پرداخت این سفارش نهایی نشده یا مسترد شده است.';
+  } else if (!eventMatch) {
+    outcome = 'wrong_session';
+    reason = `بلیت متعلق به رویداد دیگری است («${primary.event_title}»).`;
+  } else if (!sessionMatch) {
+    const dp = formatJalaliSessionDate(String(primary.session_date || ''), String(primary.jalali_date || ''));
+    outcome = 'wrong_session';
+    reason = `بلیت متعلق به سانس دیگری است (${dp.weekdayFa} ${dp.fullDateFa} ساعت ${primary.start_time}).`;
+  } else if (anyUsed) {
+    const usedRow = groupToInspect.find((t) => t.status === 'used');
+    outcome = 'already_used';
+    reason = `این بلیت قبلاً استفاده شده است${usedRow?.used_at ? ` (زمان ثبت ورود: ${usedRow.used_at})` : ''}.`;
+  } else if (!allValid) {
+    outcome = 'invalid';
+    reason = `بلیت معتبر نیست (وضعیت: ${primary.status}).`;
+  }
+
+  const valid = outcome === 'valid';
+  const payload = buildScannerGroupPayload(groupToInspect, resolved.isLegacy, user.role);
+
+  res.json({
+    valid,
+    outcome,
+    reason,
+    is_legacy: resolved.isLegacy,
+    checks: {
+      exists: true,
+      notDeleted,
+      qrIntegrity,
+      eventMatch,
+      sessionMatch,
+      sessionActive,
+      paymentValid,
+      notUsed: !anyUsed && allValid,
+    },
+    ticket: payload,
+  });
+});
+
+// Atomic Group Check-In: marks ALL tickets belonging to the shared 8-digit ticket number as 'used' in ONE SQLite IMMEDIATE transaction
 app.post('/api/scanner/confirm-entry', requireAuth, (req, res) => {
-  if (!['super_admin', 'scanner', 'sales_rep'].includes(req.authUser!.role)) {
+  const user = req.authUser!;
+  if (!['super_admin', 'scanner', 'sales_rep'].includes(user.role)) {
     res.status(403).json({ error: 'دسترسی غیرمجاز به ثبت ورود.' });
     return;
   }
-  const ticketId = Number(req.body?.ticketId);
+  if (user.role === 'sales_rep' && !hasSellerSectionAccess(user, 'check_in')) {
+    res.status(403).json({ error: 'شما مجوز ثبت ورود در بخش چک بلیت را ندارید.' });
+    return;
+  }
+
+  const rawCode = String(req.body?.ticketNumber || req.body?.code || '').trim();
+  const ticketId = req.body?.ticketId ? Number(req.body.ticketId) : 0;
+  const expectedEventId = req.body?.expectedEventId ? Number(req.body.expectedEventId) : null;
+  const expectedSessionId = req.body?.expectedSessionId ? Number(req.body.expectedSessionId) : null;
+  const method = req.body?.method === 'qr' ? 'qr' : 'manual';
+
   try {
     const confirmTx = db.transaction(() => {
-      const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId) as
-        | { id: number; ticket_code: string; status: string; used_at: string | null }
-        | undefined;
-      if (!t) throw new Error('بلیت یافت نشد.');
-      if (t.status === 'used') throw new Error(`این بلیت قبلاً در تاریخ ${t.used_at} مصرف شده و امکان ورود مجدد ندارد.`);
-      if (t.status !== 'valid') throw new Error(`بلیت نامعتبر است (وضعیت: ${t.status}).`);
+      let groupTickets: Record<string, any>[] = [];
+      let isLegacy = false;
+      let isQrScan = method === 'qr';
 
-      db.prepare(`UPDATE tickets SET status = 'used', used_at = datetime('now'), scanned_by_user_id = ? WHERE id = ?`).run(
-        req.authUser!.id,
-        ticketId
+      if (rawCode) {
+        const resolved = loadScannerTicketGroup(rawCode);
+        if (resolved.scannedTokenMismatch) {
+          throw Object.assign(new Error('امضای امنیتی کد QR این بلیت نامعتبر است.'), { statusCode: 409 });
+        }
+        groupTickets = resolved.tickets;
+        isLegacy = resolved.isLegacy;
+        isQrScan = resolved.isQrScan || isQrScan;
+      } else if (ticketId > 0) {
+        const seed = db
+          .prepare(
+            `SELECT t.*, e.title as event_title, e.venue_name, e.city,
+                    s.title as session_title, s.session_date, s.jalali_date, s.start_time, s.status as session_status,
+                    o.status as order_status, o.ticket_number as order_ticket_number
+             FROM tickets t
+             JOIN events e ON e.id = t.event_id
+             JOIN event_sessions s ON s.id = t.session_id
+             LEFT JOIN orders o ON o.id = t.order_id
+             WHERE t.id = ?`
+          )
+          .get(ticketId) as Record<string, any> | undefined;
+        if (seed) {
+          if (seed.ticket_number && /^\d{8}$/.test(String(seed.ticket_number))) {
+            groupTickets = db
+              .prepare(
+                `SELECT t.*, e.title as event_title, e.venue_name, e.city,
+                        s.title as session_title, s.session_date, s.jalali_date, s.start_time, s.status as session_status,
+                        o.status as order_status, o.ticket_number as order_ticket_number
+                 FROM tickets t
+                 JOIN events e ON e.id = t.event_id
+                 JOIN event_sessions s ON s.id = t.session_id
+                 LEFT JOIN orders o ON o.id = t.order_id
+                 WHERE t.ticket_number = ?
+                 ORDER BY CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`
+              )
+              .all(String(seed.ticket_number)) as Record<string, any>[];
+          } else {
+            groupTickets = [seed];
+            isLegacy = true;
+          }
+        }
+      }
+
+      if (groupTickets.length === 0) {
+        throw Object.assign(new Error('بلیت یافت نشد.'), { statusCode: 404 });
+      }
+
+      const primary = groupTickets[0];
+      if (
+        user.role === 'sales_rep' &&
+        !user.permissions.includes('view_all_events') &&
+        !user.allowed_event_ids.includes(Number(primary.event_id))
+      ) {
+        throw Object.assign(new Error('شما مجاز به ثبت ورود برای این رویداد نیستید.'), { statusCode: 403 });
+      }
+
+      const activeGroup = groupTickets.filter((t) => !t.deleted_at);
+      if (activeGroup.length === 0 || activeGroup.some((t) => t.status === 'cancelled' || t.status === 'refunded')) {
+        throw Object.assign(new Error('این بلیت حذف، لغو یا مسترد شده و معتبر نیست.'), { statusCode: 409 });
+      }
+
+      for (const t of activeGroup) {
+        if (
+          !verifyQrTokenIntegrity(
+            String(t.qr_token || ''),
+            String(t.ticket_code || ''),
+            Number(t.event_id),
+            Number(t.session_id),
+            t.ticket_number ? String(t.ticket_number) : undefined
+          )
+        ) {
+          throw Object.assign(new Error('امضای امنیتی کد QR این بلیت نامعتبر است.'), { statusCode: 409 });
+        }
+      }
+
+      if (primary.session_status === 'cancelled') {
+        throw Object.assign(new Error('سانس این بلیت لغو شده است.'), { statusCode: 409 });
+      }
+      if (expectedEventId && Number(primary.event_id) !== expectedEventId) {
+        throw Object.assign(new Error('این بلیت متعلق به رویداد انتخاب‌شده نیست و امکان ثبت ورود ندارد.'), { statusCode: 409 });
+      }
+      if (expectedSessionId && Number(primary.session_id) !== expectedSessionId) {
+        throw Object.assign(new Error('این بلیت متعلق به سانس انتخاب‌شده نیست و امکان ثبت ورود ندارد.'), { statusCode: 409 });
+      }
+
+      const paymentValid =
+        Number(primary.is_guest || 0) === 1 ||
+        !primary.order_id ||
+        ['paid', 'completed'].includes(String(primary.order_status || ''));
+      if (!paymentValid) {
+        throw Object.assign(new Error('پرداخت سفارش این بلیت تأیید نشده یا لغو شده است.'), { statusCode: 409 });
+      }
+
+      const alreadyUsedRow = activeGroup.find((t) => t.status === 'used');
+      if (alreadyUsedRow) {
+        throw Object.assign(new Error('این بلیت قبلاً استفاده شده است.'), { statusCode: 409 });
+      }
+
+      if (activeGroup.some((t) => t.status !== 'valid')) {
+        throw Object.assign(new Error('وضعیت یکی از بلیت‌های این سفارش برای ثبت ورود معتبر نیست.'), { statusCode: 409 });
+      }
+
+      const ids = activeGroup.map((t) => Number(t.id));
+      const placeholders = ids.map(() => '?').join(',');
+      const upd = db
+        .prepare(
+          `UPDATE tickets
+           SET status = 'used', used_at = datetime('now'), scanned_by_user_id = ?
+           WHERE id IN (${placeholders}) AND status = 'valid' AND deleted_at IS NULL`
+        )
+        .run(user.id, ...ids);
+
+      if (upd.changes !== ids.length) {
+        throw Object.assign(new Error('این بلیت قبلاً استفاده شده است.'), { statusCode: 409 });
+      }
+
+      const displayNumber = String(primary.ticket_number || primary.ticket_code || '');
+      db.prepare(
+        `INSERT INTO ticket_checkins (ticket_number, order_id, session_id, tickets_count, operator_user_id, operator_name, method)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        displayNumber,
+        primary.order_id || null,
+        primary.session_id,
+        ids.length,
+        user.id,
+        user.full_name || 'اپراتور',
+        isQrScan ? 'qr' : 'manual'
       );
-      writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'ticket_entry_confirmed', 'ticket', ticketId, { ticket_code: t.ticket_code }, req.ip);
-      return db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId);
+
+      writeAuditLog(
+        user.id,
+        user.full_name,
+        'ticket_entry_confirmed',
+        'ticket_group',
+        displayNumber,
+        {
+          ticket_number: displayNumber,
+          tickets_count: ids.length,
+          ticket_ids: ids,
+          event_id: primary.event_id,
+          session_id: primary.session_id,
+          method: isQrScan ? 'qr' : 'manual',
+        },
+        req.ip
+      );
+
+      const refreshed = db
+        .prepare(
+          `SELECT t.*, e.title as event_title, e.venue_name, e.city,
+                  s.title as session_title, s.session_date, s.jalali_date, s.start_time, s.status as session_status,
+                  o.status as order_status, o.ticket_number as order_ticket_number
+           FROM tickets t
+           JOIN events e ON e.id = t.event_id
+           JOIN event_sessions s ON s.id = t.session_id
+           LEFT JOIN orders o ON o.id = t.order_id
+           WHERE t.id IN (${placeholders})
+           ORDER BY CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`
+        )
+        .all(...ids) as Record<string, any>[];
+
+      return {
+        checkedInCount: ids.length,
+        ticket: buildScannerGroupPayload(refreshed, isLegacy, user.role),
+      };
     });
-    const updated = confirmTx.immediate();
-    res.json({ ok: true, ticket: updated });
-  } catch (err: unknown) {
-    res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در تأیید ورود' });
+
+    const result = confirmTx.immediate();
+    res.json({ ok: true, checkedInCount: result.checkedInCount, ticket: result.ticket });
+  } catch (err: any) {
+    res.status(err?.statusCode || 409).json({ error: err instanceof Error ? err.message : 'خطا در تأیید ورود' });
   }
 });
 
@@ -1224,7 +2390,7 @@ app.get('/api/customer/dashboard', requireAuth, async (req, res) => {
 
   const orders = db
     .prepare(
-      `SELECT o.*, e.title as event_title, e.cover_image, e.venue_name, s.jalali_date, s.start_time
+      `SELECT o.*, e.title as event_title, e.cover_image, e.venue_name, s.session_date, s.jalali_date, s.start_time
        FROM orders o
        JOIN events e ON e.id = o.event_id
        JOIN event_sessions s ON s.id = o.session_id
@@ -1235,21 +2401,31 @@ app.get('/api/customer/dashboard', requireAuth, async (req, res) => {
 
   const ticketsRaw = db
     .prepare(
-      `SELECT t.*, e.title as event_title, e.venue_name, e.address, s.title as session_title, s.jalali_date, s.start_time, o.order_number
+      `SELECT t.*, e.title as event_title, e.poster_image, e.cover_image,
+              e.venue_name, e.complex_name, e.province, e.district, e.city, e.address, e.venue_phone,
+              e.pre_show_notice_html, e.pre_show_notice_style_json,
+              s.title as session_title, s.session_date, s.jalali_date, s.start_time,
+              o.order_number, o.ticket_number as order_ticket_number, o.total_toman as order_total_toman, o.payment_ref
        FROM tickets t
        LEFT JOIN orders o ON o.id = t.order_id
        JOIN events e ON e.id = t.event_id
        JOIN event_sessions s ON s.id = t.session_id
-       WHERE o.user_id = ? OR t.buyer_mobile = ?
-       ORDER BY t.created_at DESC`
+       WHERE t.deleted_at IS NULL AND (t.user_id = ? OR o.user_id = ? OR t.buyer_mobile = ?)
+       ORDER BY t.created_at DESC, CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`
     )
-    .all(uid, mobile) as Record<string, unknown>[];
+    .all(uid, uid, mobile) as Record<string, unknown>[];
 
   const tickets = await Promise.all(
-    ticketsRaw.map(async (t) => ({
-      ...t,
-      qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 220, margin: 1 }),
-    }))
+    ticketsRaw.map(async (t) => {
+      const dp = formatJalaliSessionDate(String(t.session_date || ''), String(t.jalali_date || ''));
+      return {
+        ...t,
+        ticket_number: String(t.ticket_number || t.order_ticket_number || ''),
+        weekday_fa: dp.weekdayFa,
+        formatted_date_fa: dp.fullDateFa,
+        qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 260, margin: 1, errorCorrectionLevel: 'M' }),
+      };
+    })
   );
 
   const favorites = db
@@ -1279,13 +2455,19 @@ app.post('/api/customer/favorites/:eventId', requireAuth, (req, res) => {
 });
 
 app.put('/api/customer/profile', requireAuth, (req, res) => {
-  const { full_name, email } = req.body || {};
-  if (!full_name) {
+  const { first_name, last_name, full_name, email } = req.body || {};
+  const fName = String(first_name || '').trim();
+  const lName = String(last_name || '').trim();
+  const finalFull = `${fName} ${lName}`.trim() || String(full_name || '').trim();
+  if (!finalFull) {
     res.status(400).json({ error: 'نام و نام خانوادگی الزامی است.' });
     return;
   }
-  db.prepare(`UPDATE users SET full_name = ?, email = ? WHERE id = ?`).run(
-    String(full_name).trim(),
+  const parts = finalFull.split(/\s+/);
+  db.prepare(`UPDATE users SET full_name = ?, first_name = ?, last_name = ?, email = ? WHERE id = ?`).run(
+    finalFull,
+    fName || parts[0] || '',
+    lName || (parts.length > 1 ? parts.slice(1).join(' ') : ''),
     email ? String(email).trim() : null,
     req.authUser!.id
   );
@@ -1307,109 +2489,98 @@ app.post('/api/customer/support', requireAuth, (req, res) => {
 });
 
 // =========================================================================
-// 8. SALES REPRESENTATIVE PORTAL (STRICT RBAC ENFORCED)
+// 8. SALES REPRESENTATIVE PORTAL (STRICT RBAC, ZERO COMMISSIONS, ZERO LOCKS)
 // =========================================================================
 
 app.get('/api/rep/dashboard', requireAuth, (req, res) => {
-  if (req.authUser!.role !== 'sales_rep' && req.authUser!.role !== 'super_admin') {
+  const user = req.authUser!;
+  if (user.role !== 'sales_rep' && user.role !== 'super_admin') {
     res.status(403).json({ error: 'این پنل اختصاصی نمایندگان فروش است.' });
     return;
   }
-  const repId = req.authUser!.rep_id;
-  if (!repId) {
+  const repId = user.rep_id;
+  if (user.role === 'sales_rep' && !repId) {
     res.status(400).json({ error: 'پروفایل نمایندگی به این حساب متصل نیست.' });
     return;
   }
 
-  const perms = req.authUser!.permissions;
-  const stats = db
-    .prepare(
-      `SELECT
-        COALESCE(SUM(CASE WHEN status IN ('paid','completed') THEN total_toman ELSE 0 END), 0) as total_sales,
-        COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND date(created_at) = date('now') THEN total_toman ELSE 0 END), 0) as today_sales,
-        COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND created_at >= datetime('now','-30 days') THEN total_toman ELSE 0 END), 0) as monthly_sales,
-        COALESCE(SUM(CASE WHEN status IN ('paid','completed') THEN ticket_count ELSE 0 END), 0) as total_tickets
-       FROM orders WHERE rep_id = ?`
-    )
-    .get(repId);
+  const perms = user.permissions;
+  const allowedSections = {
+    issue: hasSellerSectionAccess(user, 'issue'),
+    tickets: hasSellerSectionAccess(user, 'tickets'),
+    online_report: hasSellerSectionAccess(user, 'online_report'),
+    check_in: hasSellerSectionAccess(user, 'check_in'),
+  };
 
-  const commStats = perms.includes('view_commissions')
-    ? db
-        .prepare(
-          `SELECT
-            COALESCE(SUM(CASE WHEN status != 'reversed' THEN commission_toman ELSE 0 END), 0) as total_calculated,
-            COALESCE(SUM(CASE WHEN status = 'settled' THEN commission_toman ELSE 0 END), 0) as settled_amount,
-            COALESCE(SUM(CASE WHEN status = 'calculated' THEN commission_toman ELSE 0 END), 0) as unsettled_amount
-           FROM commissions WHERE rep_id = ?`
-        )
-        .get(repId)
-    : null;
-
-  const canSeeOthers = perms.includes('view_other_orders');
-  const hideContacts = !perms.includes('view_customer_contacts');
-
-  const ordersRaw = db
-    .prepare(
-      `SELECT o.*, e.title as event_title, s.jalali_date, s.start_time
-       FROM orders o
-       JOIN events e ON e.id = o.event_id
-       JOIN event_sessions s ON s.id = o.session_id
-       ${canSeeOthers ? '' : 'WHERE o.rep_id = ?'}
-       ORDER BY o.created_at DESC LIMIT 50`
-    )
-    .all(...(canSeeOthers ? [] : [repId])) as Record<string, unknown>[];
-
-  const orders = ordersRaw.map((o) => ({
-    ...o,
-    buyer_mobile: hideContacts ? '09•••••••••' : o.buyer_mobile,
-    buyer_email: hideContacts ? '••••' : o.buyer_email,
-  }));
-
-  // Filter events by RBAC allowed_event_ids unless view_all_events, and attach sessions
+  syncEventArchiveStates();
   let eventsRaw: any[] = [];
-  if (perms.includes('view_all_events')) {
-    eventsRaw = db.prepare(`SELECT e.*, c.name as category_name FROM events e JOIN categories c ON c.id = e.category_id WHERE e.sale_status = 'on_sale'`).all();
-  } else if (req.authUser!.allowed_event_ids.length > 0) {
-    const ph = req.authUser!.allowed_event_ids.map(() => '?').join(',');
+  const hasAllEvents = user.role === 'super_admin' || perms.includes('view_all_events');
+  const repVisibleEventClause = `
+    COALESCE(e.is_archived, 0) = 0
+    AND (
+      e.sale_status = 'on_sale'
+      OR EXISTS (
+        SELECT 1 FROM event_sessions s
+        WHERE s.event_id = e.id AND s.status != 'cancelled'
+          AND (s.access_status = 'reps_only' OR (s.access_status IN ('public', 'draft') AND COALESCE(s.rep_access_enabled, 1) = 1))
+      )
+    )
+  `;
+  const repCols = `e.id, e.title, e.slug, e.cover_image, e.poster_image, e.venue_name, e.complex_name, e.province, e.city, e.district, e.address, e.neshan_code, e.neshan_url, e.geo_lat, e.geo_lng, e.sale_status, e.has_seat_map, c.name as category_name`;
+  if (hasAllEvents) {
     eventsRaw = db
-      .prepare(`SELECT e.*, c.name as category_name FROM events e JOIN categories c ON c.id = e.category_id WHERE e.sale_status = 'on_sale' AND e.id IN (${ph})`)
-      .all(...req.authUser!.allowed_event_ids);
+      .prepare(
+        `SELECT ${repCols}
+         FROM events e JOIN categories c ON c.id = e.category_id
+         WHERE ${repVisibleEventClause}
+         ORDER BY e.id DESC`
+      )
+      .all();
+  } else if (user.allowed_event_ids.length > 0) {
+    const ph = user.allowed_event_ids.map(() => '?').join(',');
+    eventsRaw = db
+      .prepare(
+        `SELECT ${repCols}
+         FROM events e JOIN categories c ON c.id = e.category_id
+         WHERE ${repVisibleEventClause} AND e.id IN (${ph})
+         ORDER BY e.id DESC`
+      )
+      .all(...user.allowed_event_ids);
   }
-  const events = eventsRaw.map((ev) => {
-    const sess = db
-      .prepare(`SELECT * FROM event_sessions WHERE event_id = ? ORDER BY session_date ASC, start_time ASC`)
-      .all(ev.id) as any[];
-    return {
-      ...ev,
-      sessions: sess.map((s) => ({ ...s, availability: evaluateSessionAvailability(s, req.authUser) })),
-    };
-  });
+  const events = eventsRaw
+    .map((ev) => {
+      const sess = db
+        .prepare(`SELECT * FROM event_sessions WHERE event_id = ? ORDER BY session_date ASC, start_time ASC`)
+        .all(ev.id) as any[];
+      const visibleSess = sess.filter((s) => {
+        if (user.role === 'super_admin') return true;
+        if (s.status === 'cancelled') return false;
+        const acc = String(s.access_status || 'public');
+        const repOn = Number(s.rep_access_enabled ?? 1) === 1;
+        return acc === 'reps_only' || ((acc === 'public' || acc === 'draft') && repOn);
+      });
+      return {
+        ...ev,
+        neshan_resolved_url: resolveSafeNeshanUrl(ev),
+        sessions: visibleSess.map((s) => ({ ...s, availability: evaluateSessionAvailability(s, user) })),
+      };
+    })
+    .filter((ev) => ev.sessions.length > 0 || ev.sale_status === 'on_sale');
 
-  const guestTicketsCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE is_guest = 1 AND issued_by_rep_id = ? AND status != 'cancelled'`).get(repId) as { c: number }
-  ).c;
-  const activeLocksCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM seat_locks WHERE rep_id = ? AND status = 'active'`).get(repId) as { c: number }
-  ).c;
-
-  const commissions = perms.includes('view_commissions')
-    ? db
-        .prepare(
-          `SELECT cm.*, o.order_number, e.title as event_title
-           FROM commissions cm JOIN orders o ON o.id = cm.order_id JOIN events e ON e.id = o.event_id
-           WHERE cm.rep_id = ? ORDER BY cm.created_at DESC LIMIT 40`
-        )
-        .all(repId)
-    : [];
+  const issuedTicketsCount = repId
+    ? (
+        db
+          .prepare(`SELECT COUNT(*) as c FROM tickets WHERE issued_by_rep_id = ? AND deleted_at IS NULL AND status != 'cancelled'`)
+          .get(repId) as { c: number }
+      ).c
+    : 0;
 
   res.json({
-    repCode: req.authUser!.rep_code,
+    repCode: user.rep_code,
     permissions: perms,
-    stats: { ...(stats as Record<string, unknown>), guest_tickets: guestTicketsCount, active_locks: activeLocksCount },
-    commStats,
-    orders,
+    allowedSections,
+    stats: { issued_tickets: issuedTicketsCount },
     events,
-    commissions,
   });
 });
 
@@ -1563,11 +2734,13 @@ app.post('/api/admin/brand/upload', requireSuperAdmin, upload.single('file'), (r
 
 // Event & Session Management
 app.get('/api/admin/events', requireSuperAdmin, (_req, res) => {
+  syncEventArchiveStates();
   const events = db
     .prepare(
       `SELECT e.*, c.name as category_name,
               (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id) as session_count,
-              (SELECT COALESCE(SUM(s.sold_count), 0) FROM event_sessions s WHERE s.event_id = e.id) as sold_total
+              (SELECT COALESCE(SUM(s.sold_count), 0) FROM event_sessions s WHERE s.event_id = e.id) as sold_total,
+              (SELECT COUNT(*) FROM tickets t WHERE t.event_id = e.id AND t.deleted_at IS NULL) as issued_tickets_count
        FROM events e JOIN categories c ON c.id = e.category_id ORDER BY e.id DESC`
     )
     .all();
@@ -1583,35 +2756,50 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
   }
   const slug = (b.slug || `event-${Date.now()}`).toLowerCase().replace(/[^a-z0-9-]/g, '-');
   const cover = b.cover_image || '/src/assets/images/hero_concert_stage_1796331385306.jpg';
+  const venueSnap = buildVenueSnapshot(b);
   const info = db
     .prepare(
       `INSERT INTO events (
         title, slug, category_id, organizer, director, artists, cover_image, summary, description,
-        venue_name, city, address, start_date, end_date, jalali_date_label, duration_minutes, age_limit,
+        venue_source, venue_name, complex_name, province, city, district, address, postal_code, venue_phone, venue_description,
+        neshan_code, neshan_url, geo_lat, geo_lng, venue_snapshot_json,
+        start_date, end_date, jalali_date_label, duration_minutes, age_limit,
         rules, contact_info, total_capacity, base_price_toman, commission_override_percent,
         has_seat_map, sale_status, is_featured, is_bestseller, is_recommended, is_special_offer, seo_title, seo_description
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       b.title,
       slug,
       Number(b.category_id),
-      b.organizer || 'تیکاما',
+      b.organizer || '',
       b.director || '',
       b.artists || '',
       cover,
       b.summary || '',
       b.description || b.summary || '',
-      b.venue_name,
-      b.city,
-      b.address || b.venue_name,
+      venueSnap.venue_source,
+      venueSnap.venue_name,
+      venueSnap.complex_name,
+      venueSnap.province,
+      venueSnap.city,
+      venueSnap.district,
+      venueSnap.address || venueSnap.venue_name,
+      venueSnap.postal_code,
+      venueSnap.venue_phone,
+      venueSnap.venue_description,
+      venueSnap.neshan_code,
+      venueSnap.neshan_url,
+      venueSnap.geo_lat,
+      venueSnap.geo_lng,
+      JSON.stringify(venueSnap),
       b.start_date || new Date().toISOString().slice(0, 10),
       b.end_date || new Date().toISOString().slice(0, 10),
       b.jalali_date_label || toJalaliDate(new Date()),
       Number(b.duration_minutes || 90),
       b.age_limit || 'همه سنین',
       b.rules || '۳۰ دقیقه قبل از شروع در سالن حضور داشته باشید.',
-      b.contact_info || '021-88901234',
+      b.contact_info || venueSnap.venue_phone || '021-88901234',
       Number(b.total_capacity || 60),
       Number(b.base_price_toman || 350000),
       b.commission_override_percent ? Number(b.commission_override_percent) : null,
@@ -1627,10 +2815,13 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
   const eventId = Number(info.lastInsertRowid);
 
   // Create default first session automatically
+  const firstCtrl = normalizeSessionControls(b);
   const sInfo = db
     .prepare(
-      `INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'on_sale')`
+      `INSERT INTO event_sessions (
+        event_id, title, session_date, jalali_date, start_time, capacity, price_toman,
+        access_status, rep_access_enabled, online_sale_status, timer_enabled, sale_starts_at, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       eventId,
@@ -1639,7 +2830,13 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
       b.jalali_date_label || toJalaliDate(new Date()),
       b.start_time || '۲۰:۰۰',
       b.has_seat_map ? 60 : Number(b.total_capacity || 100),
-      Number(b.base_price_toman || 350000)
+      Number(b.base_price_toman || 350000),
+      firstCtrl.access_status,
+      firstCtrl.rep_access_enabled,
+      firstCtrl.online_sale_status,
+      firstCtrl.timer_enabled,
+      firstCtrl.sale_starts_at,
+      firstCtrl.status
     );
   if (b.has_seat_map) {
     generateSeatsForSession(Number(sInfo.lastInsertRowid), Number(b.base_price_toman || 350000), 6, 10);
@@ -1659,31 +2856,129 @@ app.put('/api/admin/events/:id/status', requireSuperAdmin, (req, res) => {
 
 app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
   const eventId = Number(req.params.id);
-  const { title, session_date, jalali_date, start_time, capacity, price_toman } = req.body || {};
-  const ev = db.prepare('SELECT has_seat_map FROM events WHERE id = ?').get(eventId) as { has_seat_map: number } | undefined;
+  const b = req.body || {};
+  const { title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type } = b;
+  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as Record<string, any> | undefined;
   if (!ev) {
     res.status(404).json({ error: 'رویداد یافت نشد.' });
     return;
   }
-  const info = db
-    .prepare(
-      `INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'on_sale')`
-    )
-    .run(
-      eventId,
-      title || 'سانس جدید',
-      session_date || new Date().toISOString().slice(0, 10),
-      jalali_date || toJalaliDate(new Date()),
-      start_time || '۲۰:۳۰',
-      ev.has_seat_map ? 60 : Number(capacity || 100),
-      Number(price_toman || 400000)
-    );
-  if (ev.has_seat_map) {
-    generateSeatsForSession(Number(info.lastInsertRowid), Number(price_toman || 400000), 6, 10);
+
+  const isSeated = sale_type ? sale_type === 'seated' : Boolean(ev.has_seat_map);
+  const evRules = getEventPricingRules(eventId, Number(price_toman || ev.base_price_toman || 400000));
+  const permLockedSet = new Set(evRules.permanent_locked_seats || []);
+
+  let snapshotSeats: ReturnType<typeof extractRealSeatsFromHallMap> | null = null;
+  let snapshotJson = String(ev.hall_map_snapshot_json || '');
+  const resolvedHallMapId = b.hall_map_id ? Number(b.hall_map_id) : ev.hall_map_id || null;
+  if (isSeated) {
+    if (snapshotJson && (!b.hall_map_id || Number(b.hall_map_id) === Number(ev.hall_map_id))) {
+      try {
+        const parsed = JSON.parse(snapshotJson);
+        if (Array.isArray(parsed?.seats) && parsed.seats.length > 0) {
+          snapshotSeats = parsed.seats;
+        }
+      } catch {
+        snapshotSeats = null;
+      }
+    }
+    if (!snapshotSeats && resolvedHallMapId) {
+      const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(resolvedHallMapId) as Record<string, any> | undefined;
+      if (hm) {
+        snapshotSeats = extractRealSeatsFromHallMap(hm);
+        snapshotJson = JSON.stringify({
+          hall_map_id: hm.id,
+          hall_map_name: hm.name,
+          hall_map_version: hm.version,
+          stage_label: hm.stage_label,
+          canvas_width: hm.canvas_width,
+          canvas_height: hm.canvas_height,
+          sections: JSON.parse(hm.sections_json || '[]'),
+          rows: JSON.parse(hm.rows_json || '[]'),
+          aisles: JSON.parse(hm.aisles_json || '[]'),
+          seats: snapshotSeats,
+        });
+      }
+    }
   }
-  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'session_created', 'session', Number(info.lastInsertRowid), { eventId, title }, req.ip);
-  res.json({ ok: true, id: Number(info.lastInsertRowid) });
+
+  const initialCap = isSeated
+    ? snapshotSeats
+      ? snapshotSeats.filter((s) => !s.disabled && s.is_active !== false && !permLockedSet.has(s.seat_code)).length
+      : 60
+    : Math.max(1, Number(capacity || 100));
+
+  const ctrl = normalizeSessionControls(b);
+
+  const tx = db.transaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO event_sessions (
+          event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
+          sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent,
+          sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, allow_late_rep_sale,
+          access_status, rep_access_enabled, online_sale_status, timer_enabled, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        eventId,
+        String(title || `سانس ${jalali_date || toJalaliDate(new Date())} ساعت ${start_time || '۲۰:۳۰'}`).trim(),
+        session_date || new Date().toISOString().slice(0, 10),
+        jalali_date || toJalaliDate(new Date()),
+        start_time || '۲۰:۳۰',
+        end_time || '',
+        initialCap,
+        Number(price_toman || evRules.base_price_toman || 400000),
+        isSeated ? 'seated' : 'capacity',
+        isSeated ? resolvedHallMapId : null,
+        isSeated ? snapshotJson : '',
+        Number(b.site_commission_percent ?? 5),
+        ctrl.sale_starts_at,
+        b.sale_ends_at || null,
+        String(b.badge_text || ''),
+        String(b.badge_color || 'violet'),
+        b.badge_text && b.badge_active !== false ? 1 : 0,
+        b.allow_late_rep_sale ? 1 : 0,
+        ctrl.access_status,
+        ctrl.rep_access_enabled,
+        ctrl.online_sale_status,
+        ctrl.timer_enabled,
+        ctrl.status
+      );
+    const sessionId = Number(info.lastInsertRowid);
+    if (isSeated) {
+      if (snapshotSeats && snapshotSeats.length > 0) {
+        instantiateSessionSeatsFromSnapshot(sessionId, snapshotSeats, undefined, [], evRules);
+        const minSeat = db
+          .prepare(`SELECT MIN(price_toman) as p FROM hall_seats WHERE session_id = ? AND status NOT IN ('blocked', 'permanent_locked')`)
+          .get(sessionId) as { p: number | null };
+        if (minSeat?.p != null) {
+          db.prepare('UPDATE event_sessions SET price_toman = ? WHERE id = ?').run(minSeat.p, sessionId);
+        }
+      } else {
+        generateSeatsForSession(sessionId, Number(price_toman || evRules.base_price_toman || 400000), 6, 10);
+      }
+    }
+    return sessionId;
+  });
+
+  const newSessionId = tx.immediate();
+  syncEventArchiveStates(eventId);
+  const createdSession = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(newSessionId) as any;
+  writeAuditLog(
+    req.authUser!.id,
+    req.authUser!.full_name,
+    'session_created',
+    'session',
+    newSessionId,
+    { eventId, title, access_status: ctrl.access_status, rep_access_enabled: ctrl.rep_access_enabled, online_sale_status: ctrl.online_sale_status },
+    req.ip
+  );
+  res.json({
+    ok: true,
+    id: newSessionId,
+    session: createdSession ? { ...createdSession, availability: evaluateSessionAvailability(createdSession, req.authUser) } : null,
+  });
 });
 
 app.post('/api/admin/categories', requireSuperAdmin, (req, res) => {
@@ -1754,7 +3049,7 @@ app.post('/api/admin/orders/:id/refund', requireSuperAdmin, (req, res) => {
       db.prepare(`UPDATE tickets SET status = ? WHERE order_id = ?`).run(actionType, orderId);
 
       // Release seats back to available
-      db.prepare(`UPDATE hall_seats SET status = 'available', held_by_session = NULL, held_until = NULL, order_id = NULL WHERE order_id = ?`).run(orderId);
+      db.prepare(`UPDATE hall_seats SET status = 'available', order_id = NULL WHERE order_id = ?`).run(orderId);
 
       // Decrement sold_count if order was paid
       if (order.status === 'paid' || order.status === 'completed') {
@@ -2385,6 +3680,11 @@ app.get('/uploads/:filename', (req, res) => {
     return;
   }
   res.sendFile(resolved);
+});
+
+// Unknown /api/* routes return JSON 404 instead of SPA HTML fallback
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'مسیر API یافت نشد.' });
 });
 
 // Start Express + Vite dev middleware (or static dist in prod)

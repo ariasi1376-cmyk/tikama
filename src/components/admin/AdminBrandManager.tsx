@@ -104,15 +104,15 @@ export const AdminBrandManager: React.FC<AdminBrandManagerProps> = ({ brand, onB
       )}
 
       {/* Live Multi-Context Preview */}
-      <div className="p-5 rounded-2xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 space-y-4">
+      <div className="p-5 rounded-2xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 space-y-4">
         <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">پیش‌نمایش زنده پیش از ذخیره در ۵ بستر</div>
         <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
           {[
-            { title: 'هدر دسکتاپ', logo: activeHeaderLogo, bg: '#090B14', text: '#F8FAFC' },
-            { title: 'هدر موبایل', logo: activeHeaderLogo, bg: '#121524', text: '#F8FAFC' },
-            { title: 'پنل مدیریت', logo: form.logo_admin || form.logo_main, bg: '#0F172A', text: '#F8FAFC' },
-            { title: 'پنل نمایندگان', logo: form.logo_rep || form.logo_main, bg: '#111827', text: '#F8FAFC' },
-            { title: 'بلیت دیجیتال', logo: activeTicketLogo, bg: '#FFFFFF', text: '#0F172A' },
+            { title: 'هدر دسکتاپ', logo: activeHeaderLogo, bg: '#090B10', text: '#F4F6FA' },
+            { title: 'هدر موبایل', logo: activeHeaderLogo, bg: '#121620', text: '#F4F6FA' },
+            { title: 'پنل مدیریت', logo: form.logo_admin || form.logo_main, bg: '#121620', text: '#F4F6FA' },
+            { title: 'پنل نمایندگان', logo: form.logo_rep || form.logo_main, bg: '#161B28', text: '#F4F6FA' },
+            { title: 'بلیت دیجیتال', logo: activeTicketLogo, bg: '#FFFFFF', text: '#0E1320' },
           ].map((box) => (
             <div
               key={box.title}

@@ -27,6 +27,7 @@ interface Props {
   time?: string;
   showTime?: boolean;
   clearable?: boolean;
+  optional?: boolean;
   placeholder?: string;
   onChange: (val: JalaliDateTimeValue) => void;
   onClear?: () => void;
@@ -39,6 +40,7 @@ export const JalaliDateTimePicker: React.FC<Props> = ({
   time = '20:00',
   showTime = true,
   clearable = false,
+  optional = false,
   placeholder = 'انتخاب تاریخ و ساعت شمسی',
   onChange,
   onClear,
@@ -110,11 +112,15 @@ export const JalaliDateTimePicker: React.FC<Props> = ({
           </span>
           <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
         </button>
-        {clearable && gregorianDate && onClear && (
+        {(clearable || optional) && gregorianDate && (
           <button
             type="button"
             onClick={() => {
-              onClear();
+              if (onClear) {
+                onClear();
+              } else {
+                onChange({ gregorianDate: '', jalaliDate: '', time: '', utcIso: '' });
+              }
               setOpen(false);
             }}
             title="پاک کردن تاریخ"

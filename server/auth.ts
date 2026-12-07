@@ -2,11 +2,39 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from './db.ts';
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function getOrCreateRuntimeSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  try {
+    const row = db.prepare(`SELECT value FROM system_config WHERE key = 'internal_hmac_secret'`).get() as
+      | { value: string }
+      | undefined;
+    if (row?.value && row.value.length >= 32) {
+      return row.value;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    db.prepare(`INSERT OR IGNORE INTO system_config (key, value) VALUES ('internal_hmac_secret', ?)`).run(generated);
+    const saved = db.prepare(`SELECT value FROM system_config WHERE key = 'internal_hmac_secret'`).get() as
+      | { value: string }
+      | undefined;
+    return saved?.value || generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+let cachedSecret = '';
+function getSecret(): string {
+  if (!cachedSecret) cachedSecret = getOrCreateRuntimeSecret();
+  return cachedSecret;
+}
 
 export interface AuthUser {
   id: number;
   full_name: string;
+  first_name?: string;
+  last_name?: string;
   username: string | null;
   mobile: string;
   email: string | null;
@@ -16,6 +44,159 @@ export interface AuthUser {
   rep_code?: string | null;
   permissions: string[];
   allowed_event_ids: number[];
+}
+
+export function normalizeDigitsToAscii(input: string): string {
+  return String(input || '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+export function normalizeIranMobile(input: string): string {
+  const digits = normalizeDigitsToAscii(input).replace(/[\s\-()]/g, '');
+  let normalized = digits;
+  if (normalized.startsWith('+98')) normalized = '0' + normalized.slice(3);
+  else if (normalized.startsWith('0098')) normalized = '0' + normalized.slice(4);
+  else if (normalized.startsWith('98') && normalized.length === 12) normalized = '0' + normalized.slice(2);
+  else if (normalized.startsWith('9') && normalized.length === 10) normalized = '0' + normalized;
+  return /^09\d{9}$/.test(normalized) ? normalized : '';
+}
+
+export function signPaymentReceipt(authority: string, orderId: number, amountToman: number, bankState: string): string {
+  return crypto
+    .createHmac('sha256', getSecret())
+    .update(`PAY:${authority}:${orderId}:${amountToman}:${bankState}`)
+    .digest('hex');
+}
+
+export function verifyPaymentReceipt(
+  authority: string,
+  orderId: number,
+  amountToman: number,
+  bankState: string,
+  signature: string
+): boolean {
+  if (!signature) return false;
+  const expected = signPaymentReceipt(authority, orderId, amountToman, bankState);
+  const sigBuf = Buffer.from(signature);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length) return false;
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+/**
+ * Generates an independent per-seat reservation code (e.g. RSV-A4F9C2-418)
+ */
+export function generateUniqueReservationCode(): string {
+  return `RSV-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${crypto.randomInt(100, 999)}`;
+}
+
+/**
+ * Generates an opaque, cryptographically signed QR token bound strictly to the shared 8-digit ticket number
+ * (contains ZERO reservation_code, ZERO order_number, and ZERO buyer PII).
+ * Seat nonce guarantees unique qr_token per seat row while every seat shares the same 8-digit ticket number.
+ */
+export function generateTicketNumberQrToken(ticketNumber: string, eventId: number, sessionId: number): string {
+  const clean = normalizeDigitsToAscii(ticketNumber).trim();
+  const nonce = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const sig = crypto
+    .createHmac('sha256', getSecret())
+    .update(`TKM8:${clean}:${eventId}:${sessionId}:${nonce}`)
+    .digest('hex')
+    .slice(0, 16)
+    .toUpperCase();
+  return `TKM8.${clean}.${nonce}.${sig}`;
+}
+
+/**
+ * Extracts an 8-digit ticket number from either a scanned TKM8 QR token or manual numeric input.
+ */
+export function parseTicketNumberInput(rawInput: string): {
+  ticketNumber: string;
+  isQrToken: boolean;
+  rawNormalized: string;
+} {
+  const trimmed = normalizeDigitsToAscii(String(rawInput || '').trim());
+  const upper = trimmed.toUpperCase();
+  if (upper.startsWith('TKM8.')) {
+    const parts = upper.split('.');
+    if (parts.length === 4 && /^\d{8}$/.test(parts[1])) {
+      return { ticketNumber: parts[1], isQrToken: true, rawNormalized: upper };
+    }
+  }
+  const digitsOnly = trimmed.replace(/[\s\-]/g, '');
+  if (/^\d{8}$/.test(digitsOnly)) {
+    return { ticketNumber: digitsOnly, isQrToken: false, rawNormalized: digitsOnly };
+  }
+  return { ticketNumber: '', isQrToken: upper.startsWith('TKM2.') || upper.startsWith('TIKAMA:'), rawNormalized: trimmed };
+}
+
+/**
+ * Generates an opaque, cryptographically signed QR token containing ZERO buyer PII (legacy fallback).
+ */
+export function generateSecureQrToken(ticketCode: string, eventId: number, sessionId: number): string {
+  if (/^\d{8}$/.test(normalizeDigitsToAscii(ticketCode).trim())) {
+    return generateTicketNumberQrToken(ticketCode, eventId, sessionId);
+  }
+  const nonce = crypto.randomBytes(8).toString('hex').toUpperCase();
+  const sig = crypto
+    .createHmac('sha256', getSecret())
+    .update(`TKM2:${ticketCode}:${eventId}:${sessionId}:${nonce}`)
+    .digest('hex')
+    .slice(0, 16)
+    .toUpperCase();
+  return `TKM2.${nonce}.${sig}`;
+}
+
+/**
+ * Verifies the cryptographic integrity of a QR token against the DB ticket record.
+ * Supports new TKM8 (shared 8-digit ticket number) tokens AND preserves full backward compatibility
+ * for legacy TKM2 and TIKAMA: tokens.
+ */
+export function verifyQrTokenIntegrity(
+  qrToken: string,
+  ticketCode: string,
+  eventId: number,
+  sessionId: number,
+  sharedTicketNumber?: string | null
+): boolean {
+  const token = String(qrToken || '').trim();
+  if (!token) return false;
+  if (token.startsWith('TKM8.')) {
+    const parts = token.split('.');
+    if (parts.length !== 4) return false;
+    const [, num, nonce, sig] = parts;
+    if (!/^\d{8}$/.test(num) || !nonce || !sig) return false;
+    if (sharedTicketNumber && num !== String(sharedTicketNumber).trim()) return false;
+    const expected = crypto
+      .createHmac('sha256', getSecret())
+      .update(`TKM8:${num}:${eventId}:${sessionId}:${nonce}`)
+      .digest('hex')
+      .slice(0, 16)
+      .toUpperCase();
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length) return false;
+    return crypto.timingSafeEqual(sigBuf, expBuf);
+  }
+  if (token.startsWith('TKM2.')) {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const [, nonce, sig] = parts;
+    if (!nonce || !sig) return false;
+    const expected = crypto
+      .createHmac('sha256', getSecret())
+      .update(`TKM2:${ticketCode}:${eventId}:${sessionId}:${nonce}`)
+      .digest('hex')
+      .slice(0, 16)
+      .toUpperCase();
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length) return false;
+    return crypto.timingSafeEqual(sigBuf, expBuf);
+  }
+  // Legacy compatibility for pre-Phase-4 tickets stored in DB
+  return token.startsWith('TIKAMA:') && token.includes(ticketCode);
 }
 
 declare global {
@@ -50,14 +231,14 @@ export function createSessionToken(userId: number, role: string): string {
       nonce: crypto.randomBytes(8).toString('hex'),
     })
   ).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', getSecret()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
 export function verifySessionToken(token: string): { uid: number; role: string } | null {
   if (!token || !token.includes('.')) return null;
   const [payload, sig] = token.split('.');
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const expectedSig = crypto.createHmac('sha256', getSecret()).update(payload).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
@@ -72,9 +253,12 @@ export function verifySessionToken(token: string): { uid: number; role: string }
 
 export function loadAuthUser(userId: number): AuthUser | null {
   const row = db
-    .prepare('SELECT id, full_name, username, mobile, email, role, is_active FROM users WHERE id = ?')
+    .prepare('SELECT id, full_name, first_name, last_name, username, mobile, email, role, is_active FROM users WHERE id = ?')
     .get(userId) as Omit<AuthUser, 'permissions' | 'allowed_event_ids'> | undefined;
   if (!row || !row.is_active) return null;
+  const parts = String(row.full_name || '').trim().split(/\s+/);
+  if (!row.first_name && parts.length > 0) row.first_name = parts[0];
+  if (!row.last_name && parts.length > 1) row.last_name = parts.slice(1).join(' ');
 
   let permissions: string[] = [];
   let allowedEventIds: number[] = [];
@@ -214,22 +398,36 @@ export function validateSafeExternalUrl(rawUrl: string): { valid: boolean; reaso
   }
 }
 
+export type SellerPanelSection = 'issue' | 'tickets' | 'online_report' | 'check_in';
+
+export function hasSellerSectionAccess(user: AuthUser | null | undefined, section: SellerPanelSection): boolean {
+  if (!user) return false;
+  if (user.role === 'super_admin') return true;
+  if (user.role !== 'sales_rep' || !user.rep_id) return false;
+  const perms = user.permissions || [];
+  if (section === 'issue') {
+    return perms.some((p) => ['rep_issue_ticket', 'issue_ticket', 'issue_guest_ticket', 'sell_ticket'].includes(p));
+  }
+  if (section === 'tickets') {
+    return perms.some((p) => ['rep_view_tickets', 'view_own_orders'].includes(p));
+  }
+  if (section === 'online_report') {
+    return perms.some((p) => ['rep_view_online_report', 'view_sales', 'view_financial_reports'].includes(p));
+  }
+  if (section === 'check_in') {
+    return perms.some((p) => ['rep_check_in', 'scan_tickets', 'check_in_tickets'].includes(p));
+  }
+  return false;
+}
+
 export const ALL_REP_PERMISSIONS: { key: string; label: string; group: string }[] = [
-  { key: 'view_all_events', label: 'مشاهده تمام رویدادها', group: 'رویدادها' },
-  { key: 'view_selected_events', label: 'مشاهده رویدادهای منتخب', group: 'رویدادها' },
-  { key: 'view_prices', label: 'مشاهده قیمت‌ها', group: 'رویدادها' },
-  { key: 'view_capacity', label: 'مشاهده ظرفیت سالن‌ها', group: 'رویدادها' },
-  { key: 'create_order', label: 'ثبت سفارش جدید', group: 'فروش و بلیت' },
-  { key: 'sell_ticket', label: 'فروش بلیت حضوری / نمایندگی', group: 'فروش و بلیت' },
-  { key: 'issue_ticket', label: 'صدور بلیت دیجیتال', group: 'فروش و بلیت' },
-  { key: 'issue_guest_ticket', label: 'صدور بلیت مهمان', group: 'فروش و بلیت' },
-  { key: 'lock_seats', label: 'قفل موقت صندلی بدون بلیت', group: 'فروش و بلیت' },
-  { key: 'cancel_order', label: 'لغو سفارش', group: 'فروش و بلیت' },
-  { key: 'view_own_orders', label: 'مشاهده سفارش‌های خود', group: 'گزارش و سفارش' },
-  { key: 'view_other_orders', label: 'مشاهده سفارش سایر نمایندگان', group: 'گزارش و سفارش' },
-  { key: 'view_sales', label: 'مشاهده آمار فروش', group: 'مالی و پورسانت' },
-  { key: 'view_commissions', label: 'مشاهده پورسانت', group: 'مالی و پورسانت' },
-  { key: 'view_financial_reports', label: 'مشاهده گزارش مالی', group: 'مالی و پورسانت' },
-  { key: 'manage_customers', label: 'مدیریت مشتریان', group: 'مشتریان' },
-  { key: 'view_customer_contacts', label: 'مشاهده شماره تماس مشتریان', group: 'مشتریان' },
+  { key: 'view_all_events', label: 'مشاهده تمام رویدادها', group: 'دسترسی رویدادها' },
+  { key: 'view_selected_events', label: 'مشاهده رویدادهای منتخب', group: 'دسترسی رویدادها' },
+  { key: 'rep_issue_ticket', label: 'صدور بلیت (پنل نماینده)', group: 'بخش‌های پنل نماینده' },
+  { key: 'rep_view_tickets', label: 'بلیت‌های صادرشده و حذف بلیت', group: 'بخش‌های پنل نماینده' },
+  { key: 'rep_view_online_report', label: 'گزارش فروش اینترنتی و کارمزد سایت', group: 'بخش‌های پنل نماینده' },
+  { key: 'rep_check_in', label: 'چک بلیت و اسکن QR با دوربین', group: 'بخش‌های پنل نماینده' },
+  { key: 'create_order', label: 'ثبت سفارش در سیستم', group: 'فروش و عملیات' },
+  { key: 'view_prices', label: 'مشاهده قیمت بلیت‌ها', group: 'فروش و عملیات' },
+  { key: 'view_capacity', label: 'مشاهده ظرفیت سالن‌ها', group: 'فروش و عملیات' },
 ];

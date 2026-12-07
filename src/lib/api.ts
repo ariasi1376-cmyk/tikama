@@ -1,4 +1,4 @@
-import type { BrandSettings } from '../types/tikama';
+import type { AuthUser, BrandSettings, SellerPanelSection } from '../types/tikama';
 
 // Hold Bearer token strictly in JavaScript memory (never localStorage/sessionStorage)
 let inMemoryToken: string | null = null;
@@ -29,9 +29,123 @@ export async function apiRequest<T = any>(
 
   if (!res.ok) {
     const message = typeof data === 'object' && data && 'error' in data ? String((data as any).error) : 'خطا در ارتباط با سرور';
-    throw new Error(message);
+    const err: any = new Error(message);
+    err.status = res.status;
+    if (typeof data === 'object' && data) {
+      err.data = data;
+    }
+    throw err;
   }
   return data as T;
+}
+
+export function sanitizeHttpUrl(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  let candidate = s;
+  if (/^(neshan\.org|nshn\.ir|maps\.neshan\.org)\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+export function extractCoordsFromNeshanUrl(rawUrl: string): { lat: number; lng: number } | null {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  const atMatch = s.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
+  if (atMatch) {
+    const lat = Number(atMatch[1]);
+    const lng = Number(atMatch[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+    }
+  }
+  try {
+    const u = new URL(sanitizeHttpUrl(s));
+    const lat = Number(u.searchParams.get('lat'));
+    const lng = Number(u.searchParams.get('lng') || u.searchParams.get('lon'));
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function resolveSafeNeshanUrl(input: {
+  neshan_resolved_url?: unknown;
+  neshan_url?: unknown;
+  neshan_code?: unknown;
+  geo_lat?: unknown;
+  geo_lng?: unknown;
+}): string {
+  const preResolved = sanitizeHttpUrl(input.neshan_resolved_url);
+  if (preResolved) return preResolved;
+  const direct = sanitizeHttpUrl(input.neshan_url);
+  if (direct) return direct;
+  const rawCode = String(input.neshan_code || '').trim();
+  if (rawCode) {
+    const asUrl = sanitizeHttpUrl(rawCode);
+    if (asUrl) return asUrl;
+    if (/^[a-zA-Z0-9_-]{3,40}$/.test(rawCode)) {
+      return `https://nshn.ir/${encodeURIComponent(rawCode)}`;
+    }
+    return `https://neshan.org/maps/search?term=${encodeURIComponent(rawCode)}`;
+  }
+  const latRaw = input.geo_lat;
+  const lngRaw = input.geo_lng;
+  if (latRaw !== null && latRaw !== undefined && latRaw !== '' && lngRaw !== null && lngRaw !== undefined && lngRaw !== '') {
+    const lat = Number(latRaw);
+    const lng = Number(lngRaw);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return `https://neshan.org/maps/@${lat.toFixed(6)},${lng.toFixed(6)},16z`;
+    }
+  }
+  return '';
+}
+
+export async function downloadAuthPdf(
+  url: string,
+  filename: string,
+  options: { method?: 'GET' | 'POST'; body?: unknown } = {}
+): Promise<void> {
+  const headers = new Headers();
+  if (inMemoryToken) {
+    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
+  const method = options.method || (options.body ? 'POST' : 'GET');
+  let body: BodyInit | undefined;
+  if (options.body !== undefined) {
+    headers.set('Content-Type', 'application/json');
+    body = JSON.stringify(options.body);
+  }
+
+  const res = await fetch(url, { method, headers, body });
+  if (!res.ok) {
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      const errData = await res.json();
+      throw new Error(errData?.error || 'خطا در دانلود فایل PDF بلیت');
+    }
+    throw new Error('خطا در دانلود فایل PDF بلیت');
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
 }
 
 export function formatToman(amount: number | null | undefined): string {
@@ -41,6 +155,11 @@ export function formatToman(amount: number | null | undefined): string {
 
 export function formatNumberFa(num: number | null | undefined): string {
   return Math.round(Number(num || 0)).toLocaleString('fa-IR');
+}
+
+export function toPersianDigits(val: string | number | null | undefined): string {
+  const map = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+  return String(val ?? '').replace(/\d/g, (d) => map[Number(d)]);
 }
 
 export function formatJalaliFromIso(iso: string | null | undefined): string {
@@ -116,4 +235,29 @@ export function applyBrandIdentityToDocument(brand: BrandSettings) {
     }
     link.href = brandAssetUrl(brand.favicon, brand.asset_version);
   }
+}
+
+export function hasSellerSectionAccess(user: AuthUser | null | undefined, section: SellerPanelSection): boolean {
+  if (!user) return false;
+  if (user.role === 'super_admin') return true;
+  if (user.role !== 'sales_rep' || !user.rep_id) return false;
+  const perms = user.permissions || [];
+  if (section === 'issue') {
+    return perms.some((p) => ['rep_issue_ticket', 'issue_ticket', 'issue_guest_ticket', 'sell_ticket'].includes(p));
+  }
+  if (section === 'tickets') {
+    return perms.some((p) => ['rep_view_tickets', 'view_own_orders'].includes(p));
+  }
+  if (section === 'online_report') {
+    return perms.some((p) => ['rep_view_online_report', 'view_sales', 'view_financial_reports'].includes(p));
+  }
+  if (section === 'check_in') {
+    return perms.some((p) => ['rep_check_in', 'scan_tickets', 'check_in_tickets'].includes(p));
+  }
+  return false;
+}
+
+export function getRepAllowedSections(user: AuthUser | null | undefined): SellerPanelSection[] {
+  const sections: SellerPanelSection[] = ['issue', 'tickets', 'online_report', 'check_in'];
+  return sections.filter((sec) => hasSellerSectionAccess(user, sec));
 }

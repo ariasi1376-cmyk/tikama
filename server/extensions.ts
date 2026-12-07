@@ -4,17 +4,43 @@ import type { Request } from 'express';
 import multer from 'multer';
 import path from 'path';
 import QRCode from 'qrcode';
-import { type AuthUser, requireAuth, requireSuperAdmin } from './auth.ts';
+import {
+  type AuthUser,
+  generateSecureQrToken,
+  generateTicketNumberQrToken,
+  hasSellerSectionAccess,
+  normalizeDigitsToAscii,
+  normalizeIranMobile,
+  requireAuth,
+  requireSuperAdmin,
+  type SellerPanelSection,
+} from './auth.ts';
 import {
   buildSeatsFromHallMapLayout,
+  buildVenueSnapshot,
   db,
+  type EventPricingRules,
+  extractCoordsFromNeshanUrl,
+  extractRealSeatsFromHallMap,
   generateSeatsForSession,
+  generateUnique8DigitTicketNumber,
+  getEventPricingRules,
   getSystemSettingsMap,
   type HallMapSectionSpec,
   instantiateSessionSeatsFromSnapshot,
+  normalizeCoordinate,
+  normalizeSessionControls,
+  purgeConfirmedDemoData,
+  resolveSafeNeshanUrl,
+  sanitizeHttpUrl,
+  syncFutureSessionPricesForEvent,
+  syncPermanentSeatLocksForEvent,
   toJalaliDate,
   writeAuditLog,
 } from './db.ts';
+import { formatJalaliSessionDate } from './jalali.ts';
+import { buildTicketsPdfBuffer, getEffectiveTicketTemplate, type PdfTicketPayload } from './pdfTicket.ts';
+import { sanitizeRichHtml, sanitizeTextAppearanceStyle, stripHtmlToPlainText } from './htmlSanitizer.ts';
 
 // Helper: parse session date + HH:mm in Asia/Tehran (+03:30) to epoch ms
 export function parseTehranDateTimeMs(dateYmd: string, timeHHmm: string): number | null {
@@ -29,51 +55,159 @@ export function parseTehranDateTimeMs(dateYmd: string, timeHHmm: string): number
   return Number.isNaN(parsed.getTime()) ? null : parsed.getTime();
 }
 
-// Release expired temporary seat holds AND expired rep seat locks atomically
-export function syncExpiredHoldsAndLocks() {
-  db.prepare(`
-    UPDATE hall_seats
-    SET status = 'available', held_by_session = NULL, held_until = NULL
-    WHERE status = 'held' AND held_until IS NOT NULL AND held_until < datetime('now')
-  `).run();
-
-  const expiredLocks = db
-    .prepare(`SELECT id, session_id, seat_id, seat_code FROM seat_locks WHERE status = 'active' AND expires_at < datetime('now')`)
-    .all() as { id: number; session_id: number; seat_id: number; seat_code: string }[];
-
-  if (expiredLocks.length > 0) {
-    const expireTx = db.transaction(() => {
-      const updLock = db.prepare(`UPDATE seat_locks SET status = 'expired' WHERE id = ?`);
-      const updSeat = db.prepare(`
-        UPDATE hall_seats
-        SET status = 'available', lock_id = NULL, issued_by_rep_id = NULL
-        WHERE id = ? AND status = 'locked' AND lock_id = ?
-      `);
-      const logHist = db.prepare(`
-        INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, note)
-        VALUES (?, ?, ?, 'locked', 'available', 'انقضای خودکار قفل صندلی')
-      `);
-      for (const lk of expiredLocks) {
-        updLock.run(lk.id);
-        updSeat.run(lk.seat_id, lk.id);
-        logHist.run(lk.session_id, lk.seat_id, lk.seat_code);
+export function computeSessionEndMs(
+  session: { session_date: string; start_time: string; end_time?: string | null },
+  durationMinutes = 120
+): number | null {
+  const startMs = parseTehranDateTimeMs(session.session_date, session.start_time);
+  if (session.end_time && String(session.end_time).trim()) {
+    const endMs = parseTehranDateTimeMs(session.session_date, String(session.end_time).trim());
+    if (endMs !== null) {
+      if (startMs !== null && endMs <= startMs) {
+        return endMs + 24 * 60 * 60 * 1000;
       }
-    });
-    expireTx();
+      return endMs;
+    }
   }
+  if (startMs !== null) {
+    return startMs + Math.max(30, Number(durationMinutes || 120)) * 60 * 1000;
+  }
+  return null;
+}
+
+/**
+ * Authoritative server-side synchronization of event archive state from real session schedules.
+ * - archive_override = 'archived' -> always archived (manual Super Admin lock)
+ * - archive_override = 'active'   -> always active (manual Super Admin override)
+ * - archive_override = 'auto'     -> archived ONLY when ALL non-cancelled sessions have ended
+ *   (if any upcoming session exists, the event MUST remain active and NOT enter archive early).
+ */
+export function syncEventArchiveStates(targetEventId?: number) {
+  const nowMs = Date.now();
+  const events = (
+    targetEventId
+      ? db
+          .prepare(
+            `SELECT id, sale_status, is_archived, COALESCE(archive_override, 'auto') as archive_override,
+                    archived_at, end_date, duration_minutes
+             FROM events WHERE id = ?`
+          )
+          .all(targetEventId)
+      : db
+          .prepare(
+            `SELECT id, sale_status, is_archived, COALESCE(archive_override, 'auto') as archive_override,
+                    archived_at, end_date, duration_minutes
+             FROM events WHERE sale_status != 'draft'`
+          )
+          .all()
+  ) as {
+    id: number;
+    sale_status: string;
+    is_archived: number;
+    archive_override: string;
+    archived_at: string | null;
+    end_date: string | null;
+    duration_minutes: number | null;
+  }[];
+
+  if (events.length === 0) return;
+
+  const sessionsStmt = db.prepare(
+    `SELECT id, session_date, start_time, end_time, jalali_date, status
+     FROM event_sessions
+     WHERE event_id = ?
+     ORDER BY session_date ASC, start_time ASC`
+  );
+  const updateStmt = db.prepare(
+    `UPDATE events SET is_archived = ?, archived_at = ?, sale_status = ? WHERE id = ?`
+  );
+
+  const syncTx = db.transaction(() => {
+    for (const ev of events) {
+      if (ev.sale_status === 'draft') continue;
+      const override = ev.archive_override === 'archived' || ev.archive_override === 'active' ? ev.archive_override : 'auto';
+      const sessions = sessionsStmt.all(ev.id) as {
+        id: number;
+        session_date: string;
+        start_time: string;
+        end_time: string | null;
+        jalali_date: string;
+        status: string;
+      }[];
+
+      const relevantSessions = sessions.filter((s) => s.status !== 'cancelled');
+      const evalSessions = relevantSessions.length > 0 ? relevantSessions : sessions;
+
+      let maxEndMs: number | null = null;
+      let hasFutureSession = false;
+
+      for (const s of evalSessions) {
+        const endMs = computeSessionEndMs(s, Number(ev.duration_minutes || 120));
+        if (endMs !== null) {
+          if (maxEndMs === null || endMs > maxEndMs) maxEndMs = endMs;
+          if (endMs > nowMs) hasFutureSession = true;
+        }
+      }
+
+      let shouldArchive = false;
+      let computedArchivedAt = ev.archived_at || '';
+
+      if (override === 'archived') {
+        shouldArchive = true;
+        if (!computedArchivedAt) {
+          computedArchivedAt = maxEndMs ? new Date(maxEndMs).toISOString() : new Date(nowMs).toISOString();
+        }
+      } else if (override === 'active') {
+        shouldArchive = false;
+        computedArchivedAt = '';
+      } else {
+        // Automatic calculation strictly from real session schedule
+        if (evalSessions.length > 0) {
+          shouldArchive = !hasFutureSession && maxEndMs !== null && maxEndMs <= nowMs;
+          computedArchivedAt = shouldArchive && maxEndMs ? new Date(maxEndMs).toISOString() : '';
+        } else {
+          // No sessions defined: only archive if explicitly ended or end_date has passed
+          const endOfDayMs = ev.end_date ? parseTehranDateTimeMs(ev.end_date, '23:59') : null;
+          shouldArchive = ev.sale_status === 'ended' || (endOfDayMs !== null && endOfDayMs < nowMs);
+          computedArchivedAt = shouldArchive
+            ? ev.archived_at || (endOfDayMs ? new Date(endOfDayMs).toISOString() : new Date(nowMs).toISOString())
+            : '';
+        }
+      }
+
+      const nextArchivedInt = shouldArchive ? 1 : 0;
+      let nextSaleStatus = ev.sale_status;
+      if (shouldArchive && (ev.sale_status === 'on_sale' || ev.sale_status === 'sold_out')) {
+        nextSaleStatus = 'ended';
+      } else if (!shouldArchive && ev.sale_status === 'ended') {
+        nextSaleStatus = 'on_sale';
+      }
+
+      if (
+        Number(ev.is_archived || 0) !== nextArchivedInt ||
+        String(ev.archived_at || '') !== computedArchivedAt ||
+        ev.sale_status !== nextSaleStatus
+      ) {
+        updateStmt.run(nextArchivedInt, computedArchivedAt, nextSaleStatus, ev.id);
+      }
+    }
+  });
+  syncTx();
 }
 
 export interface SessionAvailabilityInfo {
-  effective_status: 'on_sale' | 'scheduled' | 'sold_out' | 'sales_closed_cutoff' | 'sales_closed' | 'paused' | 'cancelled';
+  effective_status: 'on_sale' | 'scheduled' | 'sold_out' | 'sales_closed_cutoff' | 'sales_closed' | 'paused' | 'cancelled' | 'reps_only' | 'draft';
   can_buy: boolean;
   reason: string;
   remaining_capacity: number;
   seconds_until_sale: number;
   cutoff_at_iso: string | null;
   server_now_iso: string;
+  rep_allowed?: boolean;
+  online_allowed?: boolean;
 }
 
-// Single authoritative server-side evaluator for capacity, 20-min cutoff, and scheduled sales
+// Authoritative server-side evaluator strictly separating Access Status, Rep Access, and Online Sale Timing
 export function evaluateSessionAvailability(
   session: {
     id: number;
@@ -86,24 +220,38 @@ export function evaluateSessionAvailability(
     sale_starts_at?: string | null;
     sale_ends_at?: string | null;
     allow_late_rep_sale?: number;
+    access_status?: string;
+    rep_access_enabled?: number;
+    online_sale_status?: string;
+    timer_enabled?: number;
     status: string;
   },
-  caller?: AuthUser | null
+  caller?: AuthUser | null,
+  options?: { channel?: 'online' | 'rep' | 'admin' }
 ): SessionAvailabilityInfo {
-  syncExpiredHoldsAndLocks();
   const settings = getSystemSettingsMap();
   const cutoffMinutes = Math.max(0, Number(settings.cutoff_minutes ?? 20));
   const nowMs = Date.now();
   const serverNowIso = new Date(nowMs).toISOString();
 
-  // Calculate true remaining capacity from DB
+  // Calculate true remaining capacity directly from DB
   let remaining = 0;
   if ((session.sale_type || 'seated') === 'seated') {
-    const row = db
-      .prepare(`SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ? AND status = 'available'`)
-      .get(session.id) as { c: number };
-    const totalSeats = (db.prepare(`SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ?`).get(session.id) as { c: number }).c;
-    remaining = totalSeats > 0 ? row.c : Math.max(0, session.capacity - session.sold_count - (session.guest_count || 0));
+    const stats = db
+      .prepare(
+        `SELECT
+           COUNT(*) as total_seats,
+           SUM(CASE WHEN status = 'available' THEN 1 ELSE 0 END) as avail_seats
+         FROM hall_seats
+         WHERE session_id = ?`
+      )
+      .get(session.id) as {
+      total_seats: number;
+      avail_seats: number | null;
+    };
+    const totalSeats = Number(stats?.total_seats || 0);
+    const availSeats = Number(stats?.avail_seats || 0);
+    remaining = totalSeats > 0 ? availSeats : Math.max(0, session.capacity - session.sold_count - (session.guest_count || 0));
   } else {
     remaining = Math.max(0, session.capacity - session.sold_count - (session.guest_count || 0));
   }
@@ -112,68 +260,218 @@ export function evaluateSessionAvailability(
   const cutoffMs = startMs ? startMs - cutoffMinutes * 60 * 1000 : null;
   const cutoffAtIso = cutoffMs ? new Date(cutoffMs).toISOString() : null;
 
+  const accessStatus = String(session.access_status || 'public');
+  const repEnabled = session.rep_access_enabled !== undefined ? Boolean(Number(session.rep_access_enabled)) : true;
+  const onlineStatus = String(session.online_sale_status || 'active');
+  const saleStartMs = session.sale_starts_at ? new Date(session.sale_starts_at).getTime() : NaN;
+  const hasFutureSaleStart = !Number.isNaN(saleStartMs) && nowMs < saleStartMs;
+  const futureSeconds = hasFutureSaleStart ? Math.max(1, Math.ceil((saleStartMs - nowMs) / 1000)) : 0;
+
   if (session.status === 'cancelled') {
-    return { effective_status: 'cancelled', can_buy: false, reason: 'این سانس لغو شده است.', remaining_capacity: 0, seconds_until_sale: 0, cutoff_at_iso: cutoffAtIso, server_now_iso: serverNowIso };
-  }
-  if (session.status === 'paused') {
-    return { effective_status: 'paused', can_buy: false, reason: 'فروش این سانس موقتاً متوقف شده است.', remaining_capacity: remaining, seconds_until_sale: 0, cutoff_at_iso: cutoffAtIso, server_now_iso: serverNowIso };
+    return {
+      effective_status: 'cancelled',
+      can_buy: false,
+      reason: 'این سانس لغو شده است.',
+      remaining_capacity: 0,
+      seconds_until_sale: 0,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: false,
+      online_allowed: false,
+    };
   }
 
-  // Scheduled future sale start
-  if (session.sale_starts_at) {
-    const saleStartMs = new Date(session.sale_starts_at).getTime();
-    if (!Number.isNaN(saleStartMs) && nowMs < saleStartMs) {
+  const effectiveChannel =
+    options?.channel ||
+    (caller?.role === 'sales_rep' ? 'rep' : caller?.role === 'super_admin' ? 'admin' : 'online');
+
+  // Reopen/update sold_out flag cleanly without overriding paused/disabled/scheduled
+  if (remaining <= 0) {
+    if (onlineStatus === 'active' || session.status === 'on_sale') {
+      db.prepare(`UPDATE event_sessions SET status = 'sold_out', online_sale_status = CASE WHEN online_sale_status = 'active' THEN 'sold_out' ELSE online_sale_status END WHERE id = ?`).run(session.id);
+    }
+  } else if (onlineStatus === 'sold_out' || session.status === 'sold_out') {
+    db.prepare(`UPDATE event_sessions SET status = 'on_sale', online_sale_status = CASE WHEN online_sale_status = 'sold_out' THEN 'active' ELSE online_sale_status END WHERE id = ?`).run(session.id);
+  }
+
+  // --- SALES REPRESENTATIVE EVALUATION: strictly independent from online_sale_status & sale_starts_at countdown! ---
+  if (effectiveChannel === 'rep') {
+    const repPermitted =
+      accessStatus === 'reps_only' || ((accessStatus === 'public' || accessStatus === 'draft') && repEnabled);
+
+    if (!repPermitted) {
       return {
-        effective_status: 'scheduled',
+        effective_status: 'paused',
         can_buy: false,
-        reason: 'فروش این سانس هنوز آغاز نشده است.',
+        reason: 'دسترسی صدور بلیت برای نمایندگان در این سانس غیرفعال است.',
         remaining_capacity: remaining,
-        seconds_until_sale: Math.max(1, Math.ceil((saleStartMs - nowMs) / 1000)),
+        seconds_until_sale: futureSeconds,
         cutoff_at_iso: cutoffAtIso,
         server_now_iso: serverNowIso,
+        rep_allowed: false,
+        online_allowed: false,
       };
     }
+
+    if (cutoffMs && nowMs >= cutoffMs && !session.allow_late_rep_sale) {
+      return {
+        effective_status: 'sales_closed_cutoff',
+        can_buy: false,
+        reason: 'مهلت صدور بلیت برای این سانس به پایان رسیده است.',
+        remaining_capacity: remaining,
+        seconds_until_sale: futureSeconds,
+        cutoff_at_iso: cutoffAtIso,
+        server_now_iso: serverNowIso,
+        rep_allowed: false,
+        online_allowed: false,
+      };
+    }
+
+    if (remaining <= 0) {
+      return {
+        effective_status: 'sold_out',
+        can_buy: false,
+        reason: 'ظرفیت این سانس تکمیل شده است.',
+        remaining_capacity: 0,
+        seconds_until_sale: futureSeconds,
+        cutoff_at_iso: cutoffAtIso,
+        server_now_iso: serverNowIso,
+        rep_allowed: false,
+        online_allowed: false,
+      };
+    }
+
+    return {
+      effective_status: 'on_sale',
+      can_buy: true,
+      reason: '',
+      remaining_capacity: remaining,
+      seconds_until_sale: futureSeconds,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: true,
+      online_allowed: accessStatus === 'public' && onlineStatus === 'active' && !hasFutureSaleStart,
+    };
   }
 
-  // Explicit sale_ends_at check
+  // --- PUBLIC / ONLINE CUSTOMER EVALUATION ---
+  if (accessStatus === 'draft') {
+    return {
+      effective_status: 'draft',
+      can_buy: false,
+      reason: 'این سانس هنوز منتشر نشده است.',
+      remaining_capacity: remaining,
+      seconds_until_sale: 0,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: repEnabled,
+      online_allowed: false,
+    };
+  }
+
+  if (accessStatus === 'reps_only') {
+    return {
+      effective_status: 'reps_only',
+      can_buy: false,
+      reason: 'این سانس در حال حاضر اختصاصی نمایندگان فروش است.',
+      remaining_capacity: remaining,
+      seconds_until_sale: 0,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: true,
+      online_allowed: false,
+    };
+  }
+
+  if (onlineStatus === 'disabled') {
+    return {
+      effective_status: 'sales_closed',
+      can_buy: false,
+      reason: 'فروش اینترنتی این سانس غیرفعال است.',
+      remaining_capacity: remaining,
+      seconds_until_sale: 0,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: repEnabled,
+      online_allowed: false,
+    };
+  }
+
+  if (onlineStatus === 'paused' || (session.status === 'paused' && onlineStatus !== 'scheduled' && onlineStatus !== 'active')) {
+    return {
+      effective_status: 'paused',
+      can_buy: false,
+      reason: 'فروش اینترنتی این سانس موقتاً متوقف شده است.',
+      remaining_capacity: remaining,
+      seconds_until_sale: 0,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: repEnabled,
+      online_allowed: false,
+    };
+  }
+
+  // Scheduled future online sale start (countdown strictly enforced on server)
+  if (hasFutureSaleStart) {
+    return {
+      effective_status: 'scheduled',
+      can_buy: false,
+      reason: 'فروش اینترنتی این سانس هنوز آغاز نشده است.',
+      remaining_capacity: remaining,
+      seconds_until_sale: futureSeconds,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: repEnabled,
+      online_allowed: false,
+    };
+  }
+
+  if (onlineStatus === 'scheduled' && !session.sale_starts_at) {
+    return {
+      effective_status: 'scheduled',
+      can_buy: false,
+      reason: 'زمان شروع فروش اینترنتی این سانس به‌زودی اعلام می‌شود.',
+      remaining_capacity: remaining,
+      seconds_until_sale: 0,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: repEnabled,
+      online_allowed: false,
+    };
+  }
+
   if (session.sale_ends_at) {
     const saleEndMs = new Date(session.sale_ends_at).getTime();
     if (!Number.isNaN(saleEndMs) && nowMs >= saleEndMs) {
       return {
         effective_status: 'sales_closed',
         can_buy: false,
-        reason: 'مهلت خرید این سانس به پایان رسیده است.',
+        reason: 'مهلت خرید اینترنتی این سانس به پایان رسیده است.',
         remaining_capacity: remaining,
         seconds_until_sale: 0,
         cutoff_at_iso: cutoffAtIso,
         server_now_iso: serverNowIso,
+        rep_allowed: repEnabled,
+        online_allowed: false,
       };
     }
   }
 
-  // 20-minute automatic cutoff before session start
-  if (cutoffMs && nowMs >= cutoffMs) {
-    const exempt =
-      caller?.role === 'super_admin' ||
-      (caller?.role === 'sales_rep' && Boolean(session.allow_late_rep_sale));
-    if (!exempt) {
-      return {
-        effective_status: 'sales_closed_cutoff',
-        can_buy: false,
-        reason: 'مهلت خرید این سانس به پایان رسیده است.',
-        remaining_capacity: remaining,
-        seconds_until_sale: 0,
-        cutoff_at_iso: cutoffAtIso,
-        server_now_iso: serverNowIso,
-      };
-    }
+  if (cutoffMs && nowMs >= cutoffMs && effectiveChannel !== 'admin') {
+    return {
+      effective_status: 'sales_closed_cutoff',
+      can_buy: false,
+      reason: 'مهلت خرید اینترنتی این سانس به پایان رسیده است.',
+      remaining_capacity: remaining,
+      seconds_until_sale: 0,
+      cutoff_at_iso: cutoffAtIso,
+      server_now_iso: serverNowIso,
+      rep_allowed: repEnabled,
+      online_allowed: false,
+    };
   }
 
-  // Capacity check (auto sold_out)
   if (remaining <= 0) {
-    if (session.status === 'on_sale') {
-      db.prepare(`UPDATE event_sessions SET status = 'sold_out' WHERE id = ?`).run(session.id);
-    }
     return {
       effective_status: 'sold_out',
       can_buy: false,
@@ -182,12 +480,9 @@ export function evaluateSessionAvailability(
       seconds_until_sale: 0,
       cutoff_at_iso: cutoffAtIso,
       server_now_iso: serverNowIso,
+      rep_allowed: false,
+      online_allowed: false,
     };
-  }
-
-  // Reopen automatically if seats became available again
-  if (session.status === 'sold_out' && remaining > 0) {
-    db.prepare(`UPDATE event_sessions SET status = 'on_sale' WHERE id = ?`).run(session.id);
   }
 
   return {
@@ -198,24 +493,22 @@ export function evaluateSessionAvailability(
     seconds_until_sale: 0,
     cutoff_at_iso: cutoffAtIso,
     server_now_iso: serverNowIso,
+    rep_allowed: repEnabled,
+    online_allowed: true,
   };
 }
 
-// Enforce strict cross-rep privacy on guest seats & locked seats
+// Enforce strict cross-rep privacy on rep-issued seats and permanent admin locks
 export function sanitizeSeatsForCaller(sessionId: number, caller?: AuthUser | null) {
-  syncExpiredHoldsAndLocks();
   const rows = db
     .prepare(
       `SELECT hs.*,
               t.buyer_name as guest_buyer_name,
               t.ticket_code as guest_ticket_code,
-              sl.expires_at as lock_expires_at,
-              sl.note as lock_note,
               sr.rep_code as owner_rep_code,
               u.full_name as owner_rep_name
        FROM hall_seats hs
-       LEFT JOIN tickets t ON t.id = hs.guest_ticket_id
-       LEFT JOIN seat_locks sl ON sl.id = hs.lock_id AND sl.status = 'active'
+       LEFT JOIN tickets t ON t.id = hs.guest_ticket_id AND t.deleted_at IS NULL
        LEFT JOIN sales_representatives sr ON sr.id = hs.issued_by_rep_id
        LEFT JOIN users u ON u.id = sr.user_id
        WHERE hs.session_id = ?
@@ -229,6 +522,20 @@ export function sanitizeSeatsForCaller(sessionId: number, caller?: AuthUser | nu
   return rows.map((s) => {
     const isOwnerRep = Boolean(callerRepId && s.issued_by_rep_id === callerRepId);
 
+    // Super Admin permanent lock for this event — always strictly exposed as 'permanent_locked' (#09090B)
+    if (s.status === 'permanent_locked') {
+      return {
+        ...s,
+        status: 'permanent_locked',
+        display_status: 'permanent_locked',
+        is_permanent_locked: true,
+        permanent_lock_reason: s.permanent_lock_reason || 'قفل دائمی توسط مدیریت',
+        is_mine: false,
+        guest_buyer_name: undefined,
+        owner_rep_name: undefined,
+      };
+    }
+
     if (s.status === 'guest') {
       if (isSuperAdmin || isOwnerRep) {
         return {
@@ -237,49 +544,25 @@ export function sanitizeSeatsForCaller(sessionId: number, caller?: AuthUser | nu
           is_mine: isOwnerRep,
         };
       }
-      // Mask another rep's guest seat details completely while keeping seat unselectable
+      // Mask another rep's issued seat completely as sold (#EF4444) with zero PII
       return {
         id: s.id,
         session_id: s.session_id,
         section_name: s.section_name,
+        section_id: s.section_id,
+        row_id: s.row_id,
         row_label: s.row_label,
         seat_number: s.seat_number,
         seat_code: s.seat_code,
         price_toman: s.price_toman,
         pos_x: s.pos_x,
         pos_y: s.pos_y,
+        seat_size: s.seat_size,
+        rotation: s.rotation,
         section_color: s.section_color,
         status: 'sold',
         display_status: 'sold',
         is_mine: false,
-      };
-    }
-
-    if (s.status === 'locked') {
-      if (isSuperAdmin || isOwnerRep) {
-        return {
-          ...s,
-          display_status: 'locked',
-          is_mine: isOwnerRep,
-          can_unlock: true,
-        };
-      }
-      // Mask another rep's lock details completely while blocking purchase/unlock
-      return {
-        id: s.id,
-        session_id: s.session_id,
-        section_name: s.section_name,
-        row_label: s.row_label,
-        seat_number: s.seat_number,
-        seat_code: s.seat_code,
-        price_toman: s.price_toman,
-        pos_x: s.pos_x,
-        pos_y: s.pos_y,
-        section_color: s.section_color,
-        status: 'sold',
-        display_status: 'sold',
-        is_mine: false,
-        can_unlock: false,
       };
     }
 
@@ -308,11 +591,12 @@ export function createExtensionsRouter(upload: multer.Multer) {
         available: cfg.seat_color_available || '#10B981',
         sold: cfg.seat_color_sold || '#EF4444',
         guest: cfg.seat_color_guest || '#8B5CF6',
-        locked: cfg.seat_color_locked || '#F97316',
-        held: cfg.seat_color_held || '#EAB308',
+        permanent_locked: '#09090B',
       },
       cutoffMinutes: Number(cfg.cutoff_minutes ?? 20),
-      maxRepLockMinutes: Number(cfg.max_rep_lock_minutes ?? 120),
+      prePaymentWarningText:
+        cfg.pre_payment_warning_text ||
+        'بعد از پرداخت امکان کنسلی و جابجایی نیست.\n\n● قبل از پرداخت VPN را خاموش کنید.',
       bestsellersConfig: {
         enabled: cfg.bestsellers_enabled !== '0',
         title: cfg.bestsellers_title || 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)',
@@ -326,6 +610,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
   // Strict Online-Only Verified Bestsellers Ranking (excludes guest, box_office, rep offline, unpaid, refunded, locks)
   router.get('/api/bestsellers', (_req, res) => {
+    syncEventArchiveStates();
     const cfg = getSystemSettingsMap();
     const enabled = cfg.bestsellers_enabled !== '0';
     const limit = Math.min(10, Math.max(1, Number(cfg.bestsellers_limit || 10)));
@@ -351,6 +636,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
              AND o.is_guest = 0
              AND e.exclude_from_bestsellers = 0
              AND e.sale_status != 'draft'
+             AND COALESCE(e.is_archived, 0) = 0
            GROUP BY s.id
            HAVING online_tickets_sold > 0
            ORDER BY online_tickets_sold DESC
@@ -382,6 +668,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
            AND o.is_guest = 0
            AND e.exclude_from_bestsellers = 0
            AND e.sale_status != 'draft'
+           AND COALESCE(e.is_archived, 0) = 0
          GROUP BY e.id
          HAVING online_tickets_sold > 0
          ORDER BY online_tickets_sold DESC
@@ -404,7 +691,6 @@ export function createExtensionsRouter(upload: multer.Multer) {
   // =========================================================================
 
   router.get('/api/admin/dashboard-v2', requireSuperAdmin, (req, res) => {
-    syncExpiredHoldsAndLocks();
     const period = String(req.query.period || 'daily');
 
     const kpis = db
@@ -424,7 +710,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
       .get() as Record<string, number>;
 
     const guestTicketsCount = (
-      db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE is_guest = 1 AND status != 'cancelled'`).get() as { c: number }
+      db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE is_guest = 1 AND status != 'cancelled' AND deleted_at IS NULL`).get() as { c: number }
     ).c;
     const activeEvents = (db.prepare(`SELECT COUNT(*) as c FROM events WHERE sale_status = 'on_sale'`).get() as { c: number }).c;
     const activeSessions = (db.prepare(`SELECT COUNT(*) as c FROM event_sessions WHERE status = 'on_sale'`).get() as { c: number }).c;
@@ -482,87 +768,298 @@ export function createExtensionsRouter(upload: multer.Multer) {
   });
 
   // =========================================================================
-  // C. INDEPENDENT HALL MAPS MODULE (VISUAL SEAT MAP DESIGNER)
+  // C. INDEPENDENT VENUES & HALL MAPS MODULE (VISUAL SEAT MAP DESIGNER)
   // =========================================================================
 
-  router.get('/api/admin/hall-maps', requireSuperAdmin, (_req, res) => {
-    const maps = db.prepare(`SELECT * FROM hall_maps ORDER BY updated_at DESC, id DESC`).all();
-    res.json({ maps });
+  const enrichHallMapRow = (hm: Record<string, any>) => {
+    const usedByEvents = db
+      .prepare(
+        `SELECT e.id, e.title, e.sale_status, COALESCE(e.is_archived, 0) as is_archived,
+                (SELECT COUNT(*) FROM tickets t WHERE t.event_id = e.id AND t.deleted_at IS NULL) as issued_tickets_count
+         FROM events e
+         WHERE e.hall_map_id = ?
+            OR EXISTS (SELECT 1 FROM event_sessions s WHERE s.event_id = e.id AND s.hall_map_id = ?)
+         ORDER BY e.id DESC`
+      )
+      .all(hm.id, hm.id) as {
+      id: number;
+      title: string;
+      sale_status: string;
+      is_archived: number;
+      issued_tickets_count: number;
+    }[];
+    return {
+      ...hm,
+      neshan_resolved_url: resolveSafeNeshanUrl(hm),
+      usage_count: usedByEvents.length,
+      has_issued_tickets: usedByEvents.some((ev) => Number(ev.issued_tickets_count || 0) > 0),
+      used_by_events: usedByEvents,
+    };
+  };
+
+  router.get('/api/admin/hall-maps', requireSuperAdmin, (req, res) => {
+    const search = String(req.query.search || '').trim();
+    const activeOnly = req.query.activeOnly === '1' || req.query.activeOnly === 'true';
+    const includeInactive = req.query.includeInactive !== '0' && !activeOnly;
+
+    let sql = `SELECT * FROM hall_maps WHERE 1=1`;
+    const params: unknown[] = [];
+    if (!includeInactive) {
+      sql += ` AND COALESCE(is_active, 1) = 1`;
+    }
+    if (search) {
+      const q = `%${search}%`;
+      sql += ` AND (name LIKE ? OR venue_name LIKE ? OR city LIKE ? OR COALESCE(complex_name, '') LIKE ? OR COALESCE(province, '') LIKE ?)`;
+      params.push(q, q, q, q, q);
+    }
+    sql += ` ORDER BY updated_at DESC, id DESC`;
+    const rawMaps = db.prepare(sql).all(...params) as Record<string, any>[];
+    res.json({ maps: rawMaps.map(enrichHallMapRow) });
   });
+
+  router.get('/api/admin/hall-maps/:id', requireSuperAdmin, (req, res) => {
+    const row = db.prepare(`SELECT * FROM hall_maps WHERE id = ?`).get(Number(req.params.id)) as Record<string, any> | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'سالن و نقشه مورد نظر یافت نشد.' });
+      return;
+    }
+    res.json({ map: enrichHallMapRow(row) });
+  });
+
+  const extractVenueFieldsFromBody = (b: Record<string, any>, fallback?: Record<string, any>) => {
+    const cleanUrl = b.neshan_url !== undefined ? sanitizeHttpUrl(b.neshan_url) : sanitizeHttpUrl(fallback?.neshan_url);
+    if (b.neshan_url && String(b.neshan_url).trim() && !cleanUrl) {
+      throw Object.assign(new Error('لینک نشان باید یک آدرس اینترنتی معتبر (https://...) باشد.'), { statusCode: 400 });
+    }
+    let geoLat =
+      b.geo_lat !== undefined
+        ? normalizeCoordinate(b.geo_lat, -90, 90)
+        : normalizeCoordinate(fallback?.geo_lat, -90, 90);
+    let geoLng =
+      b.geo_lng !== undefined
+        ? normalizeCoordinate(b.geo_lng, -180, 180)
+        : normalizeCoordinate(fallback?.geo_lng, -180, 180);
+
+    if ((geoLat === null || geoLng === null) && cleanUrl) {
+      const extracted = extractCoordsFromNeshanUrl(cleanUrl);
+      if (extracted) {
+        geoLat = extracted.lat;
+        geoLng = extracted.lng;
+      }
+    }
+    if (geoLat === null || geoLng === null) {
+      geoLat = null;
+      geoLng = null;
+    }
+
+    return {
+      name: String(b.name ?? fallback?.name ?? '').trim(),
+      venue_name: String(b.venue_name ?? fallback?.venue_name ?? b.name ?? '').trim(),
+      complex_name: String(b.complex_name ?? fallback?.complex_name ?? '').trim(),
+      province: String(b.province ?? fallback?.province ?? '').trim(),
+      city: String(b.city ?? fallback?.city ?? 'تهران').trim(),
+      district: String(b.district ?? fallback?.district ?? '').trim(),
+      address: String(b.address ?? fallback?.address ?? '').trim(),
+      postal_code: String(b.postal_code ?? fallback?.postal_code ?? '').trim(),
+      phone: String(b.phone ?? fallback?.phone ?? '').trim(),
+      venue_description: String(b.venue_description ?? fallback?.venue_description ?? '').trim(),
+      neshan_code: String(b.neshan_code ?? fallback?.neshan_code ?? '').trim(),
+      neshan_url: cleanUrl,
+      geo_lat: geoLat,
+      geo_lng: geoLng,
+    };
+  };
 
   router.post('/api/admin/hall-maps', requireSuperAdmin, (req, res) => {
     const b = req.body || {};
-    if (!b.name) {
-      res.status(400).json({ error: 'نام نقشه سالن الزامی است.' });
+    if (!b.name || !String(b.name).trim()) {
+      res.status(400).json({ error: 'نام سالن / نقشه الزامی است.' });
       return;
     }
+
+    let venueFields: ReturnType<typeof extractVenueFieldsFromBody>;
+    try {
+      venueFields = extractVenueFieldsFromBody(b);
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({ error: err.message });
+      return;
+    }
+
     const sections: HallMapSectionSpec[] = Array.isArray(b.sections) ? b.sections : [];
+    const rows = Array.isArray(b.rows) ? b.rows : [];
+    const rawSeats = Array.isArray(b.seats) ? b.seats : [];
+    // STRICT RULE: Reject any seat with number 0 or empty number (aisles/spaces never produce seat records)
+    const cleanSeats = rawSeats.filter((st: any) => {
+      const n = String(st?.seat_number ?? '').trim();
+      return n.length > 0 && n !== '0';
+    });
+    const aisles = Array.isArray(b.aisles) ? b.aisles : [];
     const disabledSeats: string[] = Array.isArray(b.disabled_seats) ? b.disabled_seats : [];
-    const generated = buildSeatsFromHallMapLayout(sections, disabledSeats);
-    const activeTotal = generated.filter((s) => !s.disabled).length;
+
+    const pseudoRow = {
+      sections_json: JSON.stringify(sections),
+      rows_json: JSON.stringify(rows),
+      seats_json: JSON.stringify(cleanSeats),
+      disabled_seats_json: JSON.stringify(disabledSeats),
+    };
+    const generated = extractRealSeatsFromHallMap(pseudoRow);
+    const activeTotal = generated.filter((s) => !s.disabled && s.is_active !== false).length;
 
     const info = db
       .prepare(
-        `INSERT INTO hall_maps (name, venue_name, city, canvas_width, canvas_height, stage_label, sections_json, disabled_seats_json, custom_seats_json, total_seats, version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        `INSERT INTO hall_maps (
+          name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description,
+          neshan_code, neshan_url, geo_lat, geo_lng,
+          canvas_width, canvas_height, stage_label,
+          sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, custom_seats_json, total_seats, version, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
       )
       .run(
-        String(b.name).trim(),
-        String(b.venue_name || b.name).trim(),
-        String(b.city || 'تهران').trim(),
-        Number(b.canvas_width || 800),
-        Number(b.canvas_height || 520),
+        venueFields.name,
+        venueFields.venue_name,
+        venueFields.complex_name,
+        venueFields.province,
+        venueFields.city,
+        venueFields.district,
+        venueFields.address,
+        venueFields.postal_code,
+        venueFields.phone,
+        venueFields.venue_description,
+        venueFields.neshan_code,
+        venueFields.neshan_url,
+        venueFields.geo_lat,
+        venueFields.geo_lng,
+        Number(b.canvas_width || 960),
+        Number(b.canvas_height || 600),
         String(b.stage_label || 'صحنه اجرا / STAGE'),
         JSON.stringify(sections),
+        JSON.stringify(rows),
+        JSON.stringify(cleanSeats),
+        JSON.stringify(aisles),
         JSON.stringify(disabledSeats),
         JSON.stringify(Array.isArray(b.custom_seats) ? b.custom_seats : []),
-        activeTotal
+        activeTotal,
+        b.is_active === false || b.is_active === 0 ? 0 : 1
       );
 
     const id = Number(info.lastInsertRowid);
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'hall_map_created', 'hall_map', id, { name: b.name, total_seats: activeTotal }, req.ip);
-    res.json({ ok: true, id, map: db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(id) });
+    const created = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(id) as Record<string, any>;
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'hall_map_created', 'hall_map', id, { name: venueFields.name, city: venueFields.city, total_seats: activeTotal }, req.ip);
+    res.json({ ok: true, id, map: enrichHallMapRow(created) });
   });
 
   router.put('/api/admin/hall-maps/:id', requireSuperAdmin, (req, res) => {
     const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'نقشه سالن یافت نشد.' });
+      return;
+    }
     const b = req.body || {};
-    const sections: HallMapSectionSpec[] = Array.isArray(b.sections) ? b.sections : [];
-    const disabledSeats: string[] = Array.isArray(b.disabled_seats) ? b.disabled_seats : [];
-    const generated = buildSeatsFromHallMapLayout(sections, disabledSeats);
-    const activeTotal = generated.filter((s) => !s.disabled).length;
 
-    // Updating master hall_map increments version and NEVER mutates already-instantiated event_sessions snapshots!
+    let venueFields: ReturnType<typeof extractVenueFieldsFromBody>;
+    try {
+      venueFields = extractVenueFieldsFromBody(b, existing);
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({ error: err.message });
+      return;
+    }
+
+    const sections: HallMapSectionSpec[] = Array.isArray(b.sections) ? b.sections : JSON.parse(existing.sections_json || '[]');
+    const rows = Array.isArray(b.rows) ? b.rows : JSON.parse(existing.rows_json || '[]');
+    const rawSeats = Array.isArray(b.seats) ? b.seats : JSON.parse(existing.seats_json || '[]');
+    const cleanSeats = rawSeats.filter((st: any) => {
+      const n = String(st?.seat_number ?? '').trim();
+      return n.length > 0 && n !== '0';
+    });
+    const aisles = Array.isArray(b.aisles) ? b.aisles : JSON.parse(existing.aisles_json || '[]');
+    const disabledSeats: string[] = Array.isArray(b.disabled_seats) ? b.disabled_seats : JSON.parse(existing.disabled_seats_json || '[]');
+
+    const pseudoRow = {
+      sections_json: JSON.stringify(sections),
+      rows_json: JSON.stringify(rows),
+      seats_json: JSON.stringify(cleanSeats),
+      disabled_seats_json: JSON.stringify(disabledSeats),
+    };
+    const generated = extractRealSeatsFromHallMap(pseudoRow);
+    const activeTotal = generated.filter((s) => !s.disabled && s.is_active !== false).length;
+
+    // Updating master hall_map increments version and NEVER mutates published events' snapshots or issued tickets!
     db.prepare(
       `UPDATE hall_maps SET
-        name = COALESCE(?, name),
-        venue_name = COALESCE(?, venue_name),
-        city = COALESCE(?, city),
+        name = ?,
+        venue_name = ?,
+        complex_name = ?,
+        province = ?,
+        city = ?,
+        district = ?,
+        address = ?,
+        postal_code = ?,
+        phone = ?,
+        venue_description = ?,
+        neshan_code = ?,
+        neshan_url = ?,
+        geo_lat = ?,
+        geo_lng = ?,
         canvas_width = COALESCE(?, canvas_width),
         canvas_height = COALESCE(?, canvas_height),
         stage_label = COALESCE(?, stage_label),
         sections_json = ?,
+        rows_json = ?,
+        seats_json = ?,
+        aisles_json = ?,
         disabled_seats_json = ?,
         custom_seats_json = ?,
         total_seats = ?,
+        is_active = COALESCE(?, is_active),
         version = version + 1,
         updated_at = datetime('now')
        WHERE id = ?`
     ).run(
-      b.name || null,
-      b.venue_name || null,
-      b.city || null,
+      venueFields.name || existing.name,
+      venueFields.venue_name || existing.venue_name,
+      venueFields.complex_name,
+      venueFields.province,
+      venueFields.city || existing.city,
+      venueFields.district,
+      venueFields.address,
+      venueFields.postal_code,
+      venueFields.phone,
+      venueFields.venue_description,
+      venueFields.neshan_code,
+      venueFields.neshan_url,
+      venueFields.geo_lat,
+      venueFields.geo_lng,
       b.canvas_width ? Number(b.canvas_width) : null,
       b.canvas_height ? Number(b.canvas_height) : null,
       b.stage_label || null,
       JSON.stringify(sections),
+      JSON.stringify(rows),
+      JSON.stringify(cleanSeats),
+      JSON.stringify(aisles),
       JSON.stringify(disabledSeats),
-      JSON.stringify(Array.isArray(b.custom_seats) ? b.custom_seats : []),
+      JSON.stringify(Array.isArray(b.custom_seats) ? b.custom_seats : JSON.parse(existing.custom_seats_json || '[]')),
       activeTotal,
+      b.is_active !== undefined ? (b.is_active ? 1 : 0) : null,
       id
     );
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'hall_map_updated', 'hall_map', id, { total_seats: activeTotal }, req.ip);
-    res.json({ ok: true, map: db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(id) });
+    const updated = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(id) as Record<string, any>;
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'hall_map_updated', 'hall_map', id, { name: venueFields.name, total_seats: activeTotal }, req.ip);
+    res.json({ ok: true, map: enrichHallMapRow(updated) });
+  });
+
+  router.put('/api/admin/hall-maps/:id/toggle-active', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'سالن مورد نظر یافت نشد.' });
+      return;
+    }
+    const nextActive = req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active ? 0 : 1;
+    db.prepare(`UPDATE hall_maps SET is_active = ?, updated_at = datetime('now') WHERE id = ?`).run(nextActive, id);
+    const updated = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(id) as Record<string, any>;
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, nextActive ? 'hall_map_activated' : 'hall_map_deactivated', 'hall_map', id, { name: existing.name, is_active: nextActive }, req.ip);
+    res.json({ ok: true, is_active: nextActive, map: enrichHallMapRow(updated) });
   });
 
   router.post('/api/admin/hall-maps/:id/clone', requireSuperAdmin, (req, res) => {
@@ -572,31 +1069,77 @@ export function createExtensionsRouter(upload: multer.Multer) {
       res.status(404).json({ error: 'نقشه سالن یافت نشد.' });
       return;
     }
-    const newName = String(req.body?.name || `${src.name} (نسخه ${Number(src.version) + 1})`);
+    const isNewVersion = Boolean(req.body?.asNewVersion);
+    const newName = String(req.body?.name || (isNewVersion ? `${src.name} — نسخه ${Number(src.version) + 1}` : `${src.name} (کپی نسخه ${Number(src.version) + 1})`));
     const info = db
       .prepare(
-        `INSERT INTO hall_maps (name, venue_name, city, canvas_width, canvas_height, stage_label, sections_json, disabled_seats_json, custom_seats_json, total_seats, version, parent_map_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO hall_maps (
+          name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description,
+          neshan_code, neshan_url, geo_lat, geo_lng,
+          canvas_width, canvas_height, stage_label,
+          sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, custom_seats_json, total_seats, version, parent_map_id, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
       )
       .run(
         newName,
         src.venue_name,
+        src.complex_name || '',
+        src.province || '',
         src.city,
+        src.district || '',
+        src.address || '',
+        src.postal_code || '',
+        src.phone || '',
+        src.venue_description || '',
+        src.neshan_code || '',
+        src.neshan_url || '',
+        src.geo_lat ?? null,
+        src.geo_lng ?? null,
         src.canvas_width,
         src.canvas_height,
         src.stage_label,
         src.sections_json,
+        src.rows_json || '[]',
+        src.seats_json || '[]',
+        src.aisles_json || '[]',
         src.disabled_seats_json,
         src.custom_seats_json,
         src.total_seats,
         Number(src.version) + 1,
         src.id
       );
-    res.json({ ok: true, id: Number(info.lastInsertRowid), map: db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(Number(info.lastInsertRowid)) });
+    const created = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, any>;
+    res.json({ ok: true, id: Number(info.lastInsertRowid), map: enrichHallMapRow(created) });
   });
 
   router.delete('/api/admin/hall-maps/:id', requireSuperAdmin, (req, res) => {
-    db.prepare('DELETE FROM hall_maps WHERE id = ?').run(Number(req.params.id));
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT id, name FROM hall_maps WHERE id = ?').get(id) as { id: number; name: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'سالن مورد نظر یافت نشد.' });
+      return;
+    }
+
+    const usedByEvents = db
+      .prepare(
+        `SELECT e.id, e.title, e.sale_status
+         FROM events e
+         WHERE e.hall_map_id = ?
+            OR EXISTS (SELECT 1 FROM event_sessions s WHERE s.event_id = e.id AND s.hall_map_id = ?)`
+      )
+      .all(id, id) as { id: number; title: string; sale_status: string }[];
+
+    if (usedByEvents.length > 0) {
+      res.status(409).json({
+        code: 'HAS_DEPENDENCIES',
+        usedByEvents,
+        error: `این سالن و نقشه در ${usedByEvents.length} رویداد («${usedByEvents.map((e) => e.title).slice(0, 2).join('، ')}») استفاده شده و برای حفظ یکپارچگی سوابق قابل حذف نیست. می‌توانید وضعیت آن را «غیرفعال» کنید.`,
+      });
+      return;
+    }
+
+    db.prepare('DELETE FROM hall_maps WHERE id = ?').run(id);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'hall_map_deleted', 'hall_map', id, { name: existing.name }, req.ip);
     res.json({ ok: true });
   });
 
@@ -630,7 +1173,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
   });
 
   router.post('/api/admin/events/wizard-commit', requireSuperAdmin, (req, res) => {
-    const { draftId, event: ev, sessions, publishMode } = req.body || {};
+    const { draftId, event: ev, sessions, pricing, announcements, contentBlocks, ticketTemplate, publishMode } = req.body || {};
     if (!ev?.title || !ev?.category_id || !ev?.venue_name || !ev?.city) {
       res.status(400).json({ error: 'اطلاعات پایه مرحله اول (عنوان، دسته‌بندی، سالن و شهر) کامل نیست.' });
       return;
@@ -648,8 +1191,62 @@ export function createExtensionsRouter(upload: multer.Multer) {
           .replace(/[^a-z0-9-]/g, '-')
           .replace(/-+/g, '-');
         const hasAnySeated = sessList.some((s) => s.sale_type === 'seated');
-        const totalCap = sessList.reduce((acc, s) => acc + Number(s.capacity || 60), 0);
-        const minPrice = Math.min(...sessList.map((s) => Number(s.price_toman || 0)));
+
+        // Event-level Hall Map selection (chosen ONCE per event, shared across ALL seated sessions)
+        const eventHallMapId: number | null =
+          hasAnySeated && (ev.hall_map_id || sessList.find((s) => s.hall_map_id)?.hall_map_id)
+            ? Number(ev.hall_map_id || sessList.find((s) => s.hall_map_id)?.hall_map_id)
+            : null;
+
+        let eventHallMapRow: Record<string, any> | undefined;
+        let eventSeatsSpec: ReturnType<typeof extractRealSeatsFromHallMap> | null = null;
+        let eventSnapshotJson = '';
+
+        if (hasAnySeated && eventHallMapId) {
+          eventHallMapRow = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(eventHallMapId) as Record<string, any> | undefined;
+          if (eventHallMapRow) {
+            eventSeatsSpec = extractRealSeatsFromHallMap(eventHallMapRow);
+            eventSnapshotJson = JSON.stringify({
+              hall_map_id: eventHallMapRow.id,
+              hall_map_name: eventHallMapRow.name,
+              hall_map_version: eventHallMapRow.version,
+              stage_label: eventHallMapRow.stage_label,
+              canvas_width: eventHallMapRow.canvas_width,
+              canvas_height: eventHallMapRow.canvas_height,
+              sections: JSON.parse(eventHallMapRow.sections_json || '[]'),
+              rows: JSON.parse(eventHallMapRow.rows_json || '[]'),
+              aisles: JSON.parse(eventHallMapRow.aisles_json || '[]'),
+              seats: eventSeatsSpec,
+            });
+          }
+        }
+
+        // Event-level pricing rules + permanent seat locks (independent of session & master hall map!)
+        const permanentLockedSeats: string[] = Array.isArray(pricing?.permanent_locked_seats)
+          ? Array.from(new Set(pricing.permanent_locked_seats.map((c: unknown) => String(c || '').trim()).filter(Boolean)))
+          : [];
+        const permanentLockReasons: Record<string, string> = {};
+        if (pricing?.permanent_lock_reasons && typeof pricing.permanent_lock_reasons === 'object') {
+          for (const code of permanentLockedSeats) {
+            const r = String(pricing.permanent_lock_reasons[code] || '').trim();
+            if (r) permanentLockReasons[code] = r;
+          }
+        }
+        const permanentLockedSet = new Set(permanentLockedSeats);
+
+        const eventPricingRules: EventPricingRules = {
+          base_price_toman: Number(pricing?.base_price_toman ?? ev.base_price_toman ?? sessList[0]?.price_toman ?? 350000),
+          section_prices: pricing?.section_prices || sessList[0]?.price_overrides || {},
+          row_prices: pricing?.row_prices || {},
+          seat_prices: pricing?.seat_prices || {},
+          permanent_locked_seats: permanentLockedSeats,
+          permanent_lock_reasons: permanentLockReasons,
+        };
+
+        const activeSeatCount = eventSeatsSpec
+          ? eventSeatsSpec.filter((s) => !s.disabled && s.is_active !== false && !permanentLockedSet.has(s.seat_code)).length
+          : 60;
+        const totalCap = sessList.reduce((acc, s) => acc + (s.sale_type === 'seated' ? activeSeatCount : Number(s.capacity || 60)), 0);
         const firstDate = sessList[0]?.session_date || new Date().toISOString().slice(0, 10);
         const lastDate = sessList[sessList.length - 1]?.session_date || firstDate;
         const jalaliLabel =
@@ -657,85 +1254,250 @@ export function createExtensionsRouter(upload: multer.Multer) {
             ? `${sessList[0]?.jalali_date} تا ${sessList[sessList.length - 1]?.jalali_date}`
             : sessList[0]?.jalali_date || toJalaliDate(new Date());
 
-        const finalStatus = publishMode === 'publish' ? 'on_sale' : 'draft';
-        const cover = ev.cover_image || '/src/assets/images/hero_concert_stage_1796331385306.jpg';
+        const finalStatus = publishMode === 'publish' || req.body?.publish === true ? 'on_sale' : 'draft';
+        const cover = String(ev.cover_image || ev.poster_image || '').trim();
+        const summaryHtml = sanitizeRichHtml(String(ev.summary_html ?? ev.summary ?? ''));
+        const descriptionHtml = sanitizeRichHtml(String(ev.description_html ?? ev.description ?? ev.summary_html ?? ev.summary ?? ''));
+        const summaryPlain = stripHtmlToPlainText(summaryHtml) || String(ev.summary || '').trim();
+        const descriptionPlain = stripHtmlToPlainText(descriptionHtml) || String(ev.description || summaryPlain).trim();
+        const summaryStyleJson = JSON.stringify(sanitizeTextAppearanceStyle(ev.summary_style || {}));
+        const descriptionStyleJson = JSON.stringify(sanitizeTextAppearanceStyle(ev.description_style || {}));
+        const preShowNoticeHtml = sanitizeRichHtml(String(ev.pre_show_notice_html ?? ''));
+        const preShowNoticeStyleJson = JSON.stringify(
+          sanitizeTextAppearanceStyle(ev.pre_show_notice_style || {}, { font_size: 13, line_height: 1.8 })
+        );
+
+        // Venue Snapshot & Source: saved hall_map fallback if venue_source==='saved', always frozen into event columns + venue_snapshot_json
+        const venueHallId = ev.venue_hall_map_id ? Number(ev.venue_hall_map_id) : eventHallMapId;
+        const venueMapRow =
+          ev.venue_source === 'saved' && venueHallId
+            ? eventHallMapRow && Number(eventHallMapRow.id) === venueHallId
+              ? eventHallMapRow
+              : (db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(venueHallId) as Record<string, any> | undefined)
+            : undefined;
+        const venueSnapshot = buildVenueSnapshot(
+          {
+            ...ev,
+            venue_source: ev.venue_source === 'manual' ? 'manual' : venueMapRow || eventHallMapId ? 'saved' : 'manual',
+            hall_map_id: venueMapRow?.id || eventHallMapId,
+          },
+          venueMapRow
+            ? {
+                venue_name: venueMapRow.venue_name || venueMapRow.name,
+                complex_name: venueMapRow.complex_name,
+                province: venueMapRow.province,
+                city: venueMapRow.city,
+                district: venueMapRow.district,
+                address: venueMapRow.address,
+                postal_code: venueMapRow.postal_code,
+                venue_phone: venueMapRow.phone,
+                venue_description: venueMapRow.venue_description,
+                neshan_code: venueMapRow.neshan_code,
+                neshan_url: venueMapRow.neshan_url,
+                geo_lat: venueMapRow.geo_lat,
+                geo_lng: venueMapRow.geo_lng,
+              }
+            : undefined
+        );
 
         const evInfo = db
           .prepare(
             `INSERT INTO events (
               title, slug, category_id, organizer, director, artists, cover_image, poster_image, gallery_json, promo_video_url,
-              summary, description, venue_name, city, address, start_date, end_date, jalali_date_label,
+              summary, description, summary_html, description_html, summary_style_json, description_style_json,
+              pre_show_notice_html, pre_show_notice_style_json,
+              venue_source, venue_name, complex_name, province, city, district, address, postal_code, venue_phone, venue_description,
+              neshan_code, neshan_url, geo_lat, geo_lng, venue_snapshot_json,
+              start_date, end_date, jalali_date_label,
               duration_minutes, age_limit, rules, contact_info, total_capacity, base_price_toman,
-              has_seat_map, sale_status, is_featured, seo_title, seo_description
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+              has_seat_map, hall_map_id, hall_map_snapshot_json, sale_status, is_featured, seo_title, seo_description
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
           )
           .run(
             String(ev.title).trim(),
             cleanSlug,
             Number(ev.category_id),
-            String(ev.organizer || 'تیکاما').trim(),
+            String(ev.organizer || '').trim(),
             String(ev.director || '').trim(),
             String(ev.artists || '').trim(),
             cover,
-            String(ev.poster_image || ''),
+            String(ev.poster_image || cover),
             JSON.stringify(Array.isArray(ev.gallery) ? ev.gallery : []),
             String(ev.promo_video_url || ''),
-            String(ev.summary || ''),
-            String(ev.description || ev.summary || ''),
-            String(ev.venue_name).trim(),
-            String(ev.city).trim(),
-            String(ev.address || ev.venue_name).trim(),
+            summaryPlain,
+            descriptionPlain,
+            summaryHtml,
+            descriptionHtml,
+            summaryStyleJson,
+            descriptionStyleJson,
+            preShowNoticeHtml,
+            preShowNoticeStyleJson,
+            venueSnapshot.venue_source,
+            venueSnapshot.venue_name,
+            venueSnapshot.complex_name,
+            venueSnapshot.province,
+            venueSnapshot.city,
+            venueSnapshot.district,
+            venueSnapshot.address || venueSnapshot.venue_name,
+            venueSnapshot.postal_code,
+            venueSnapshot.venue_phone,
+            venueSnapshot.venue_description,
+            venueSnapshot.neshan_code,
+            venueSnapshot.neshan_url,
+            venueSnapshot.geo_lat,
+            venueSnapshot.geo_lng,
+            JSON.stringify(venueSnapshot),
             firstDate,
             lastDate,
             jalaliLabel,
             Number(ev.duration_minutes || 120),
             String(ev.age_limit || 'همه سنین'),
             String(ev.rules || '۳۰ دقیقه قبل از شروع در سالن حضور داشته باشید.'),
-            String(ev.contact_info || '021-88901234'),
+            String(ev.contact_info || venueSnapshot.venue_phone || '021-88901234'),
             totalCap,
-            minPrice || 350000,
+            eventPricingRules.base_price_toman,
             hasAnySeated ? 1 : 0,
+            eventHallMapId,
+            eventSnapshotJson,
             finalStatus,
             `${ev.title} | خرید بلیت از تیکاما`,
-            ev.summary || ''
+            summaryPlain.slice(0, 160)
           );
         const eventId = Number(evInfo.lastInsertRowid);
+
+        // Save event-level pricing rules & permanent seat locks
+        db.prepare(
+          `INSERT INTO event_pricing_rules (
+            event_id, base_price_toman, section_prices_json, row_prices_json, seat_prices_json,
+            permanent_locked_seats_json, permanent_lock_reasons_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          eventId,
+          eventPricingRules.base_price_toman,
+          JSON.stringify(eventPricingRules.section_prices || {}),
+          JSON.stringify(eventPricingRules.row_prices || {}),
+          JSON.stringify(eventPricingRules.seat_prices || {}),
+          JSON.stringify(permanentLockedSeats),
+          JSON.stringify(permanentLockReasons)
+        );
+
+        if (permanentLockedSeats.length > 0) {
+          writeAuditLog(
+            req.authUser!.id,
+            req.authUser!.full_name,
+            'event_permanent_locks_updated',
+            'event',
+            eventId,
+            {
+              added: permanentLockedSeats,
+              removed: [],
+              totalLocked: permanentLockedSeats.length,
+              reasons: permanentLockReasons,
+              source: 'wizard_commit',
+            },
+            req.ip
+          );
+        }
+
+        // Save optional initial announcements
+        if (Array.isArray(announcements) && announcements.length > 0) {
+          const insAnn = db.prepare(`
+            INSERT INTO event_announcements (
+              event_id, title, body, text_color, bg_color, font_size, font_weight, icon, border_color, border_width, border_radius, layout_mode, sort_order, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          announcements.forEach((a: any, idx: number) => {
+            if (!a?.title) return;
+            insAnn.run(
+              eventId,
+              String(a.title),
+              String(a.body || ''),
+              String(a.text_color || '#F8FAFC'),
+              String(a.bg_color || '#1E1B4B'),
+              String(a.font_size || '14px'),
+              String(a.font_weight || '600'),
+              String(a.icon || 'megaphone'),
+              String(a.border_color || '#7C3AED'),
+              Number(a.border_width ?? 1),
+              Number(a.border_radius ?? 14),
+              a.layout_mode === 'inline' ? 'inline' : 'full',
+              Number(a.sort_order ?? idx),
+              a.is_active === false ? 0 : 1
+            );
+          });
+        }
+
+        // Save optional initial content blocks
+        if (Array.isArray(contentBlocks) && contentBlocks.length > 0) {
+          const insBlk = db.prepare(`
+            INSERT INTO event_content_blocks (
+              event_id, title, body, text_color, bg_color, font_family, font_size, font_weight, padding_px, border_color, border_radius, icon, image_url, sort_order, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          contentBlocks.forEach((blk: any, idx: number) => {
+            if (!blk?.title) return;
+            insBlk.run(
+              eventId,
+              String(blk.title),
+              String(blk.body || ''),
+              String(blk.text_color || '#E2E8F0'),
+              String(blk.bg_color || '#121524'),
+              String(blk.font_family || 'Vazirmatn'),
+              String(blk.font_size || '14px'),
+              String(blk.font_weight || '400'),
+              Number(blk.padding_px ?? 20),
+              String(blk.border_color || '#272C44'),
+              Number(blk.border_radius ?? 16),
+              String(blk.icon || 'file-text'),
+              String(blk.image_url || ''),
+              Number(blk.sort_order ?? idx),
+              blk.is_active === false ? 0 : 1
+            );
+          });
+        }
+
+        // Save optional custom ticket template for event
+        if (ticketTemplate && ticketTemplate.enabled !== false) {
+          const tplInfo = db
+            .prepare(
+              `INSERT INTO ticket_templates (
+                event_id, name, bg_color, card_color, primary_color, secondary_color, accent_color, text_color,
+                font_family, show_poster, show_logo, header_note, footer_note, layout_style, version
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+            )
+            .run(
+              eventId,
+              String(ticketTemplate.name || `قالب اختصاصی ${ev.title}`),
+              String(ticketTemplate.bg_color || '#FFFFFF'),
+              String(ticketTemplate.card_color || '#F8FAFC'),
+              String(ticketTemplate.primary_color || '#7C3AED'),
+              String(ticketTemplate.secondary_color || '#0F172A'),
+              String(ticketTemplate.accent_color || '#38BDF8'),
+              String(ticketTemplate.text_color || '#0F172A'),
+              String(ticketTemplate.font_family || 'Vazirmatn'),
+              ticketTemplate.show_poster === false ? 0 : 1,
+              ticketTemplate.show_logo === false ? 0 : 1,
+              String(ticketTemplate.header_note || 'بلیت رسمی و معتبر سامانه تیکاما'),
+              String(ticketTemplate.footer_note || 'ارائه این بلیت با کد QR خوانا در گیت ورودی الزامی است.'),
+              ['poster_hero', 'classic', 'minimal', 'modern', 'cinema'].includes(ticketTemplate.layout_style) ? ticketTemplate.layout_style : 'poster_hero'
+            );
+          db.prepare('UPDATE events SET ticket_template_id = ? WHERE id = ?').run(Number(tplInfo.lastInsertRowid), eventId);
+        }
 
         const insSession = db.prepare(`
           INSERT INTO event_sessions (
             event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
             sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent,
-            sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, allow_late_rep_sale,
+            access_status, rep_access_enabled, online_sale_status, timer_enabled, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
+        const createdSessionIds: number[] = [];
         for (const s of sessList) {
           const isSeated = s.sale_type === 'seated';
-          let snapshotJson = '';
-          let hallMapId: number | null = null;
-          let seatsSpec = null;
-
-          if (isSeated && s.hall_map_id) {
-            const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(Number(s.hall_map_id)) as Record<string, any> | undefined;
-            if (hm) {
-              hallMapId = hm.id;
-              const sections: HallMapSectionSpec[] = JSON.parse(hm.sections_json || '[]');
-              const disabled: string[] = Array.from(
-                new Set([...(JSON.parse(hm.disabled_seats_json || '[]') as string[]), ...(Array.isArray(s.disabled_seats) ? s.disabled_seats : [])])
-              );
-              seatsSpec = buildSeatsFromHallMapLayout(sections, disabled);
-              snapshotJson = JSON.stringify({
-                hall_map_id: hm.id,
-                hall_map_name: hm.name,
-                hall_map_version: hm.version,
-                stage_label: hm.stage_label,
-                canvas_width: hm.canvas_width,
-                canvas_height: hm.canvas_height,
-                price_overrides: s.price_overrides || {},
-                seats: seatsSpec,
-              });
-            }
-          }
+          const sessionPrice = isSeated ? eventPricingRules.base_price_toman : Number(s.price_toman || eventPricingRules.base_price_toman || 350000);
+          const ctrl = normalizeSessionControls(s);
 
           const sInfo = insSession.run(
             eventId,
@@ -744,26 +1506,37 @@ export function createExtensionsRouter(upload: multer.Multer) {
             String(s.jalali_date),
             String(s.start_time),
             String(s.end_time || ''),
-            Number(s.capacity || 60),
-            Number(s.price_toman || 350000),
+            isSeated ? activeSeatCount : Number(s.capacity || 60),
+            sessionPrice,
             isSeated ? 'seated' : 'capacity',
-            hallMapId,
-            snapshotJson,
+            isSeated ? eventHallMapId : null,
+            isSeated ? eventSnapshotJson : '',
             Number(s.site_commission_percent ?? 5),
-            s.sale_starts_at || null,
+            ctrl.sale_starts_at,
             s.sale_ends_at || null,
             String(s.badge_text || ''),
             String(s.badge_color || 'violet'),
             s.badge_text && s.badge_active !== false ? 1 : 0,
-            s.status || 'on_sale'
+            s.allow_late_rep_sale ? 1 : 0,
+            ctrl.access_status,
+            ctrl.rep_access_enabled,
+            ctrl.online_sale_status,
+            ctrl.timer_enabled,
+            ctrl.status
           );
           const sessionId = Number(sInfo.lastInsertRowid);
+          createdSessionIds.push(sessionId);
 
           if (isSeated) {
-            if (seatsSpec) {
-              instantiateSessionSeatsFromSnapshot(sessionId, seatsSpec, s.price_overrides || {}, s.disabled_seats || []);
+            if (eventSeatsSpec) {
+              // Each seated session gets its OWN independent hall_seats records priced by Event Pricing Rules!
+              instantiateSessionSeatsFromSnapshot(sessionId, eventSeatsSpec, undefined, [], eventPricingRules);
+              const minSeat = db.prepare(`SELECT MIN(price_toman) as p FROM hall_seats WHERE session_id = ? AND status NOT IN ('blocked', 'permanent_locked')`).get(sessionId) as { p: number | null };
+              if (minSeat?.p != null) {
+                db.prepare('UPDATE event_sessions SET price_toman = ? WHERE id = ?').run(minSeat.p, sessionId);
+              }
             } else {
-              generateSeatsForSession(sessionId, Number(s.price_toman || 350000), 6, 10);
+              generateSeatsForSession(sessionId, sessionPrice, 6, 10);
             }
           }
         }
@@ -772,12 +1545,12 @@ export function createExtensionsRouter(upload: multer.Multer) {
           db.prepare('DELETE FROM event_drafts WHERE id = ?').run(Number(draftId));
         }
 
-        writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_wizard_committed', 'event', eventId, { publishMode, sessionCount: sessList.length }, req.ip);
-        return eventId;
+        writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_wizard_committed', 'event', eventId, { publishMode, sessionCount: sessList.length, hallMapId: eventHallMapId }, req.ip);
+        return { eventId, sessionIds: createdSessionIds };
       });
 
-      const eventId = commitTx.immediate();
-      res.json({ ok: true, eventId });
+      const result = commitTx.immediate();
+      res.json({ ok: true, eventId: result.eventId, sessionIds: result.sessionIds });
     } catch (err: any) {
       res.status(409).json({ error: err.message?.includes('UNIQUE') ? 'Slug رویداد تکراری است؛ لطفاً Slug یکتایی انتخاب کنید.' : err.message });
     }
@@ -795,10 +1568,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
   // =========================================================================
 
   router.get('/api/admin/sessions', requireSuperAdmin, (req, res) => {
-    syncExpiredHoldsAndLocks();
     const { event_id, search } = req.query;
     let sql = `
-      SELECT s.*, e.title as event_title, e.city, hm.name as hall_map_name
+      SELECT s.*, e.title as event_title, e.city, hm.name as hall_map_name,
+             (SELECT COUNT(*) FROM tickets t WHERE t.session_id = s.id AND t.status IN ('valid', 'used') AND t.deleted_at IS NULL) as issued_tickets_count
       FROM event_sessions s
       JOIN events e ON e.id = s.event_id
       LEFT JOIN hall_maps hm ON hm.id = s.hall_map_id
@@ -823,44 +1596,212 @@ export function createExtensionsRouter(upload: multer.Multer) {
   router.put('/api/admin/sessions/:id', requireSuperAdmin, (req, res) => {
     const id = Number(req.params.id);
     const b = req.body || {};
-    db.prepare(
-      `UPDATE event_sessions SET
-        title = COALESCE(?, title),
-        session_date = COALESCE(?, session_date),
-        jalali_date = COALESCE(?, jalali_date),
-        start_time = COALESCE(?, start_time),
-        end_time = COALESCE(?, end_time),
-        capacity = COALESCE(?, capacity),
-        price_toman = COALESCE(?, price_toman),
-        site_commission_percent = COALESCE(?, site_commission_percent),
-        sale_starts_at = ?,
-        sale_ends_at = ?,
-        badge_text = COALESCE(?, badge_text),
-        badge_color = COALESCE(?, badge_color),
-        badge_active = COALESCE(?, badge_active),
-        allow_late_rep_sale = COALESCE(?, allow_late_rep_sale),
-        status = COALESCE(?, status)
-       WHERE id = ?`
-    ).run(
-      b.title ?? null,
-      b.session_date ?? null,
-      b.jalali_date ?? null,
-      b.start_time ?? null,
-      b.end_time ?? null,
-      b.capacity != null ? Number(b.capacity) : null,
-      b.price_toman != null ? Number(b.price_toman) : null,
-      b.site_commission_percent != null ? Number(b.site_commission_percent) : null,
-      b.sale_starts_at === undefined ? null : b.sale_starts_at || null,
-      b.sale_ends_at === undefined ? null : b.sale_ends_at || null,
-      b.badge_text ?? null,
-      b.badge_color ?? null,
-      b.badge_active !== undefined ? (b.badge_active ? 1 : 0) : null,
-      b.allow_late_rep_sale !== undefined ? (b.allow_late_rep_sale ? 1 : 0) : null,
-      b.status ?? null,
-      id
-    );
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'session_updated', 'session', id, b, req.ip);
-    res.json({ ok: true });
+    const existing = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'سانس مورد نظر یافت نشد.' });
+      return;
+    }
+
+    const issuedTicketsCount = (
+      db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE session_id = ? AND status IN ('valid', 'used')`).get(id) as { c: number }
+    ).c;
+
+    // Validate capacity cannot drop below already-issued tickets (purchased + guest)
+    if (b.capacity != null && Number(b.capacity) < issuedTicketsCount) {
+      res.status(400).json({
+        error: `ظرفیت سانس نمی‌تواند کمتر از تعداد بلیت‌های صادرشده (${issuedTicketsCount} بلیت شامل فروش و مهمان) باشد.`,
+      });
+      return;
+    }
+
+    const dateChanged = b.session_date && String(b.session_date) !== String(existing.session_date);
+    const timeChanged = b.start_time && String(b.start_time) !== String(existing.start_time);
+
+    // Require explicit admin confirmation when changing date/time of a session with issued tickets
+    if (issuedTicketsCount > 0 && (dateChanged || timeChanged) && !b.confirmScheduleChange) {
+      res.status(409).json({
+        requiresScheduleConfirmation: true,
+        issuedTicketsCount,
+        oldSchedule: { session_date: existing.session_date, jalali_date: existing.jalali_date, start_time: existing.start_time },
+        newSchedule: {
+          session_date: b.session_date || existing.session_date,
+          jalali_date: b.jalali_date || existing.jalali_date,
+          start_time: b.start_time || existing.start_time,
+        },
+        error: `برای این سانس ${issuedTicketsCount} بلیت (عادی یا مهمان) صادر شده است. تغییر تاریخ یا ساعت اجرا مستقیماً روی بلیت‌های قبلی اثر می‌گذارد و نیاز به تأیید مجدد و اطلاع‌رسانی به دارندگان بلیت دارد.`,
+      });
+      return;
+    }
+
+    const ctrl = normalizeSessionControls(b, existing);
+
+    const updateTx = db.transaction(() => {
+      db.prepare(
+        `UPDATE event_sessions SET
+          title = COALESCE(?, title),
+          session_date = COALESCE(?, session_date),
+          jalali_date = COALESCE(?, jalali_date),
+          start_time = COALESCE(?, start_time),
+          end_time = COALESCE(?, end_time),
+          capacity = COALESCE(?, capacity),
+          price_toman = COALESCE(?, price_toman),
+          site_commission_percent = COALESCE(?, site_commission_percent),
+          sale_starts_at = ?,
+          sale_ends_at = ?,
+          badge_text = COALESCE(?, badge_text),
+          badge_color = COALESCE(?, badge_color),
+          badge_active = COALESCE(?, badge_active),
+          allow_late_rep_sale = COALESCE(?, allow_late_rep_sale),
+          access_status = ?,
+          rep_access_enabled = ?,
+          online_sale_status = ?,
+          timer_enabled = ?,
+          status = ?
+         WHERE id = ?`
+      ).run(
+        b.title ?? null,
+        b.session_date ?? null,
+        b.jalali_date ?? null,
+        b.start_time ?? null,
+        b.end_time ?? null,
+        b.capacity != null ? Number(b.capacity) : null,
+        b.price_toman != null ? Number(b.price_toman) : null,
+        b.site_commission_percent != null ? Number(b.site_commission_percent) : null,
+        ctrl.sale_starts_at,
+        b.sale_ends_at === undefined ? existing.sale_ends_at : b.sale_ends_at || null,
+        b.badge_text ?? null,
+        b.badge_color ?? null,
+        b.badge_active !== undefined ? (b.badge_active ? 1 : 0) : null,
+        b.allow_late_rep_sale !== undefined ? (b.allow_late_rep_sale ? 1 : 0) : null,
+        ctrl.access_status,
+        ctrl.rep_access_enabled,
+        ctrl.online_sale_status,
+        ctrl.timer_enabled,
+        ctrl.status,
+        id
+      );
+
+      // If schedule changed on a session with issued tickets, queue buyer notifications & log explicit schedule change audit
+      let notifiedBuyers = 0;
+      if (issuedTicketsCount > 0 && (dateChanged || timeChanged)) {
+        const evRow = db.prepare('SELECT title FROM events WHERE id = ?').get(existing.event_id) as { title: string } | undefined;
+        const buyers = db
+          .prepare(`SELECT DISTINCT buyer_mobile FROM tickets WHERE session_id = ? AND status IN ('valid', 'used') AND buyer_mobile != ''`)
+          .all(id) as { buyer_mobile: string }[];
+        const insSms = db.prepare(
+          `INSERT INTO sms_logs (recipient_mobile, event_key, message_body, status, provider_response) VALUES (?, 'session_schedule_changed', ?, 'queued', 'Schedule change notification queued')`
+        );
+        const newJDate = b.jalali_date || existing.jalali_date;
+        const newTime = b.start_time || existing.start_time;
+        for (const buyer of buyers) {
+          insSms.run(
+            buyer.buyer_mobile,
+            `اطلاع‌رسانی مهم تیکاما: زمان اجرای «${evRow?.title || ''}» از ${existing.jalali_date} ساعت ${existing.start_time} به ${newJDate} ساعت ${newTime} تغییر یافت. بلیت قبلی شما همچنان معتبر است.`
+          );
+          notifiedBuyers += 1;
+        }
+        writeAuditLog(
+          req.authUser!.id,
+          req.authUser!.full_name,
+          'session_schedule_changed_with_tickets',
+          'session',
+          id,
+          {
+            issuedTicketsCount,
+            notifiedBuyers,
+            before: { session_date: existing.session_date, jalali_date: existing.jalali_date, start_time: existing.start_time },
+            after: { session_date: b.session_date || existing.session_date, jalali_date: newJDate, start_time: newTime },
+          },
+          req.ip
+        );
+      } else {
+        writeAuditLog(
+          req.authUser!.id,
+          req.authUser!.full_name,
+          'session_updated',
+          'session',
+          id,
+          {
+            access_status: ctrl.access_status,
+            rep_access_enabled: ctrl.rep_access_enabled,
+            online_sale_status: ctrl.online_sale_status,
+            timer_enabled: ctrl.timer_enabled,
+            status: ctrl.status,
+            capacity: b.capacity,
+          },
+          req.ip
+        );
+      }
+      return { notifiedBuyers };
+    });
+
+    const outcome = updateTx.immediate();
+    syncEventArchiveStates(Number(existing.event_id));
+    const updatedSession = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(id) as any;
+    res.json({
+      ok: true,
+      ...outcome,
+      session: updatedSession ? { ...updatedSession, availability: evaluateSessionAvailability(updatedSession, req.authUser) } : null,
+    });
+  });
+
+  router.delete('/api/admin/sessions/:id', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    try {
+      const delTx = db.transaction(() => {
+        const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(id) as Record<string, any> | undefined;
+        if (!session) throw Object.assign(new Error('سانس مورد نظر یافت نشد.'), { statusCode: 404 });
+
+        const issuedTicketsCount = (
+          db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE session_id = ?`).get(id) as { c: number }
+        ).c;
+        const guestTicketsCount = (
+          db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE session_id = ? AND is_guest = 1`).get(id) as { c: number }
+        ).c;
+        if (issuedTicketsCount > 0) {
+          const reason =
+            guestTicketsCount > 0
+              ? `برای این سانس ${issuedTicketsCount} بلیت (شامل ${guestTicketsCount} بلیت نماینده/مهمان) ثبت شده است. حذف مستقیم سانس دارای سابقه بلیت مجاز نیست؛ از گزینه «توقف فروش» یا «لغو سانس» استفاده کنید.`
+              : `برای این سانس ${issuedTicketsCount} بلیت صادر شده است. حذف مستقیم سانس دارای بلیت مجاز نیست؛ برای حفظ سوابق مالی و تاریخی، فروش سانس را متوقف کنید.`;
+          throw Object.assign(new Error(reason), { statusCode: 409, code: 'HAS_ISSUED_TICKETS', issuedTicketsCount, guestTicketsCount });
+        }
+
+        const paidOrders = (
+          db.prepare(`SELECT COUNT(*) as c FROM orders WHERE session_id = ? AND status IN ('paid', 'completed', 'refunded')`).get(id) as { c: number }
+        ).c;
+        if (paidOrders > 0) {
+          throw Object.assign(
+            new Error(`برای این سانس ${paidOrders} سفارش مالی ثبت‌شده وجود دارد و جهت حفظ تاریخچه مالی قابل حذف نیست.`),
+            { statusCode: 409, code: 'HAS_FINANCIAL_ORDERS', paidOrders }
+          );
+        }
+
+        db.prepare('DELETE FROM hall_seats WHERE session_id = ?').run(id);
+        db.prepare('DELETE FROM orders WHERE session_id = ?').run(id);
+        db.prepare('DELETE FROM event_sessions WHERE id = ?').run(id);
+
+        writeAuditLog(
+          req.authUser!.id,
+          req.authUser!.full_name,
+          'session_deleted',
+          'session',
+          id,
+          { event_id: session.event_id, title: session.title },
+          req.ip
+        );
+        return { deleted: true };
+      });
+
+      const result = delTx.immediate();
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(err.statusCode || 400).json({
+        error: err.message || 'خطا در حذف سانس',
+        code: err.code,
+        issuedTicketsCount: err.issuedTicketsCount,
+        guestTicketsCount: err.guestTicketsCount,
+      });
+    }
   });
 
   router.post('/api/admin/sessions/:id/copy', requireSuperAdmin, (req, res) => {
@@ -876,8 +1817,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
           `INSERT INTO event_sessions (
             event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
             sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent,
-            sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'on_sale')`
+            sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, allow_late_rep_sale,
+            access_status, rep_access_enabled, online_sale_status, timer_enabled, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           src.event_id,
@@ -896,18 +1838,52 @@ export function createExtensionsRouter(upload: multer.Multer) {
           src.sale_ends_at,
           src.badge_text,
           src.badge_color,
-          src.badge_active
+          src.badge_active,
+          src.allow_late_rep_sale || 0,
+          src.access_status || 'public',
+          src.rep_access_enabled ?? 1,
+          src.online_sale_status === 'sold_out' ? 'active' : src.online_sale_status || 'active',
+          src.timer_enabled || 0,
+          src.status === 'cancelled' || src.status === 'sold_out' ? 'on_sale' : src.status || 'on_sale'
         );
       const newSessionId = Number(info.lastInsertRowid);
       if (src.sale_type === 'seated') {
+        const evRules = getEventPricingRules(Number(src.event_id), Number(src.price_toman || 0));
+        const permSet = new Set(evRules.permanent_locked_seats || []);
+        const permReasons = evRules.permanent_lock_reasons || {};
         const srcSeats = db.prepare('SELECT * FROM hall_seats WHERE session_id = ?').all(id) as any[];
         const insSeat = db.prepare(`
-          INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO hall_seats (
+            session_id, section_name, section_id, row_id, row_label, seat_number, seat_code,
+            price_toman, status, pos_x, pos_y, seat_size, rotation, section_color, is_guest_zone, permanent_lock_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
+        let sellableCap = 0;
         for (const st of srcSeats) {
-          insSeat.run(newSessionId, st.section_name, st.row_label, st.seat_number, st.seat_code, st.price_toman, st.status === 'blocked' ? 'blocked' : 'available', st.pos_x, st.pos_y, st.section_color, st.is_guest_zone);
+          const isPermLocked = st.status === 'permanent_locked' || permSet.has(st.seat_code);
+          const nextStatus = st.status === 'blocked' ? 'blocked' : isPermLocked ? 'permanent_locked' : 'available';
+          const reason = isPermLocked ? (permReasons[st.seat_code] || st.permanent_lock_reason || 'قفل دائمی توسط مدیریت') : '';
+          if (nextStatus === 'available') sellableCap += 1;
+          insSeat.run(
+            newSessionId,
+            st.section_name,
+            st.section_id || '',
+            st.row_id || '',
+            st.row_label,
+            st.seat_number,
+            st.seat_code,
+            st.price_toman,
+            nextStatus,
+            st.pos_x,
+            st.pos_y,
+            st.seat_size || 34,
+            st.rotation || 0,
+            st.section_color,
+            st.is_guest_zone || 0,
+            reason
+          );
         }
+        db.prepare('UPDATE event_sessions SET capacity = ? WHERE id = ?').run(sellableCap, newSessionId);
       }
       return newSessionId;
     });
@@ -922,8 +1898,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
   router.get('/api/admin/tickets', requireSuperAdmin, (req, res) => {
     const { filter, search } = req.query;
     let sql = `
-      SELECT t.*, e.title as event_title, s.title as session_title, s.jalali_date, s.start_time,
-             o.order_number, sr.rep_code
+      SELECT t.*, e.title as event_title, s.title as session_title, s.session_date, s.jalali_date, s.start_time,
+             o.order_number, o.ticket_number as order_ticket_number, sr.rep_code
       FROM tickets t
       JOIN events e ON e.id = t.event_id
       JOIN event_sessions s ON s.id = t.session_id
@@ -932,15 +1908,17 @@ export function createExtensionsRouter(upload: multer.Multer) {
       WHERE 1=1
     `;
     const params: unknown[] = [];
-    if (filter === 'guest') sql += ' AND t.is_guest = 1';
-    else if (filter === 'used') sql += ` AND t.status = 'used'`;
-    else if (filter === 'unused') sql += ` AND t.status = 'valid'`;
-    else if (filter === 'cancelled') sql += ` AND t.status IN ('cancelled', 'refunded')`;
+    if (filter === 'guest') sql += ' AND t.is_guest = 1 AND t.deleted_at IS NULL';
+    else if (filter === 'used') sql += ` AND t.status = 'used' AND t.deleted_at IS NULL`;
+    else if (filter === 'unused') sql += ` AND t.status = 'valid' AND t.deleted_at IS NULL`;
+    else if (filter === 'cancelled') sql += ` AND (t.status IN ('cancelled', 'refunded') OR t.deleted_at IS NOT NULL)`;
+    else sql += ' AND t.deleted_at IS NULL';
 
     if (search) {
-      sql += ' AND (t.ticket_code LIKE ? OR t.buyer_name LIKE ? OR t.buyer_mobile LIKE ? OR e.title LIKE ?)';
-      const q = `%${String(search).trim()}%`;
-      params.push(q, q, q, q);
+      const normalized = normalizeDigitsToAscii(String(search).trim());
+      sql += ' AND (t.ticket_number LIKE ? OR t.ticket_code LIKE ? OR t.buyer_name LIKE ? OR t.buyer_mobile LIKE ? OR e.title LIKE ?)';
+      const q = `%${normalized}%`;
+      params.push(q, q, q, q, q);
     }
     sql += ' ORDER BY t.created_at DESC LIMIT 200';
     res.json({ tickets: db.prepare(sql).all(...params) });
@@ -1022,325 +2000,738 @@ export function createExtensionsRouter(upload: multer.Multer) {
   });
 
   // =========================================================================
-  // H. REP GUEST TICKET ISSUANCE (ZERO PAYMENT, REAL QR, OCCUPIES CAPACITY)
+  // H. SALES REPRESENTATIVE PANEL APIs (/salers — 4 SECTIONS, ZERO COMMISSIONS, ZERO LOCKS)
   // =========================================================================
 
-  router.get('/api/rep/guest-tickets', requireAuth, async (req, res) => {
-    if (req.authUser!.role !== 'sales_rep' && req.authUser!.role !== 'super_admin') {
-      res.status(403).json({ error: 'دسترسی غیرمجاز.' });
-      return;
-    }
-    const repId = req.authUser!.rep_id;
-    const isAdmin = req.authUser!.role === 'super_admin';
-    const rows = db
-      .prepare(
-        `SELECT t.*, e.title as event_title, e.venue_name, s.title as session_title, s.jalali_date, s.start_time
-         FROM tickets t
-         JOIN events e ON e.id = t.event_id
-         JOIN event_sessions s ON s.id = t.session_id
-         WHERE t.is_guest = 1 ${isAdmin ? '' : 'AND t.issued_by_rep_id = ?'}
-         ORDER BY t.created_at DESC LIMIT 80`
-      )
-      .all(...(isAdmin ? [] : [repId])) as any[];
-
-    const tickets = await Promise.all(
-      rows.map(async (t) => ({
-        ...t,
-        qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 200, margin: 1 }),
-      }))
-    );
-    res.json({ tickets });
+  const getRepAllowedSections = (user: AuthUser): Record<SellerPanelSection, boolean> => ({
+    issue: hasSellerSectionAccess(user, 'issue'),
+    tickets: hasSellerSectionAccess(user, 'tickets'),
+    online_report: hasSellerSectionAccess(user, 'online_report'),
+    check_in: hasSellerSectionAccess(user, 'check_in'),
   });
 
-  router.post('/api/rep/guest-tickets', requireAuth, async (req, res) => {
+  const ensureRepCanAccessEvent = (user: AuthUser, eventId: number): boolean => {
+    if (user.role === 'super_admin') return true;
+    if (user.permissions.includes('view_all_events')) return true;
+    return user.allowed_event_ids.includes(Number(eventId));
+  };
+
+  // List active events + sessions authorized for this Sales Representative
+  router.get('/api/rep/events', requireAuth, (req, res) => {
     const user = req.authUser!;
-    const isAdmin = user.role === 'super_admin';
-    if (!isAdmin && (user.role !== 'sales_rep' || (!user.permissions.includes('issue_guest_ticket') && !user.permissions.includes('issue_ticket')))) {
-      res.status(403).json({ error: 'شما مجوز صدور بلیت مهمان را ندارید.' });
+    if (user.role !== 'sales_rep' && user.role !== 'super_admin') {
+      res.status(403).json({ error: 'دسترسی غیرمجاز — این بخش اختصاصی نمایندگان فروش است.' });
       return;
     }
-    // Extract rep_id strictly from authenticated server session (never trust body)
-    const repId = user.rep_id || null;
-    const { sessionId, seatIds, quantity, guestName, guestMobile } = req.body || {};
+    syncEventArchiveStates();
+    const allowedSections = getRepAllowedSections(user);
+    const hasAllEvents = user.role === 'super_admin' || user.permissions.includes('view_all_events');
+
+    let activeEventsRaw: any[] = [];
+    let reportEventsRaw: any[] = [];
+
+    const eventSelectCols = `
+      e.id, e.title, e.slug, e.category_id, c.name as category_name,
+      e.cover_image, e.poster_image, e.venue_name, e.complex_name, e.province, e.city, e.district,
+      e.address, e.postal_code, e.venue_phone, e.neshan_code, e.neshan_url, e.geo_lat, e.geo_lng,
+      e.venue_snapshot_json, e.start_date, e.end_date, e.jalali_date_label, e.has_seat_map,
+      e.base_price_toman, e.sale_status, e.is_archived
+    `;
+
+    const repVisibleEventClause = `
+      COALESCE(e.is_archived, 0) = 0
+      AND (
+        e.sale_status = 'on_sale'
+        OR EXISTS (
+          SELECT 1 FROM event_sessions s
+          WHERE s.event_id = e.id AND s.status != 'cancelled'
+            AND (s.access_status = 'reps_only' OR (s.access_status IN ('public', 'draft') AND COALESCE(s.rep_access_enabled, 1) = 1))
+        )
+      )
+    `;
+
+    if (hasAllEvents) {
+      activeEventsRaw = db
+        .prepare(
+          `SELECT ${eventSelectCols}
+           FROM events e JOIN categories c ON c.id = e.category_id
+           WHERE ${repVisibleEventClause}
+           ORDER BY e.id DESC`
+        )
+        .all();
+      reportEventsRaw = db
+        .prepare(
+          `SELECT ${eventSelectCols}
+           FROM events e JOIN categories c ON c.id = e.category_id
+           WHERE e.sale_status != 'draft'
+           ORDER BY e.id DESC`
+        )
+        .all();
+    } else if (user.allowed_event_ids.length > 0) {
+      const ph = user.allowed_event_ids.map(() => '?').join(',');
+      activeEventsRaw = db
+        .prepare(
+          `SELECT ${eventSelectCols}
+           FROM events e JOIN categories c ON c.id = e.category_id
+           WHERE ${repVisibleEventClause} AND e.id IN (${ph})
+           ORDER BY e.id DESC`
+        )
+        .all(...user.allowed_event_ids);
+      reportEventsRaw = db
+        .prepare(
+          `SELECT ${eventSelectCols}
+           FROM events e JOIN categories c ON c.id = e.category_id
+           WHERE e.sale_status != 'draft' AND e.id IN (${ph})
+           ORDER BY e.id DESC`
+        )
+        .all(...user.allowed_event_ids);
+    }
+
+    const attachSessions = (rows: any[], filterForRepIssue: boolean) =>
+      rows
+        .map((ev) => {
+          const sess = db
+            .prepare(
+              `SELECT id, event_id, title, session_date, jalali_date, start_time, end_time,
+                      capacity, sold_count, COALESCE(guest_count, 0) as guest_count,
+                      price_toman, sale_type, site_commission_percent, sale_starts_at, sale_ends_at,
+                      allow_late_rep_sale, access_status, rep_access_enabled, online_sale_status, timer_enabled, status
+               FROM event_sessions
+               WHERE event_id = ?
+               ORDER BY session_date ASC, start_time ASC`
+            )
+            .all(ev.id) as any[];
+          const visibleSess = filterForRepIssue
+            ? sess.filter((s) => {
+                if (user.role === 'super_admin') return true;
+                if (s.status === 'cancelled') return false;
+                const acc = String(s.access_status || 'public');
+                const repOn = Number(s.rep_access_enabled ?? 1) === 1;
+                return acc === 'reps_only' || ((acc === 'public' || acc === 'draft') && repOn);
+              })
+            : sess;
+          return {
+            ...ev,
+            neshan_resolved_url: resolveSafeNeshanUrl(ev),
+            sessions: visibleSess.map((s) => ({ ...s, availability: evaluateSessionAvailability(s, user) })),
+          };
+        })
+        .filter((ev) => !filterForRepIssue || ev.sessions.length > 0 || ev.sale_status === 'on_sale');
+
+    res.json({
+      repCode: user.rep_code,
+      allowedSections,
+      events: attachSessions(activeEventsRaw, true),
+      reportEvents: attachSessions(reportEventsRaw, false),
+    });
+  });
+
+  // Direct Rep Ticket Issuance (no gateway, no price override, authoritative DB price, atomic BEGIN IMMEDIATE)
+  const handleRepIssueTickets = async (req: Request, res: express.Response, requireStrictFields: boolean) => {
+    const user = req.authUser!;
+    if (!hasSellerSectionAccess(user, 'issue')) {
+      res.status(403).json({ error: 'شما مجوز دسترسی به بخش صدور بلیت را ندارید.' });
+      return;
+    }
+
+    const b = req.body || {};
+    const sessionId = Number(b.sessionId || 0);
     if (!sessionId) {
       res.status(400).json({ error: 'انتخاب سانس الزامی است.' });
       return;
     }
 
+    const firstName = String(b.buyerFirstName ?? b.firstName ?? '').trim();
+    const lastName = String(b.buyerLastName ?? b.lastName ?? '').trim();
+    const fallbackGuestName = String(b.guestName || '').trim();
+    const rawMobile = String(b.buyerMobile ?? b.guestMobile ?? b.mobile ?? '').trim();
+
+    let finalBuyerName = `${firstName} ${lastName}`.trim();
+    let finalBuyerMobile = normalizeIranMobile(rawMobile);
+
+    if (requireStrictFields) {
+      if (!firstName || !lastName) {
+        res.status(400).json({ error: 'نام و نام خانوادگی خریدار هر دو الزامی هستند.' });
+        return;
+      }
+      if (!finalBuyerMobile) {
+        res.status(400).json({ error: 'شماره تماس خریدار باید شماره موبایل معتبر ایران (۱۱ رقم با ۰۹) باشد.' });
+        return;
+      }
+    } else {
+      finalBuyerName = finalBuyerName || fallbackGuestName || 'مهمان ویژه';
+      finalBuyerMobile = finalBuyerMobile || normalizeIranMobile(user.mobile || '') || '09000000000';
+    }
+
+    const repId = user.rep_id || null;
+
     try {
       const issueTx = db.transaction(() => {
-        syncExpiredHoldsAndLocks();
-        const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(Number(sessionId)) as any;
-        if (!session) throw new Error('سانس یافت نشد.');
-
-        const avail = evaluateSessionAvailability(session, user);
-        if (avail.effective_status === 'cancelled' || avail.effective_status === 'paused') {
-          throw new Error(avail.reason);
+        const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(sessionId) as any;
+        if (!session) {
+          throw Object.assign(new Error('سانس یافت نشد.'), { statusCode: 404 });
         }
 
-        // Enforce allowed events for sales_rep
-        if (!isAdmin && !user.permissions.includes('view_all_events') && !user.allowed_event_ids.includes(session.event_id)) {
-          throw new Error('شما به این رویداد دسترسی ندارید.');
+        if (!ensureRepCanAccessEvent(user, Number(session.event_id))) {
+          throw Object.assign(new Error('شما به این رویداد دسترسی ندارید.'), { statusCode: 403 });
+        }
+
+        const avail = evaluateSessionAvailability(session, user);
+        if (!avail.can_buy) {
+          throw Object.assign(new Error(avail.reason || 'امکان صدور بلیت برای این سانس فعال نیست.'), { statusCode: 409 });
         }
 
         const isSeated = (session.sale_type || 'seated') === 'seated';
-        const finalGuestName = String(guestName || 'مهمان ویژه').trim();
-        const finalGuestMobile = String(guestMobile || user.mobile || '09000000000').trim();
         const issued: any[] = [];
+        const tplSnap = getEffectiveTicketTemplate(session.event_id);
+        const tplSnapJson = JSON.stringify(tplSnap);
+        const repBatchKey = `REPBATCH-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+        const sharedTicketNumber = generateUnique8DigitTicketNumber(null, repBatchKey);
 
         const insTicket = db.prepare(`
           INSERT INTO tickets (
-            ticket_code, qr_token, order_id, event_id, session_id, seat_label, section_name,
+            ticket_code, ticket_number, rep_batch_key, reservation_code, qr_token, order_id, event_id, session_id, seat_label, section_name,
+            row_label, seat_number, sale_type, template_version, template_snapshot_json,
             buyer_name, buyer_mobile, price_toman, is_guest, issued_by_rep_id, status
-          ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, 1, ?, 'valid')
+          ) VALUES (?, ?, ?, '', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'valid')
         `);
         const logSeatHist = db.prepare(`
           INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, actor_user_id, note)
-          VALUES (?, ?, ?, ?, 'guest', ?, ?)
+          VALUES (?, ?, ?, 'available', 'guest', ?, ?)
         `);
 
         if (isSeated) {
-          const ids: number[] = Array.isArray(seatIds) ? seatIds.map(Number) : [];
-          if (ids.length === 0 || ids.length > 20) throw new Error('حداقل ۱ و حداکثر ۲۰ صندلی انتخاب کنید.');
-          const ph = ids.map(() => '?').join(',');
-          const seats = db.prepare(`SELECT * FROM hall_seats WHERE session_id = ? AND id IN (${ph})`).all(session.id, ...ids) as any[];
-          if (seats.length !== ids.length) throw new Error('صندلی‌های انتخاب‌شده معتبر نیستند.');
+          const ids: number[] = Array.isArray(b.seatIds)
+            ? Array.from(new Set(b.seatIds.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)))
+            : [];
+          if (ids.length === 0 || ids.length > 20) {
+            throw Object.assign(new Error('حداقل ۱ و حداکثر ۲۰ صندلی انتخاب کنید.'), { statusCode: 400 });
+          }
 
-          for (const st of seats) {
-            // Allow issuing guest ticket on available seat OR on a seat locked by THIS SAME rep!
-            const isLockedByMe = st.status === 'locked' && repId && st.issued_by_rep_id === repId;
-            if (st.status !== 'available' && !isLockedByMe) {
-              throw new Error(`صندلی ${st.seat_code} آزاد نیست و امکان صدور بلیت مهمان برای آن وجود ندارد.`);
+          const ph = ids.map(() => '?').join(',');
+          const seats = db
+            .prepare(
+              `SELECT * FROM hall_seats WHERE session_id = ? AND id IN (${ph})
+               ORDER BY row_label ASC, seat_number ASC, id ASC`
+            )
+            .all(session.id, ...ids) as any[];
+          if (seats.length !== ids.length) {
+            throw Object.assign(new Error('برخی از صندلی‌های انتخاب‌شده معتبر نیستند.'), { statusCode: 400 });
+          }
+
+          const evRules = getEventPricingRules(Number(session.event_id), Number(session.price_toman || 0));
+          const permLockedSet = new Set(evRules.permanent_locked_seats || []);
+
+          for (let idx = 0; idx < seats.length; idx += 1) {
+            const st = seats[idx];
+            if (st.status === 'permanent_locked' || permLockedSet.has(st.seat_code)) {
+              throw Object.assign(
+                new Error(`صندلی ${st.seat_code} به‌صورت دائمی توسط مدیریت قفل شده و قابل صدور نیست.`),
+                { statusCode: 409 }
+              );
             }
-            if (isLockedByMe && st.lock_id) {
-              db.prepare(`UPDATE seat_locks SET status = 'released', released_at = datetime('now'), released_by_user_id = ? WHERE id = ?`).run(user.id, st.lock_id);
+            if (st.status !== 'available') {
+              throw Object.assign(
+                new Error(`صندلی ${st.seat_code} دیگر آزاد نیست و هم‌زمان توسط کاربر یا نماینده دیگری ثبت شده است.`),
+                { statusCode: 409 }
+              );
             }
-            const ticketCode = `GST-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${crypto.randomInt(100, 999)}`;
-            const qrToken = `TIKAMA:GUEST:${ticketCode}:${crypto.randomBytes(8).toString('hex')}`;
-            const tInfo = insTicket.run(ticketCode, qrToken, session.event_id, session.id, st.seat_code, st.section_name, finalGuestName, finalGuestMobile, repId);
+
+            // Authoritative DB price strictly from seat or session (client cannot override)
+            const authoritativePrice = Math.max(0, Number(st.price_toman || session.price_toman || 0));
+            const ticketCode = `REP-${sharedTicketNumber}-${String(idx + 1).padStart(2, '0')}`;
+            const qrToken = generateTicketNumberQrToken(sharedTicketNumber, Number(session.event_id), Number(session.id));
+
+            const tInfo = insTicket.run(
+              ticketCode,
+              sharedTicketNumber,
+              repBatchKey,
+              qrToken,
+              session.event_id,
+              session.id,
+              st.seat_code,
+              st.section_name,
+              st.row_label || '',
+              st.seat_number > 0 ? String(st.seat_number) : '',
+              'seated',
+              tplSnap.version,
+              tplSnapJson,
+              finalBuyerName,
+              finalBuyerMobile,
+              authoritativePrice,
+              repId
+            );
             const ticketId = Number(tInfo.lastInsertRowid);
 
-            db.prepare(`UPDATE hall_seats SET status = 'guest', guest_ticket_id = ?, issued_by_rep_id = ?, lock_id = NULL, held_by_session = NULL, held_until = NULL WHERE id = ?`).run(
-              ticketId,
-              repId,
-              st.id
+            const seatUpd = db
+              .prepare(
+                `UPDATE hall_seats
+                 SET status = 'guest', guest_ticket_id = ?, issued_by_rep_id = ?
+                 WHERE id = ? AND session_id = ? AND status = 'available'`
+              )
+              .run(ticketId, repId, st.id, session.id);
+
+            if (seatUpd.changes !== 1) {
+              throw Object.assign(new Error(`تداخل هم‌زمانی روی صندلی ${st.seat_code}؛ لطفاً نقشه را به‌روزرسانی کنید.`), { statusCode: 409 });
+            }
+
+            logSeatHist.run(session.id, st.id, st.seat_code, user.id, `صدور مستقیم بلیت نماینده (${sharedTicketNumber})`);
+            issued.push(
+              db
+                .prepare(
+                  `SELECT t.*, e.title as event_title, e.venue_name, e.city, e.address, s.title as session_title, s.session_date, s.jalali_date, s.start_time
+                   FROM tickets t
+                   JOIN events e ON e.id = t.event_id
+                   JOIN event_sessions s ON s.id = t.session_id
+                   WHERE t.id = ?`
+                )
+                .get(ticketId)
             );
-            logSeatHist.run(session.id, st.id, st.seat_code, st.status, user.id, `صدور بلیت مهمان (${ticketCode})`);
-            issued.push(db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticketId));
           }
+
+          const newGuestCount = Number(session.guest_count || 0) + issued.length;
+          const totalUsed = Number(session.sold_count || 0) + newGuestCount;
+          db.prepare(
+            `UPDATE event_sessions
+             SET guest_count = ?, status = CASE WHEN ? >= capacity THEN 'sold_out' ELSE status END
+             WHERE id = ?`
+          ).run(newGuestCount, totalUsed, session.id);
         } else {
-          const qty = Math.max(1, Math.min(20, Number(quantity || 1)));
-          if (avail.remaining_capacity < qty) {
-            throw new Error(`ظرفیت باقی‌مانده (${avail.remaining_capacity}) برای صدور ${qty} بلیت مهمان کافی نیست.`);
+          const qty = Math.max(1, Math.min(20, Number(b.quantity || 1)));
+          const authoritativePrice = Math.max(0, Number(session.price_toman || 0));
+
+          const capUpd = db
+            .prepare(
+              `UPDATE event_sessions
+               SET guest_count = COALESCE(guest_count, 0) + ?,
+                   status = CASE WHEN (sold_count + COALESCE(guest_count, 0) + ?) >= capacity THEN 'sold_out' ELSE status END
+               WHERE id = ? AND (sold_count + COALESCE(guest_count, 0) + ?) <= capacity`
+            )
+            .run(qty, qty, session.id, qty);
+
+          if (capUpd.changes !== 1) {
+            throw Object.assign(
+              new Error(`ظرفیت باقی‌مانده (${avail.remaining_capacity}) برای صدور ${qty} بلیت کافی نیست.`),
+              { statusCode: 409 }
+            );
           }
+
+          const baseGuestOffset = Number(session.guest_count || 0);
           for (let i = 1; i <= qty; i++) {
-            const ticketCode = `GST-${crypto.randomBytes(3).toString('hex').toUpperCase()}-${crypto.randomInt(100, 999)}`;
-            const qrToken = `TIKAMA:GUEST:${ticketCode}:${crypto.randomBytes(8).toString('hex')}`;
-            const tInfo = insTicket.run(ticketCode, qrToken, session.event_id, session.id, `مهمان #${(session.guest_count || 0) + i}`, 'بلیت مهمان (ظرفیت آزاد)', finalGuestName, finalGuestMobile, repId);
-            issued.push(db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(tInfo.lastInsertRowid)));
+            const ticketCode = `REP-${sharedTicketNumber}-${String(i).padStart(2, '0')}`;
+            const qrToken = generateTicketNumberQrToken(sharedTicketNumber, Number(session.event_id), Number(session.id));
+            const tInfo = insTicket.run(
+              ticketCode,
+              sharedTicketNumber,
+              repBatchKey,
+              qrToken,
+              session.event_id,
+              session.id,
+              `پذیرش آزاد #${baseGuestOffset + i}`,
+              'ورودی آزاد',
+              '',
+              '',
+              'capacity',
+              tplSnap.version,
+              tplSnapJson,
+              finalBuyerName,
+              finalBuyerMobile,
+              authoritativePrice,
+              repId
+            );
+            const ticketId = Number(tInfo.lastInsertRowid);
+            issued.push(
+              db
+                .prepare(
+                  `SELECT t.*, e.title as event_title, e.venue_name, e.city, e.address, s.title as session_title, s.session_date, s.jalali_date, s.start_time
+                   FROM tickets t
+                   JOIN events e ON e.id = t.event_id
+                   JOIN event_sessions s ON s.id = t.session_id
+                   WHERE t.id = ?`
+                )
+                .get(ticketId)
+            );
           }
         }
 
-        const newGuestCount = (session.guest_count || 0) + issued.length;
-        const totalUsed = session.sold_count + newGuestCount;
-        db.prepare(`UPDATE event_sessions SET guest_count = ?, status = CASE WHEN ? >= capacity THEN 'sold_out' ELSE status END WHERE id = ?`).run(
-          newGuestCount,
-          totalUsed,
-          session.id
-        );
         db.prepare(`INSERT INTO capacity_change_history (session_id, delta, reason, actor_user_id) VALUES (?, ?, ?, ?)`).run(
           session.id,
           -issued.length,
-          `صدور ${issued.length} بلیت مهمان توسط ${user.full_name}`,
+          `صدور ${issued.length} بلیت توسط نماینده (${user.full_name} - شماره بلیت: ${sharedTicketNumber})`,
           user.id
         );
 
-        writeAuditLog(user.id, user.full_name, 'guest_tickets_issued', 'session', session.id, { count: issued.length, repId, guestName: finalGuestName }, req.ip);
+        writeAuditLog(
+          user.id,
+          user.full_name,
+          'rep_tickets_issued',
+          'session',
+          session.id,
+          { count: issued.length, repId, ticketNumber: sharedTicketNumber, buyerName: finalBuyerName },
+          req.ip
+        );
+
         return issued;
       });
 
       const tickets = issueTx.immediate();
       const withQr = await Promise.all(
-        tickets.map(async (t: any) => ({
-          ...t,
-          qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 220, margin: 1 }),
-        }))
+        tickets.map(async (t: any) => {
+          const dp = formatJalaliSessionDate(t.session_date, t.jalali_date);
+          return {
+            id: t.id,
+            ticket_number: t.ticket_number || t.ticket_code,
+            ticket_code: t.ticket_code,
+            buyer_name: t.buyer_name,
+            row_label: t.row_label || '',
+            seat_number: t.seat_number || '',
+            seat_label: t.seat_label || '',
+            section_name: t.section_name || '',
+            sale_type: t.sale_type || 'seated',
+            event_id: t.event_id,
+            session_id: t.session_id,
+            event_title: t.event_title,
+            session_title: t.session_title,
+            session_date: t.session_date,
+            jalali_date: t.jalali_date,
+            weekday_fa: dp.weekdayFa,
+            formatted_date_fa: dp.fullDateFa,
+            start_time: t.start_time,
+            status: t.status,
+            created_at: t.created_at,
+            qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 220, margin: 1 }),
+          };
+        })
       );
-      res.json({ ok: true, tickets: withQr });
+      res.json({ ok: true, ticketNumber: withQr[0]?.ticket_number || '', tickets: withQr });
     } catch (err: any) {
-      res.status(409).json({ error: err.message });
+      res.status(err?.statusCode || 409).json({ error: err.message || 'خطا در صدور بلیت' });
     }
-  });
+  };
 
-  // =========================================================================
-  // I. REP SEAT LOCKING (NO TICKET, NO QR, NO REVENUE, STRICT OWNERSHIP)
-  // =========================================================================
+  router.post('/api/rep/tickets', requireAuth, (req, res) => handleRepIssueTickets(req, res, true));
+  router.post('/api/rep/guest-tickets', requireAuth, (req, res) => handleRepIssueTickets(req, res, false));
 
-  router.get('/api/rep/seat-locks', requireAuth, (req, res) => {
-    syncExpiredHoldsAndLocks();
-    if (req.authUser!.role !== 'sales_rep' || !req.authUser!.rep_id) {
-      res.status(403).json({ error: 'این بخش اختصاصی نمایندگان فروش است.' });
-      return;
-    }
-    const locks = db
-      .prepare(
-        `SELECT sl.*, e.title as event_title, s.title as session_title, s.jalali_date, s.start_time
-         FROM seat_locks sl
-         JOIN events e ON e.id = sl.event_id
-         JOIN event_sessions s ON s.id = sl.session_id
-         WHERE sl.rep_id = ?
-         ORDER BY sl.created_at DESC LIMIT 80`
-      )
-      .all(req.authUser!.rep_id);
-    res.json({ locks });
-  });
-
-  router.post('/api/rep/seat-locks', requireAuth, (req, res) => {
+  // Issued Tickets List (STRICTLY rep's own active issued tickets, NO prices/fees/totals/commissions)
+  const handleRepListTickets = (req: Request, res: express.Response) => {
     const user = req.authUser!;
-    if (user.role !== 'sales_rep' || !user.rep_id) {
-      res.status(403).json({ error: 'فقط نمایندگان فروش فعال می‌توانند صندلی را قفل نمایند.' });
-      return;
-    }
-    if (!user.permissions.includes('lock_seats') && !user.permissions.includes('sell_ticket')) {
-      res.status(403).json({ error: 'شما مجوز قفل کردن صندلی را ندارید.' });
+    if (!hasSellerSectionAccess(user, 'tickets')) {
+      res.status(403).json({ error: 'شما مجوز دسترسی به بخش بلیت‌های صادرشده را ندارید.' });
       return;
     }
 
-    const { sessionId, seatIds, durationMinutes, note } = req.body || {};
-    const cfg = getSystemSettingsMap();
-    const maxMin = Math.max(5, Number(cfg.max_rep_lock_minutes || 120));
-    const reqMin = Math.max(5, Math.min(maxMin, Number(durationMinutes || 30)));
-    const ids: number[] = Array.isArray(seatIds) ? seatIds.map(Number) : [];
+    const eventId = req.query.eventId ? Number(req.query.eventId) : null;
+    const sessionId = req.query.sessionId ? Number(req.query.sessionId) : null;
+    const search = String(req.query.search || '').trim();
 
-    if (!sessionId || ids.length === 0 || ids.length > 20) {
-      res.status(400).json({ error: 'سانس و حداقل ۱ تا ۲۰ صندلی باید انتخاب شوند.' });
+    if (eventId && !ensureRepCanAccessEvent(user, eventId)) {
+      res.status(403).json({ error: 'شما به رویداد انتخاب‌شده دسترسی ندارید.' });
       return;
     }
+
+    const isAdmin = user.role === 'super_admin' && !user.rep_id;
+    let whereSql = `WHERE t.deleted_at IS NULL AND t.status != 'cancelled' AND t.order_id IS NULL`;
+    const params: unknown[] = [];
+
+    if (!isAdmin) {
+      if (!user.rep_id) {
+        res.status(403).json({ error: 'پروفایل نماینده فروش به این حساب متصل نیست.' });
+        return;
+      }
+      whereSql += ' AND t.issued_by_rep_id = ?';
+      params.push(user.rep_id);
+    } else {
+      whereSql += ' AND t.issued_by_rep_id IS NOT NULL';
+    }
+
+    if (eventId) {
+      whereSql += ' AND t.event_id = ?';
+      params.push(eventId);
+    }
+    if (sessionId) {
+      whereSql += ' AND t.session_id = ?';
+      params.push(sessionId);
+    }
+    if (search) {
+      const normalizedSearch = normalizeDigitsToAscii(search);
+      const q = `%${normalizedSearch}%`;
+      whereSql += ' AND (t.ticket_number LIKE ? OR t.ticket_code LIKE ? OR t.buyer_name LIKE ? OR t.seat_label LIKE ?)';
+      params.push(q, q, q, q);
+    }
+
+    // Strictly select ONLY non-financial display fields (zero price_toman, zero totals, zero commissions)
+    const rows = (
+      db
+        .prepare(
+          `SELECT t.id, t.ticket_number, t.ticket_code, t.buyer_name, t.row_label, t.seat_number,
+                  t.seat_label, t.section_name, t.sale_type, t.event_id, t.session_id,
+                  e.title as event_title, s.title as session_title, s.session_date, s.jalali_date, s.start_time,
+                  t.status, t.created_at
+           FROM tickets t
+           JOIN events e ON e.id = t.event_id
+           JOIN event_sessions s ON s.id = t.session_id
+           ${whereSql}
+           ORDER BY t.id DESC
+           LIMIT 200`
+        )
+        .all(...params) as any[]
+    ).map((r) => {
+      const dp = formatJalaliSessionDate(r.session_date, r.jalali_date);
+      return {
+        ...r,
+        ticket_number: r.ticket_number || r.ticket_code,
+        weekday_fa: dp.weekdayFa,
+        formatted_date_fa: dp.fullDateFa,
+      };
+    });
+
+    let countSql = `SELECT COUNT(*) as c FROM tickets t ${whereSql}`;
+    const totalCount = (db.prepare(countSql).get(...params) as { c: number })?.c || 0;
+
+    res.json({
+      tickets: rows,
+      totalInSession: totalCount,
+    });
+  };
+
+  router.get('/api/rep/tickets', requireAuth, handleRepListTickets);
+  router.get('/api/rep/guest-tickets', requireAuth, handleRepListTickets);
+
+  // Soft Delete Rep Issued Ticket (ownership + non-used + non-online + release seat + restore capacity + full audit log)
+  router.delete('/api/rep/tickets/:id', requireAuth, (req, res) => {
+    const user = req.authUser!;
+    if (!hasSellerSectionAccess(user, 'tickets')) {
+      res.status(403).json({ error: 'شما مجوز حذف بلیت در پنل نماینده را ندارید.' });
+      return;
+    }
+
+    const ticketId = Number(req.params.id);
+    const reason = String(req.body?.reason || req.query.reason || 'حذف توسط نماینده فروش').trim();
 
     try {
-      const lockTx = db.transaction(() => {
-        syncExpiredHoldsAndLocks();
-        const session = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(Number(sessionId)) as any;
-        if (!session) throw new Error('سانس یافت نشد.');
-        if (!user.permissions.includes('view_all_events') && !user.allowed_event_ids.includes(session.event_id)) {
-          throw new Error('شما به این رویداد دسترسی ندارید.');
+      const delTx = db.transaction(() => {
+        const ticket = db.prepare(`SELECT * FROM tickets WHERE id = ?`).get(ticketId) as any;
+        if (!ticket) {
+          throw Object.assign(new Error('بلیت مورد نظر یافت نشد.'), { statusCode: 404 });
         }
 
-        const ph = ids.map(() => '?').join(',');
-        const seats = db.prepare(`SELECT * FROM hall_seats WHERE session_id = ? AND id IN (${ph})`).all(session.id, ...ids) as any[];
-        if (seats.length !== ids.length) throw new Error('صندلی‌های انتخاب‌شده معتبر نیستند.');
-
-        const insLock = db.prepare(`
-          INSERT INTO seat_locks (event_id, session_id, seat_id, seat_code, rep_id, created_by_user_id, duration_minutes, expires_at, status, note)
-          VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', '+' || ? || ' minutes'), 'active', ?)
-        `);
-        const updSeat = db.prepare(`UPDATE hall_seats SET status = 'locked', lock_id = ?, issued_by_rep_id = ? WHERE id = ?`);
-        const logHist = db.prepare(`
-          INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, actor_user_id, note)
-          VALUES (?, ?, ?, 'available', 'locked', ?, ?)
-        `);
-
-        const createdLocks: any[] = [];
-        for (const st of seats) {
-          if (st.status !== 'available') {
-            throw new Error(`صندلی ${st.seat_code} آزاد نیست و قابل قفل کردن نمی‌باشد.`);
-          }
-          const info = insLock.run(session.event_id, session.id, st.id, st.seat_code, user.rep_id, user.id, reqMin, reqMin, String(note || ''));
-          const lockId = Number(info.lastInsertRowid);
-          updSeat.run(lockId, user.rep_id, st.id);
-          logHist.run(session.id, st.id, st.seat_code, user.id, `قفل صندلی توسط نماینده به مدت ${reqMin} دقیقه`);
-          createdLocks.push(db.prepare('SELECT * FROM seat_locks WHERE id = ?').get(lockId));
+        if (user.role !== 'super_admin' && Number(ticket.issued_by_rep_id || 0) !== Number(user.rep_id || -1)) {
+          throw Object.assign(new Error('شما مجاز به حذف بلیت صادرشده توسط نماینده دیگر نیستید.'), { statusCode: 403 });
         }
 
-        writeAuditLog(user.id, user.full_name, 'rep_seats_locked', 'session', session.id, { seatCount: createdLocks.length, durationMinutes: reqMin }, req.ip);
-        return createdLocks;
+        if (ticket.deleted_at || ticket.status === 'cancelled') {
+          throw Object.assign(new Error('این بلیت قبلاً حذف یا لغو شده است.'), { statusCode: 409 });
+        }
+
+        if (ticket.order_id != null || Number(ticket.is_guest || 0) === 0) {
+          throw Object.assign(new Error('بلیت‌های خریداری‌شده از درگاه آنلاین قابل حذف از پنل نماینده نیستند.'), { statusCode: 403 });
+        }
+
+        if (ticket.status === 'used') {
+          throw Object.assign(new Error('این بلیت قبلاً در گیت ورودی اسکن و استفاده شده و امکان حذف آن وجود ندارد.'), { statusCode: 409 });
+        }
+
+        db.prepare(
+          `UPDATE tickets
+           SET deleted_at = datetime('now'),
+               deleted_by_user_id = ?,
+               deleted_by_rep_id = ?,
+               delete_reason = ?,
+               status = 'cancelled'
+           WHERE id = ? AND deleted_at IS NULL`
+        ).run(user.id, user.rep_id || null, reason, ticketId);
+
+        let seatIdReleased: number | null = null;
+        const seatRow = db
+          .prepare(`SELECT id, seat_code, status FROM hall_seats WHERE session_id = ? AND guest_ticket_id = ?`)
+          .get(ticket.session_id, ticketId) as { id: number; seat_code: string; status: string } | undefined;
+
+        if (seatRow) {
+          seatIdReleased = seatRow.id;
+          db.prepare(
+            `UPDATE hall_seats
+             SET status = 'available', guest_ticket_id = NULL, issued_by_rep_id = NULL
+             WHERE id = ? AND status = 'guest'`
+          ).run(seatRow.id);
+
+          db.prepare(
+            `INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, actor_user_id, note)
+             VALUES (?, ?, ?, 'guest', 'available', ?, ?)`
+          ).run(ticket.session_id, seatRow.id, seatRow.seat_code, user.id, `آزادسازی خودکار در پی حذف بلیت (${ticket.ticket_code})`);
+        }
+
+        db.prepare(
+          `UPDATE event_sessions
+           SET guest_count = MAX(0, COALESCE(guest_count, 0) - 1),
+               status = CASE WHEN status = 'sold_out' THEN 'on_sale' ELSE status END
+           WHERE id = ?`
+        ).run(ticket.session_id);
+
+        db.prepare(`INSERT INTO capacity_change_history (session_id, delta, reason, actor_user_id) VALUES (?, 1, ?, ?)`).run(
+          ticket.session_id,
+          `بازگرداندن ظرفیت پس از حذف بلیت نماینده (${ticket.ticket_code})`,
+          user.id
+        );
+
+        db.prepare(
+          `INSERT INTO ticket_deletion_logs (
+            ticket_id, ticket_code, rep_id, deleted_by_user_id, event_id, session_id,
+            row_label, seat_number, seat_label, buyer_name, reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          ticketId,
+          ticket.ticket_code,
+          ticket.issued_by_rep_id || user.rep_id || null,
+          user.id,
+          ticket.event_id,
+          ticket.session_id,
+          ticket.row_label || '',
+          ticket.seat_number || '',
+          ticket.seat_label || '',
+          ticket.buyer_name || '',
+          reason
+        );
+
+        writeAuditLog(
+          user.id,
+          user.full_name,
+          'rep_ticket_deleted',
+          'ticket',
+          ticketId,
+          { ticket_code: ticket.ticket_code, session_id: ticket.session_id, seat_label: ticket.seat_label, reason },
+          req.ip
+        );
+
+        return { ticketId, ticketCode: ticket.ticket_code, seatReleased: Boolean(seatIdReleased) };
       });
 
-      const locks = lockTx.immediate();
-      res.json({ ok: true, locks });
+      const outcome = delTx.immediate();
+      res.json({ ok: true, message: 'بلیت با موفقیت حذف شد', ...outcome });
     } catch (err: any) {
-      res.status(409).json({ error: err.message });
+      res.status(err?.statusCode || 409).json({ error: err.message || 'خطا در حذف بلیت' });
     }
   });
 
-  // Rep can ONLY release their OWN lock (403 on other rep's lock!)
-  router.post('/api/rep/seat-locks/:id/release', requireAuth, (req, res) => {
+  // Read-only Online Sales Report (STRICTLY paid online_gateway orders, excludes rep-issued/guest/offline, preserves historical site_fee_toman)
+  router.get('/api/rep/online-report', requireAuth, (req, res) => {
     const user = req.authUser!;
-    const lockId = Number(req.params.id);
-    const lock = db.prepare('SELECT * FROM seat_locks WHERE id = ?').get(lockId) as any;
-    if (!lock) {
-      res.status(404).json({ error: 'قفل مورد نظر یافت نشد.' });
-      return;
-    }
-    if (user.role !== 'super_admin' && lock.rep_id !== user.rep_id) {
-      res.status(403).json({ error: 'شما مجاز به آزاد کردن قفل صندلی نماینده دیگر نیستید.' });
-      return;
-    }
-    if (lock.status !== 'active') {
-      res.status(400).json({ error: 'این قفل دیگر فعال نیست.' });
+    if (!hasSellerSectionAccess(user, 'online_report')) {
+      res.status(403).json({ error: 'شما مجوز دسترسی به گزارش فروش اینترنتی را ندارید.' });
       return;
     }
 
-    const releaseTx = db.transaction(() => {
-      db.prepare(`UPDATE seat_locks SET status = 'released', released_at = datetime('now'), released_by_user_id = ? WHERE id = ?`).run(user.id, lockId);
-      db.prepare(`UPDATE hall_seats SET status = 'available', lock_id = NULL, issued_by_rep_id = NULL WHERE id = ? AND status = 'locked' AND lock_id = ?`).run(lock.seat_id, lockId);
-      db.prepare(`UPDATE event_sessions SET status = 'on_sale' WHERE id = ? AND status = 'sold_out'`).run(lock.session_id);
-      db.prepare(`INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, actor_user_id, note) VALUES (?, ?, ?, 'locked', 'available', ?, 'آزادسازی قفل صندلی')`).run(
-        lock.session_id,
-        lock.seat_id,
-        lock.seat_code,
-        user.id
-      );
-      writeAuditLog(user.id, user.full_name, 'seat_lock_released', 'seat_lock', lockId, { seat_code: lock.seat_code }, req.ip);
-    });
-    releaseTx.immediate();
-    res.json({ ok: true });
-  });
+    const eventId = req.query.eventId ? Number(req.query.eventId) : null;
+    const sessionId = req.query.sessionId ? Number(req.query.sessionId) : null;
+    const fromDate = String(req.query.fromDate || '').trim();
+    const toDate = String(req.query.toDate || '').trim();
+    const mode = req.query.mode === 'session' ? 'session' : 'overall';
 
-  // Super Admin Seat Locks Manager (view all active/expired/released & release any)
-  router.get('/api/admin/seat-locks', requireSuperAdmin, (req, res) => {
-    syncExpiredHoldsAndLocks();
-    const status = String(req.query.status || 'all');
-    let sql = `
-      SELECT sl.*, e.title as event_title, s.title as session_title, s.jalali_date, s.start_time,
-             sr.rep_code, u.full_name as rep_name
-      FROM seat_locks sl
-      JOIN events e ON e.id = sl.event_id
-      JOIN event_sessions s ON s.id = sl.session_id
-      JOIN sales_representatives sr ON sr.id = sl.rep_id
-      JOIN users u ON u.id = sr.user_id
-      WHERE 1=1
+    if (eventId && !ensureRepCanAccessEvent(user, eventId)) {
+      res.status(403).json({ error: 'شما به گزارش مالی این رویداد دسترسی ندارید.' });
+      return;
+    }
+
+    const hasAllEvents = user.role === 'super_admin' || user.permissions.includes('view_all_events');
+    if (!hasAllEvents && user.allowed_event_ids.length === 0) {
+      res.json({
+        mode,
+        summary: { online_tickets_count: 0, total_online_sales_toman: 0, total_site_fee_toman: 0, net_final_toman: 0 },
+        eventsSummary: [],
+        sessionsBreakdown: [],
+      });
+      return;
+    }
+
+    let whereSql = `
+      WHERE o.channel = 'online'
+        AND o.payment_method = 'online_gateway'
+        AND o.status IN ('paid', 'completed')
+        AND COALESCE(o.is_guest, 0) = 0
     `;
     const params: unknown[] = [];
-    if (status !== 'all') {
-      sql += ' AND sl.status = ?';
-      params.push(status);
-    }
-    sql += ' ORDER BY sl.created_at DESC LIMIT 200';
-    res.json({ locks: db.prepare(sql).all(...params) });
-  });
 
-  router.post('/api/admin/seat-locks/:id/release', requireSuperAdmin, (req, res) => {
-    const lockId = Number(req.params.id);
-    const lock = db.prepare('SELECT * FROM seat_locks WHERE id = ?').get(lockId) as any;
-    if (!lock) {
-      res.status(404).json({ error: 'قفل یافت نشد.' });
-      return;
+    if (!hasAllEvents) {
+      const ph = user.allowed_event_ids.map(() => '?').join(',');
+      whereSql += ` AND o.event_id IN (${ph})`;
+      params.push(...user.allowed_event_ids);
     }
-    const tx = db.transaction(() => {
-      db.prepare(`UPDATE seat_locks SET status = 'released', released_at = datetime('now'), released_by_user_id = ? WHERE id = ?`).run(req.authUser!.id, lockId);
-      db.prepare(`UPDATE hall_seats SET status = 'available', lock_id = NULL, issued_by_rep_id = NULL WHERE id = ? AND status = 'locked'`).run(lock.seat_id);
-      db.prepare(`UPDATE event_sessions SET status = 'on_sale' WHERE id = ? AND status = 'sold_out'`).run(lock.session_id);
-      db.prepare(`INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, actor_user_id, note) VALUES (?, ?, ?, 'locked', 'available', ?, 'آزادسازی اجباری توسط سوپر ادمین')`).run(
-        lock.session_id,
-        lock.seat_id,
-        lock.seat_code,
-        req.authUser!.id
-      );
-      writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'admin_seat_lock_released', 'seat_lock', lockId, { seat_code: lock.seat_code }, req.ip);
+
+    if (eventId) {
+      whereSql += ' AND o.event_id = ?';
+      params.push(eventId);
+    }
+    if (sessionId) {
+      whereSql += ' AND o.session_id = ?';
+      params.push(sessionId);
+    }
+    if (fromDate && /^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
+      whereSql += ` AND date(COALESCE(o.paid_at, o.created_at)) >= ?`;
+      params.push(fromDate);
+    }
+    if (toDate && /^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      whereSql += ` AND date(COALESCE(o.paid_at, o.created_at)) <= ?`;
+      params.push(toDate);
+    }
+
+    const eventsSummary = db
+      .prepare(
+        `SELECT e.id as event_id,
+                e.title as event_title,
+                ROUND(AVG(CASE WHEN COALESCE(o.site_fee_percent, 0) > 0 THEN o.site_fee_percent ELSE COALESCE(s.site_commission_percent, 5) END), 2) as site_fee_percent,
+                COALESCE(SUM(o.ticket_count), 0) as online_tickets_count,
+                COALESCE(SUM(o.total_toman), 0) as total_online_sales_toman,
+                COALESCE(SUM(o.site_fee_toman), 0) as total_site_fee_toman,
+                COALESCE(SUM(o.total_toman - o.site_fee_toman), 0) as net_final_toman,
+                COUNT(o.id) as orders_count
+         FROM orders o
+         JOIN events e ON e.id = o.event_id
+         JOIN event_sessions s ON s.id = o.session_id
+         ${whereSql}
+         GROUP BY e.id
+         ORDER BY total_online_sales_toman DESC, e.id DESC`
+      )
+      .all(...params) as any[];
+
+    const sessionsBreakdown = db
+      .prepare(
+        `SELECT s.id as session_id,
+                s.event_id,
+                e.title as event_title,
+                s.title as session_title,
+                s.jalali_date,
+                s.start_time,
+                ROUND(AVG(CASE WHEN COALESCE(o.site_fee_percent, 0) > 0 THEN o.site_fee_percent ELSE COALESCE(s.site_commission_percent, 5) END), 2) as site_fee_percent,
+                COALESCE(SUM(o.ticket_count), 0) as online_tickets_count,
+                COALESCE(SUM(o.total_toman), 0) as total_online_sales_toman,
+                COALESCE(SUM(o.site_fee_toman), 0) as total_site_fee_toman,
+                COALESCE(SUM(o.total_toman - o.site_fee_toman), 0) as net_final_toman,
+                COUNT(o.id) as orders_count
+         FROM orders o
+         JOIN events e ON e.id = o.event_id
+         JOIN event_sessions s ON s.id = o.session_id
+         ${whereSql}
+         GROUP BY s.id
+         ORDER BY s.session_date ASC, s.start_time ASC`
+      )
+      .all(...params) as any[];
+
+    const summary = eventsSummary.reduce(
+      (acc, row) => {
+        acc.online_tickets_count += Number(row.online_tickets_count || 0);
+        acc.total_online_sales_toman += Number(row.total_online_sales_toman || 0);
+        acc.total_site_fee_toman += Number(row.total_site_fee_toman || 0);
+        acc.net_final_toman += Number(row.net_final_toman || 0);
+        return acc;
+      },
+      { online_tickets_count: 0, total_online_sales_toman: 0, total_site_fee_toman: 0, net_final_toman: 0 }
+    );
+
+    res.json({
+      mode,
+      summary,
+      eventsSummary,
+      sessionsBreakdown,
     });
-    tx.immediate();
-    res.json({ ok: true });
   });
 
   // =========================================================================
@@ -1377,10 +2768,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
     'seat_color_available',
     'seat_color_sold',
     'seat_color_guest',
-    'seat_color_locked',
-    'seat_color_held',
-    'max_rep_lock_minutes',
     'cutoff_minutes',
+    'pre_payment_warning_text',
     'default_site_fee_percent',
     'timezone',
     'bestsellers_enabled',
@@ -1423,6 +2812,1822 @@ export function createExtensionsRouter(upload: multer.Multer) {
     );
     writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'permission_group_updated', 'permission_group', id, { name }, req.ip);
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // K. EVENT-LEVEL PRICING ENGINE & LOCKS (INDEPENDENT OF SESSIONS)
+  // =========================================================================
+
+  router.get('/api/admin/events/:id/pricing', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+    if (!ev) {
+      res.status(404).json({ error: 'رویداد یافت نشد.' });
+      return;
+    }
+    const rules = getEventPricingRules(eventId, Number(ev.base_price_toman || 0));
+    let snapshot: any = null;
+    if (ev.hall_map_snapshot_json) {
+      try { snapshot = JSON.parse(ev.hall_map_snapshot_json); } catch { snapshot = null; }
+    }
+    const masterHm = ev.hall_map_id
+      ? (db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(ev.hall_map_id) as any)
+      : null;
+
+    if (!snapshot && masterHm) {
+      snapshot = {
+        hall_map_id: masterHm.id,
+        hall_map_name: masterHm.name,
+        stage_label: masterHm.stage_label,
+        canvas_width: masterHm.canvas_width,
+        canvas_height: masterHm.canvas_height,
+        sections: JSON.parse(masterHm.sections_json || '[]'),
+        rows: JSON.parse(masterHm.rows_json || '[]'),
+        aisles: JSON.parse(masterHm.aisles_json || '[]'),
+        seats: extractRealSeatsFromHallMap(masterHm),
+      };
+    }
+
+    // Build a HallMapRecord-compatible object strictly from this event's snapshot (isolated from future master edits!)
+    const hallMap = snapshot
+      ? {
+          id: snapshot.hall_map_id || ev.hall_map_id || 0,
+          name: snapshot.hall_map_name || masterHm?.name || 'نقشه سالن رویداد',
+          venue_name: ev.venue_name || masterHm?.venue_name || '',
+          city: ev.city || masterHm?.city || '',
+          description: masterHm?.description || '',
+          stage_label: snapshot.stage_label || 'صحنه اجرا / STAGE',
+          canvas_width: Number(snapshot.canvas_width || 960),
+          canvas_height: Number(snapshot.canvas_height || 620),
+          sections_json: JSON.stringify(snapshot.sections || []),
+          rows_json: JSON.stringify(snapshot.rows || []),
+          seats_json: JSON.stringify(snapshot.seats || []),
+          aisles_json: JSON.stringify(snapshot.aisles || []),
+          disabled_seats_json: '[]',
+          total_capacity: Array.isArray(snapshot.seats)
+            ? snapshot.seats.filter((s: any) => !s.disabled && s.is_active !== false).length
+            : 0,
+          version: Number(snapshot.hall_map_version || masterHm?.version || 1),
+          is_active: 1,
+        }
+      : masterHm || null;
+
+    const sessions = db
+      .prepare(
+        `SELECT s.id, s.title, s.jalali_date, s.start_time, s.sale_type, s.price_toman, s.status, s.pricing_locked, s.capacity, s.sold_count,
+                (SELECT COUNT(*) FROM hall_seats hs WHERE hs.session_id = s.id AND hs.status = 'permanent_locked') as permanent_locked_count
+         FROM event_sessions s
+         WHERE s.event_id = ?
+         ORDER BY s.session_date ASC, s.start_time ASC`
+      )
+      .all(eventId);
+
+    const permanentLockLogs = db
+      .prepare(
+        `SELECT id, actor_name, action, details_json, created_at
+         FROM audit_logs
+         WHERE action = 'event_permanent_locks_updated' AND entity_id = ?
+         ORDER BY id DESC LIMIT 20`
+      )
+      .all(String(eventId));
+
+    res.json({
+      event: {
+        id: ev.id,
+        title: ev.title,
+        pricing_locked: Boolean(ev.pricing_locked),
+        base_price_toman: Number(ev.base_price_toman || 0),
+        hall_map_id: ev.hall_map_id || null,
+      },
+      pricing: rules,
+      hallMap,
+      sessions,
+      permanentLockLogs,
+      // Backward-compatible keys
+      eventId,
+      eventTitle: ev.title,
+      pricingLocked: Boolean(ev.pricing_locked),
+      hallMapId: ev.hall_map_id || null,
+      snapshot,
+      rules,
+    });
+  });
+
+  router.put('/api/admin/events/:id/pricing', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId) as any;
+    if (!ev) {
+      res.status(404).json({ error: 'رویداد یافت نشد.' });
+      return;
+    }
+    if (ev.pricing_locked) {
+      res.status(409).json({ error: 'قیمت‌گذاری این رویداد قفل شده است. ابتدا قفل قیمت‌گذاری را باز کنید.' });
+      return;
+    }
+    const existingRules = getEventPricingRules(eventId, Number(ev.base_price_toman || 0));
+    const {
+      base_price_toman,
+      section_prices,
+      row_prices,
+      seat_prices,
+      permanent_locked_seats,
+      permanent_lock_reasons,
+      applyToFutureSessions = true,
+    } = req.body || {};
+
+    const nextPermSeats = Array.isArray(permanent_locked_seats)
+      ? Array.from(new Set(permanent_locked_seats.map((c: unknown) => String(c || '').trim()).filter(Boolean)))
+      : existingRules.permanent_locked_seats || [];
+    const nextPermReasons =
+      permanent_lock_reasons && typeof permanent_lock_reasons === 'object'
+        ? permanent_lock_reasons
+        : existingRules.permanent_lock_reasons || {};
+
+    const rules: EventPricingRules = {
+      base_price_toman: Math.max(0, Math.round(Number(base_price_toman ?? ev.base_price_toman ?? 0))),
+      section_prices: section_prices && typeof section_prices === 'object' ? section_prices : {},
+      row_prices: row_prices && typeof row_prices === 'object' ? row_prices : {},
+      seat_prices: seat_prices && typeof seat_prices === 'object' ? seat_prices : {},
+      permanent_locked_seats: nextPermSeats,
+      permanent_lock_reasons: nextPermReasons,
+    };
+
+    try {
+      db.prepare(
+        `INSERT INTO event_pricing_rules (event_id, base_price_toman, section_prices_json, row_prices_json, seat_prices_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(event_id) DO UPDATE SET
+           base_price_toman = excluded.base_price_toman,
+           section_prices_json = excluded.section_prices_json,
+           row_prices_json = excluded.row_prices_json,
+           seat_prices_json = excluded.seat_prices_json,
+           updated_at = datetime('now')`
+      ).run(
+        eventId,
+        rules.base_price_toman,
+        JSON.stringify(rules.section_prices),
+        JSON.stringify(rules.row_prices),
+        JSON.stringify(rules.seat_prices)
+      );
+
+      db.prepare('UPDATE events SET base_price_toman = ? WHERE id = ?').run(rules.base_price_toman, eventId);
+
+      let permanentLockResult: ReturnType<typeof syncPermanentSeatLocksForEvent> | null = null;
+      if (Array.isArray(permanent_locked_seats)) {
+        permanentLockResult = syncPermanentSeatLocksForEvent(
+          eventId,
+          nextPermSeats,
+          nextPermReasons,
+          req.authUser!.id,
+          req.authUser!.full_name,
+          req.ip
+        );
+      }
+
+      let updatedSeats = 0;
+      let updatedSessions = 0;
+      if (applyToFutureSessions) {
+        const synced = syncFutureSessionPricesForEvent(eventId, rules);
+        updatedSeats = synced.updatedSeats;
+        updatedSessions = synced.updatedSessions;
+      }
+
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.full_name,
+        'event_pricing_updated',
+        'event',
+        eventId,
+        { updatedSeats, updatedSessions, applyToFutureSessions, permanentLockedCount: nextPermSeats.length },
+        req.ip
+      );
+
+      res.json({
+        ok: true,
+        rules: getEventPricingRules(eventId, rules.base_price_toman),
+        updatedSeats,
+        updatedSessions,
+        permanentLockResult,
+      });
+    } catch (err: any) {
+      res.status(409).json({ error: err.message || 'خطا در ذخیره قیمت‌گذاری و قفل‌های دائمی رویداد.' });
+    }
+  });
+
+  // Dedicated Super Admin endpoint for event-scoped Permanent Seat Locks (works even if pricing is locked)
+  router.put('/api/admin/events/:id/permanent-locks', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const ev = db.prepare('SELECT id, title, base_price_toman FROM events WHERE id = ?').get(eventId) as any;
+    if (!ev) {
+      res.status(404).json({ error: 'رویداد یافت نشد.' });
+      return;
+    }
+    const lockedSeats = Array.isArray(req.body?.permanent_locked_seats) ? req.body.permanent_locked_seats : [];
+    const lockReasons =
+      req.body?.permanent_lock_reasons && typeof req.body.permanent_lock_reasons === 'object'
+        ? req.body.permanent_lock_reasons
+        : {};
+
+    try {
+      const result = syncPermanentSeatLocksForEvent(
+        eventId,
+        lockedSeats,
+        lockReasons,
+        req.authUser!.id,
+        req.authUser!.full_name,
+        req.ip
+      );
+      const updatedRules = getEventPricingRules(eventId, Number(ev.base_price_toman || 0));
+      res.json({ ok: true, rules: updatedRules, ...result });
+    } catch (err: any) {
+      res.status(409).json({ error: err.message || 'خطا در به‌روزرسانی قفل دائمی صندلی‌ها.' });
+    }
+  });
+
+  router.put('/api/admin/events/:id/pricing-lock', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const locked = req.body?.locked ? 1 : 0;
+    db.prepare('UPDATE events SET pricing_locked = ? WHERE id = ?').run(locked, eventId);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, locked ? 'event_pricing_locked' : 'event_pricing_unlocked', 'event', eventId, { locked }, req.ip);
+    res.json({ ok: true, pricingLocked: Boolean(locked) });
+  });
+
+  router.put('/api/admin/sessions/:id/pricing-lock', requireSuperAdmin, (req, res) => {
+    const sessionId = Number(req.params.id);
+    const locked = req.body?.locked ? 1 : 0;
+    db.prepare('UPDATE event_sessions SET pricing_locked = ? WHERE id = ?').run(locked, sessionId);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, locked ? 'session_pricing_locked' : 'session_pricing_unlocked', 'session', sessionId, { locked }, req.ip);
+    res.json({ ok: true, pricingLocked: Boolean(locked) });
+  });
+
+  // =========================================================================
+  // L. PER-EVENT ANNOUNCEMENTS (ABOVE SESSIONS) & CONTENT BLOCKS (BELOW SESSIONS)
+  // =========================================================================
+
+  router.get('/api/admin/events/:id/page-content', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const announcements = db.prepare('SELECT * FROM event_announcements WHERE event_id = ? ORDER BY sort_order ASC, id ASC').all(eventId);
+    const contentBlocks = db.prepare('SELECT * FROM event_content_blocks WHERE event_id = ? ORDER BY sort_order ASC, id ASC').all(eventId);
+    res.json({ announcements, contentBlocks });
+  });
+
+  router.put('/api/admin/events/:id/announcements', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const rawItems = req.body?.items ?? req.body?.announcements;
+    const items: any[] = Array.isArray(rawItems) ? rawItems : [];
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM event_announcements WHERE event_id = ?').run(eventId);
+      const ins = db.prepare(`
+        INSERT INTO event_announcements (
+          event_id, title, body, text_color, bg_color, font_size, font_weight, icon, border_color, border_width, border_radius, layout_mode, sort_order, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      items.forEach((a, idx) => {
+        if (!a?.title || !String(a.title).trim()) return;
+        ins.run(
+          eventId,
+          String(a.title).trim(),
+          String(a.body || ''),
+          String(a.text_color || '#F8FAFC'),
+          String(a.bg_color || '#1E1B4B'),
+          String(a.font_size || '14px'),
+          String(a.font_weight || '600'),
+          String(a.icon || 'megaphone'),
+          String(a.border_color || '#7C3AED'),
+          Math.max(0, Math.min(6, Number(a.border_width ?? 1))),
+          Math.max(0, Math.min(32, Number(a.border_radius ?? 14))),
+          a.layout_mode === 'inline' ? 'inline' : 'full',
+          idx,
+          a.is_active === false || a.is_active === 0 ? 0 : 1
+        );
+      });
+    });
+    tx();
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_announcements_saved', 'event', eventId, { count: items.length }, req.ip);
+    res.json({ ok: true, announcements: db.prepare('SELECT * FROM event_announcements WHERE event_id = ? ORDER BY sort_order ASC, id ASC').all(eventId) });
+  });
+
+  router.put('/api/admin/events/:id/content-blocks', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const rawItems = req.body?.items ?? req.body?.blocks ?? req.body?.contentBlocks;
+    const items: any[] = Array.isArray(rawItems) ? rawItems : [];
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM event_content_blocks WHERE event_id = ?').run(eventId);
+      const ins = db.prepare(`
+        INSERT INTO event_content_blocks (
+          event_id, title, body, text_color, bg_color, font_family, font_size, font_weight, padding_px, border_color, border_radius, icon, image_url, sort_order, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      items.forEach((blk, idx) => {
+        if (!blk?.title || !String(blk.title).trim()) return;
+        ins.run(
+          eventId,
+          String(blk.title).trim(),
+          String(blk.body || ''),
+          String(blk.text_color || '#E2E8F0'),
+          String(blk.bg_color || '#121524'),
+          String(blk.font_family || 'Vazirmatn'),
+          String(blk.font_size || '14px'),
+          String(blk.font_weight || '400'),
+          Math.max(8, Math.min(48, Number(blk.padding_px ?? 20))),
+          String(blk.border_color || '#272C44'),
+          Math.max(0, Math.min(32, Number(blk.border_radius ?? 16))),
+          String(blk.icon || 'file-text'),
+          String(blk.image_url || ''),
+          idx,
+          blk.is_active === false || blk.is_active === 0 ? 0 : 1
+        );
+      });
+    });
+    tx();
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_content_blocks_saved', 'event', eventId, { count: items.length }, req.ip);
+    res.json({ ok: true, contentBlocks: db.prepare('SELECT * FROM event_content_blocks WHERE event_id = ? ORDER BY sort_order ASC, id ASC').all(eventId) });
+  });
+
+  // =========================================================================
+  // M. DYNAMIC HERO BANNERS SLIDER (TOP OF HOMEPAGE)
+  // =========================================================================
+
+  const serializeHeroBanner = (row: any) =>
+    row
+      ? {
+          ...row,
+          desktop_image: row.desktop_image_url || '',
+          mobile_image: row.mobile_image_url || '',
+          link_url: row.target_url || '',
+          cta_label: row.button_text || 'مشاهده جزئیات',
+        }
+      : null;
+
+  router.get('/api/banners/active', (_req, res) => {
+    const nowIso = new Date().toISOString();
+    const all = db.prepare(`SELECT * FROM hero_banners WHERE is_active = 1 ORDER BY sort_order ASC, id DESC`).all() as any[];
+    const active = all
+      .filter((b) => {
+        if (b.starts_at) {
+          const sMs = Date.parse(b.starts_at);
+          if (!Number.isNaN(sMs) && Date.now() < sMs) return false;
+        }
+        if (b.ends_at) {
+          const eMs = Date.parse(b.ends_at);
+          if (!Number.isNaN(eMs) && Date.now() > eMs) return false;
+        }
+        return true;
+      })
+      .map(serializeHeroBanner);
+    res.json({ banners: active, serverNowIso: nowIso });
+  });
+
+  router.get('/api/admin/banners', requireSuperAdmin, (_req, res) => {
+    const rows = db.prepare('SELECT * FROM hero_banners ORDER BY sort_order ASC, id DESC').all();
+    res.json({ banners: rows.map(serializeHeroBanner) });
+  });
+
+  router.post('/api/admin/banners', requireSuperAdmin, (req, res) => {
+    const b = req.body || {};
+    const desktopImg = String(b.desktop_image_url ?? b.desktop_image ?? '').trim();
+    const mobileImg = String(b.mobile_image_url ?? b.mobile_image ?? '').trim();
+    const linkUrl = String(b.target_url ?? b.link_url ?? '').trim();
+    const ctaText = String(b.button_text ?? b.cta_label ?? 'مشاهده جزئیات').trim();
+
+    if (!desktopImg && !mobileImg) {
+      res.status(400).json({ error: 'حداقل یک تصویر برای بنر (دسکتاپ یا موبایل) الزامی است.' });
+      return;
+    }
+    const maxOrder = (db.prepare('SELECT COALESCE(MAX(sort_order), -1) as m FROM hero_banners').get() as { m: number }).m;
+    const info = db
+      .prepare(
+        `INSERT INTO hero_banners (
+          title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url,
+          display_duration_ms, starts_at, ends_at, sort_order, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        String(b.title || '').trim(),
+        String(b.subtitle || '').trim(),
+        ctaText,
+        linkUrl,
+        desktopImg || mobileImg,
+        mobileImg || desktopImg,
+        Math.max(1500, Math.min(30000, Number(b.display_duration_ms || 5000))),
+        b.starts_at || null,
+        b.ends_at || null,
+        b.sort_order != null ? Number(b.sort_order) : maxOrder + 1,
+        b.is_active === false || b.is_active === 0 ? 0 : 1
+      );
+    const id = Number(info.lastInsertRowid);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'hero_banner_created', 'hero_banner', id, { title: b.title || '' }, req.ip);
+    res.json({ ok: true, id, banner: serializeHeroBanner(db.prepare('SELECT * FROM hero_banners WHERE id = ?').get(id)) });
+  });
+
+  router.put('/api/admin/banners/reorder', requireSuperAdmin, (req, res) => {
+    const orderedIds: number[] = Array.isArray(req.body?.ids) ? req.body.ids.map(Number) : [];
+    const upd = db.prepare('UPDATE hero_banners SET sort_order = ? WHERE id = ?');
+    const tx = db.transaction(() => {
+      orderedIds.forEach((id, idx) => upd.run(idx, id));
+    });
+    tx();
+    res.json({ ok: true });
+  });
+
+  router.put('/api/admin/banners/:id', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM hero_banners WHERE id = ?').get(id) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'بنر مورد نظر یافت نشد.' });
+      return;
+    }
+    const b = req.body || {};
+    const desktopImg = b.desktop_image_url !== undefined ? b.desktop_image_url : b.desktop_image;
+    const mobileImg = b.mobile_image_url !== undefined ? b.mobile_image_url : b.mobile_image;
+    const linkUrl = b.target_url !== undefined ? b.target_url : b.link_url;
+    const ctaText = b.button_text !== undefined ? b.button_text : b.cta_label;
+
+    db.prepare(
+      `UPDATE hero_banners SET
+        title = COALESCE(?, title),
+        subtitle = COALESCE(?, subtitle),
+        button_text = COALESCE(?, button_text),
+        target_url = COALESCE(?, target_url),
+        desktop_image_url = COALESCE(?, desktop_image_url),
+        mobile_image_url = COALESCE(?, mobile_image_url),
+        display_duration_ms = COALESCE(?, display_duration_ms),
+        starts_at = ?,
+        ends_at = ?,
+        sort_order = COALESCE(?, sort_order),
+        is_active = COALESCE(?, is_active),
+        updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      b.title ?? null,
+      b.subtitle ?? null,
+      ctaText ?? null,
+      linkUrl ?? null,
+      desktopImg ?? null,
+      mobileImg ?? null,
+      b.display_duration_ms != null ? Math.max(1500, Math.min(30000, Number(b.display_duration_ms))) : null,
+      b.starts_at !== undefined ? b.starts_at || null : existing.starts_at,
+      b.ends_at !== undefined ? b.ends_at || null : existing.ends_at,
+      b.sort_order != null ? Number(b.sort_order) : null,
+      b.is_active != null ? (b.is_active ? 1 : 0) : null,
+      id
+    );
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'hero_banner_updated', 'hero_banner', id, { title: b.title || existing.title }, req.ip);
+    res.json({ ok: true, banner: serializeHeroBanner(db.prepare('SELECT * FROM hero_banners WHERE id = ?').get(id)) });
+  });
+
+  router.delete('/api/admin/banners/:id', requireSuperAdmin, (req, res) => {
+    db.prepare('DELETE FROM hero_banners WHERE id = ?').run(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // N. CUSTOM EVENT TICKET TEMPLATES & REAL PERSIAN VECTOR PDF EXPORTS
+  // =========================================================================
+
+  router.get('/api/admin/ticket-templates', requireSuperAdmin, (_req, res) => {
+    const templates = db
+      .prepare(
+        `SELECT tt.*, e.title as event_title, e.poster_image, e.cover_image
+         FROM ticket_templates tt
+         LEFT JOIN events e ON e.id = tt.event_id
+         ORDER BY tt.event_id IS NOT NULL ASC, tt.updated_at DESC`
+      )
+      .all();
+    res.json({ templates });
+  });
+
+  router.get('/api/admin/events/:id/ticket-template', requireSuperAdmin, (req, res) => {
+    const eventId = Number(req.params.id);
+    const ev = db
+      .prepare('SELECT id, title, poster_image, cover_image, venue_name, city, address, pre_show_notice_html, pre_show_notice_style_json FROM events WHERE id = ?')
+      .get(eventId) as any;
+    if (!ev) {
+      res.status(404).json({ error: 'رویداد یافت نشد.' });
+      return;
+    }
+    const existing = db.prepare('SELECT * FROM ticket_templates WHERE event_id = ?').get(eventId);
+    const effective = getEffectiveTicketTemplate(eventId);
+    res.json({ event: ev, isCustom: Boolean(existing), template: existing || effective });
+  });
+
+  // Admin Sample PDF Preview for a Specific Event (tests poster, address, notice, and poster-harmonized colors!)
+  router.get('/api/admin/events/:id/ticket-preview.pdf', requireSuperAdmin, async (req, res) => {
+    try {
+      const eventId = Number(req.params.id);
+      const ev = db
+        .prepare(
+          `SELECT e.*, c.name as category_name, c.slug as category_slug
+           FROM events e
+           LEFT JOIN categories c ON c.id = e.category_id
+           WHERE e.id = ?`
+        )
+        .get(eventId) as any;
+      if (!ev) {
+        res.status(404).json({ error: 'رویداد یافت نشد.' });
+        return;
+      }
+      const firstSession = db
+        .prepare('SELECT * FROM event_sessions WHERE event_id = ? ORDER BY session_date ASC, start_time ASC LIMIT 1')
+        .get(eventId) as any;
+      const tpl = getEffectiveTicketTemplate(eventId);
+      const sampleNumber = '48291053';
+      const isSeatedPreview = firstSession
+        ? firstSession.sale_type === 'seated'
+        : Number(ev.has_seat_map || 0) === 1;
+      const samplePayload: PdfTicketPayload = {
+        id: 0,
+        ticket_number: sampleNumber,
+        ticket_code: sampleNumber,
+        qr_token: generateTicketNumberQrToken(sampleNumber, eventId, Number(firstSession?.id || 0)),
+        event_id: eventId,
+        event_title: ev.title,
+        category_name: ev.category_name || '',
+        category_slug: ev.category_slug || '',
+        event_has_seat_map: Number(ev.has_seat_map || 0),
+        poster_image: ev.poster_image || ev.cover_image || '',
+        cover_image: ev.cover_image || ev.poster_image || '',
+        venue_name: ev.venue_name || 'سالن اصلی اجرا',
+        complex_name: ev.complex_name || '',
+        province: ev.province || '',
+        district: ev.district || '',
+        venue_address: ev.address || '',
+        venue_phone: ev.venue_phone || '',
+        city: ev.city || '',
+        pre_show_notice_html: ev.pre_show_notice_html || '',
+        pre_show_notice_style_json: ev.pre_show_notice_style_json || '{}',
+        session_title: firstSession?.title || 'سانس نمونه اجرا',
+        session_date: firstSession?.session_date || '',
+        jalali_date: firstSession?.jalali_date || toJalaliDate(new Date()),
+        start_time: firstSession?.start_time || '20:30',
+        seat_label: isSeatedPreview ? 'ردیف B - صندلی ۱۴' : 'پذیرش آزاد',
+        section_name: isSeatedPreview ? 'همکف اصلی' : 'ورودی آزاد',
+        row_label: isSeatedPreview ? 'B' : '',
+        seat_number: isSeatedPreview ? '14' : '',
+        sale_type: isSeatedPreview ? 'seated' : 'capacity',
+        buyer_name: 'خریدار نمونه تیکاما',
+        buyer_mobile: '09120000000',
+        price_toman: Number(firstSession?.price_toman || ev.base_price_toman || 450000),
+        is_guest: 0,
+        status: 'valid',
+        template_version: tpl.version || 1,
+        template_snapshot_json: JSON.stringify(tpl),
+      };
+      const pdfBuf = await buildTicketsPdfBuffer([samplePayload]);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="TIKAMA-Preview-Event-${eventId}.pdf"`);
+      res.send(pdfBuf);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در تولید پیش‌نمایش PDF بلیت.' });
+    }
+  });
+
+  router.put('/api/admin/ticket-templates', requireSuperAdmin, (req, res) => {
+    const b = req.body || {};
+    const eventId = b.event_id ? Number(b.event_id) : null;
+    const layoutStyle = ['poster_hero', 'classic', 'minimal', 'modern', 'cinema'].includes(b.layout_style) ? b.layout_style : 'poster_hero';
+
+    const existing = eventId
+      ? (db.prepare('SELECT id, version FROM ticket_templates WHERE event_id = ?').get(eventId) as { id: number; version: number } | undefined)
+      : (db.prepare('SELECT id, version FROM ticket_templates WHERE event_id IS NULL').get() as { id: number; version: number } | undefined);
+
+    let tplId: number;
+    if (existing) {
+      db.prepare(
+        `UPDATE ticket_templates SET
+          name = ?, bg_color = ?, card_color = ?, primary_color = ?, secondary_color = ?, accent_color = ?, text_color = ?,
+          font_family = ?, show_poster = ?, show_logo = ?, header_note = ?, footer_note = ?,
+          layout_style = ?, version = version + 1, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        String(b.name || 'قالب اختصاصی تیکاما'),
+        String(b.bg_color || '#FFFFFF'),
+        String(b.card_color || '#F8FAFC'),
+        String(b.primary_color || '#7C3AED'),
+        String(b.secondary_color || '#0F172A'),
+        String(b.accent_color || '#38BDF8'),
+        String(b.text_color || '#0F172A'),
+        String(b.font_family || 'Vazirmatn'),
+        b.show_poster === false || b.show_poster === 0 ? 0 : 1,
+        b.show_logo === false || b.show_logo === 0 ? 0 : 1,
+        String(b.header_note || 'بلیت رسمی و معتبر سامانه تیکاما'),
+        String(b.footer_note || 'ارائه این بلیت با کد QR خوانا در گیت ورودی الزامی است.'),
+        layoutStyle,
+        existing.id
+      );
+      tplId = existing.id;
+    } else {
+      const info = db
+        .prepare(
+          `INSERT INTO ticket_templates (
+            event_id, name, bg_color, card_color, primary_color, secondary_color, accent_color, text_color,
+            font_family, show_poster, show_logo, header_note, footer_note, layout_style, version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          eventId,
+          String(b.name || 'قالب اختصاصی رویداد'),
+          String(b.bg_color || '#FFFFFF'),
+          String(b.card_color || '#F8FAFC'),
+          String(b.primary_color || '#7C3AED'),
+          String(b.secondary_color || '#0F172A'),
+          String(b.accent_color || '#38BDF8'),
+          String(b.text_color || '#0F172A'),
+          String(b.font_family || 'Vazirmatn'),
+          b.show_poster === false || b.show_poster === 0 ? 0 : 1,
+          b.show_logo === false || b.show_logo === 0 ? 0 : 1,
+          String(b.header_note || 'بلیت رسمی و معتبر سامانه تیکاما'),
+          String(b.footer_note || 'ارائه این بلیت با کد QR خوانا در گیت ورودی الزامی است.'),
+          layoutStyle
+        );
+      tplId = Number(info.lastInsertRowid);
+    }
+
+    if (eventId) {
+      db.prepare('UPDATE events SET ticket_template_id = ? WHERE id = ?').run(tplId, eventId);
+    }
+    const saved = db.prepare('SELECT * FROM ticket_templates WHERE id = ?').get(tplId) as any;
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'ticket_template_saved', 'ticket_template', tplId, { eventId }, req.ip);
+    res.json({ ok: true, version: saved?.version || 1, template: saved });
+  });
+
+  const PDF_TICKET_SELECT = `
+    SELECT t.*, e.title as event_title, e.poster_image, e.cover_image,
+           e.has_seat_map as event_has_seat_map,
+           c.name as category_name, c.slug as category_slug,
+           e.venue_name, e.complex_name, e.province, e.district, e.address as venue_address, e.city, e.venue_phone,
+           e.pre_show_notice_html, e.pre_show_notice_style_json,
+           s.title as session_title, s.session_date, s.jalali_date, s.start_time, COALESCE(s.sale_type, t.sale_type) as sale_type,
+           o.order_number, o.ticket_number as order_ticket_number, o.status as order_status,
+           o.user_id as order_user_id, o.rep_id as order_rep_id, o.buyer_mobile as order_mobile
+    FROM tickets t
+    JOIN events e ON e.id = t.event_id
+    LEFT JOIN categories c ON c.id = e.category_id
+    JOIN event_sessions s ON s.id = t.session_id
+    LEFT JOIN orders o ON o.id = t.order_id
+  `;
+  const PDF_TICKET_ORDER = `ORDER BY CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`;
+
+  const canUserDownloadTicketRow = (row: any, user: AuthUser): boolean => {
+    if (!row) return false;
+    if (user.role === 'super_admin') return true;
+    if (row.deleted_at || row.status === 'cancelled') return false;
+    if (row.order_id && !['paid', 'completed'].includes(String(row.order_status || ''))) return false;
+    if (user.role === 'sales_rep' && user.rep_id) {
+      if (!hasSellerSectionAccess(user, 'tickets') && !hasSellerSectionAccess(user, 'issue')) {
+        return false;
+      }
+      return Number(row.issued_by_rep_id) === Number(user.rep_id) || Number(row.order_rep_id) === Number(user.rep_id);
+    }
+    return (
+      row.user_id === user.id ||
+      row.order_user_id === user.id ||
+      row.buyer_mobile === user.mobile ||
+      row.order_mobile === user.mobile
+    );
+  };
+
+  // Helper to fetch full PdfTicketPayload row with strict authorization & soft-delete checks
+  const loadAuthorizedTicketRow = (ticketId: number, user: AuthUser): PdfTicketPayload | null => {
+    const row = db.prepare(`${PDF_TICKET_SELECT} WHERE t.id = ?`).get(ticketId) as any;
+    if (!canUserDownloadTicketRow(row, user)) return null;
+    return {
+      ...row,
+      ticket_number: row.ticket_number || row.order_ticket_number || '',
+    };
+  };
+
+  // Ticket PDF Download: if ticket belongs to a multi-seat order or shared 8-digit ticket number,
+  // ALWAYS serves the single unified multi-page PDF of all active tickets in that order/group!
+  router.get('/api/tickets/:id/pdf', requireAuth, async (req, res) => {
+    try {
+      const user = req.authUser!;
+      const ticket = loadAuthorizedTicketRow(Number(req.params.id), user) as any;
+      if (!ticket) {
+        res.status(403).json({ error: 'بلیت یافت نشد یا شما مجاز به دریافت PDF آن نیستید.' });
+        return;
+      }
+
+      let groupRows: PdfTicketPayload[] = [ticket];
+      if (ticket.order_id) {
+        const orderRows = db
+          .prepare(`${PDF_TICKET_SELECT} WHERE t.order_id = ? AND t.deleted_at IS NULL ${PDF_TICKET_ORDER}`)
+          .all(ticket.order_id) as any[];
+        const authorizedRows = orderRows
+          .filter((r) => canUserDownloadTicketRow(r, user))
+          .map((r) => ({ ...r, ticket_number: r.ticket_number || r.order_ticket_number || '' }));
+        if (authorizedRows.length > 0) groupRows = authorizedRows;
+      } else if (ticket.ticket_number && /^\d{8}$/.test(String(ticket.ticket_number))) {
+        const sharedRows = db
+          .prepare(`${PDF_TICKET_SELECT} WHERE t.ticket_number = ? AND t.deleted_at IS NULL ${PDF_TICKET_ORDER}`)
+          .all(String(ticket.ticket_number)) as any[];
+        const authorizedRows = sharedRows
+          .filter((r) => canUserDownloadTicketRow(r, user))
+          .map((r) => ({ ...r, ticket_number: r.ticket_number || r.order_ticket_number || '' }));
+        if (authorizedRows.length > 0) groupRows = authorizedRows;
+      }
+
+      const fileCode = groupRows[0]?.ticket_number || groupRows[0]?.ticket_code || String(ticket.id);
+      const pdfBuf = await buildTicketsPdfBuffer(groupRows);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="TIKAMA-${fileCode}.pdf"`);
+      res.send(pdfBuf);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در تولید فایل PDF بلیت.' });
+    }
+  });
+
+  // Single Unified Multi-Page PDF Download by Shared 8-Digit Ticket Number (works for both Online Orders and Rep Batches)
+  router.get('/api/tickets/by-number/:ticketNumber/pdf', requireAuth, async (req, res) => {
+    try {
+      const cleanNum = normalizeDigitsToAscii(String(req.params.ticketNumber || '')).trim();
+      if (!/^\d{8}$/.test(cleanNum)) {
+        res.status(400).json({ error: 'شماره بلیت ۸ رقمی معتبر نیست.' });
+        return;
+      }
+      const user = req.authUser!;
+      const rows = db
+        .prepare(`${PDF_TICKET_SELECT} WHERE t.ticket_number = ? AND t.deleted_at IS NULL ${PDF_TICKET_ORDER}`)
+        .all(cleanNum) as any[];
+
+      if (rows.length === 0) {
+        res.status(404).json({ error: 'بلیتی با این شماره یافت نشد.' });
+        return;
+      }
+      const authorized = rows
+        .filter((r) => canUserDownloadTicketRow(r, user))
+        .map((r) => ({ ...r, ticket_number: r.ticket_number || r.order_ticket_number || cleanNum }));
+
+      if (authorized.length === 0) {
+        res.status(403).json({ error: 'شما مجاز به دریافت فایل PDF این بلیت نیستید.' });
+        return;
+      }
+
+      const pdfBuf = await buildTicketsPdfBuffer(authorized);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="TIKAMA-${cleanNum}.pdf"`);
+      res.send(pdfBuf);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در تولید فایل PDF بلیت.' });
+    }
+  });
+
+  // Single Multi-Page PDF Download for an Entire Order (strictly 1 unified PDF file with N pages for N seats)
+  router.get('/api/orders/:orderNumber/tickets.pdf', requireAuth, async (req, res) => {
+    try {
+      const order = db.prepare('SELECT * FROM orders WHERE order_number = ?').get(String(req.params.orderNumber)) as any;
+      if (!order) {
+        res.status(404).json({ error: 'سفارش یافت نشد.' });
+        return;
+      }
+      const user = req.authUser!;
+      const allowed =
+        user.role === 'super_admin' ||
+        order.user_id === user.id ||
+        order.buyer_mobile === user.mobile ||
+        (user.role === 'sales_rep' && user.rep_id && order.rep_id === user.rep_id);
+      if (!allowed) {
+        res.status(403).json({ error: 'شما مجاز به دریافت فایل PDF این سفارش نیستید.' });
+        return;
+      }
+      if (user.role !== 'super_admin' && !['paid', 'completed'].includes(String(order.status || ''))) {
+        res.status(409).json({ error: 'پرداخت این سفارش نهایی نشده یا لغو شده است.' });
+        return;
+      }
+
+      const rows = (
+        db
+          .prepare(`${PDF_TICKET_SELECT} WHERE t.order_id = ? AND t.deleted_at IS NULL ${PDF_TICKET_ORDER}`)
+          .all(order.id) as any[]
+      ).map((r) => ({
+        ...r,
+        ticket_number: r.ticket_number || order.ticket_number || '',
+      })) as PdfTicketPayload[];
+
+      if (rows.length === 0) {
+        res.status(404).json({ error: 'بلیتی برای این سفارش صادر نشده است.' });
+        return;
+      }
+
+      if (!order.pdf_generated_at) {
+        db.prepare(`UPDATE orders SET pdf_generated_at = datetime('now') WHERE id = ?`).run(order.id);
+      }
+
+      const fileCode = order.ticket_number || rows[0]?.ticket_number || order.order_number;
+      const pdfBuf = await buildTicketsPdfBuffer(rows);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="TIKAMA-${fileCode}.pdf"`);
+      res.send(pdfBuf);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در تولید فایل PDF سفارش.' });
+    }
+  });
+
+  // Multi-Ticket Batch PDF Download (arbitrary authorized ticket IDs in ONE PDF!)
+  router.post('/api/tickets/batch-pdf', requireAuth, async (req, res) => {
+    try {
+      const rawIds = req.body?.ticketIds ?? req.body?.ticket_ids;
+      const ids: number[] = Array.isArray(rawIds) ? rawIds.map(Number).filter((n: number) => n > 0) : [];
+      if (ids.length === 0 || ids.length > 50) {
+        res.status(400).json({ error: 'حداقل ۱ و حداکثر ۵۰ بلیت باید انتخاب شوند.' });
+        return;
+      }
+      const authorized: PdfTicketPayload[] = [];
+      for (const id of ids) {
+        const t = loadAuthorizedTicketRow(id, req.authUser!);
+        if (t) authorized.push(t);
+      }
+      if (authorized.length === 0) {
+        res.status(403).json({ error: 'دسترسی به هیچ‌یک از بلیت‌های انتخاب‌شده مجاز نیست.' });
+        return;
+      }
+      const pdfBuf = await buildTicketsPdfBuffer(authorized);
+      const firstCode = authorized[0]?.ticket_number || `Batch-${authorized.length}`;
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="TIKAMA-${firstCode}.pdf"`);
+      res.send(pdfBuf);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در تولید فایل PDF گروهی.' });
+    }
+  });
+
+  // Send Ticket PDF Notification to Buyer
+  router.post('/api/tickets/:id/send-pdf', requireAuth, (req, res) => {
+    const ticket = loadAuthorizedTicketRow(Number(req.params.id), req.authUser!);
+    if (!ticket) {
+      res.status(403).json({ error: 'دسترسی غیرمجاز به این بلیت.' });
+      return;
+    }
+    const mobile = String(req.body?.mobile || ticket.buyer_mobile || '').trim();
+    const displayNum = ticket.ticket_number || ticket.ticket_code;
+    const msg = `تیکاما: فایل PDF بلیت شماره ${displayNum} برای رویداد «${ticket.event_title}» آماده دریافت است. (/api/tickets/${ticket.id}/pdf)`;
+    db.prepare(`INSERT INTO sms_logs (recipient_mobile, event_key, message_body, status, provider_response) VALUES (?, 'ticket_pdf_dispatch', ?, 'queued', 'PDF link dispatched to SMS queue')`).run(
+      mobile,
+      msg
+    );
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'ticket_pdf_sent', 'ticket', ticket.id, { mobile, ticketNumber: displayNum }, req.ip);
+    res.json({ ok: true, message: `لینک دریافت فایل PDF بلیت به شماره ${mobile} ارسال شد.` });
+  });
+
+  // =========================================================================
+  // O. SAFE DEMO DATA CLEANUP (PRESERVES ALL REAL RECORDS)
+  // =========================================================================
+
+  router.post('/api/admin/system/purge-demo-data', requireSuperAdmin, async (req, res) => {
+    try {
+      const backupDir = path.join(process.cwd(), 'backups');
+      const fsMod = await import('fs');
+      fsMod.mkdirSync(backupDir, { recursive: true });
+      const backupFile = `pre-demo-purge-${Date.now()}.sqlite`;
+      await db.backup(path.join(backupDir, backupFile));
+      const report = purgeConfirmedDemoData();
+      writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'demo_data_purged', 'system', 'cleanup', { ...report, backupFile }, req.ip);
+      res.json({ ok: true, backupFile, report });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در پاک‌سازی داده‌های آزمایشی.' });
+    }
+  });
+
+  // =========================================================================
+  // P. PUBLISHED EVENT EDITING, SAFE ARCHIVAL & TICKET-GUARDED DELETION
+  // =========================================================================
+
+  router.get('/api/admin/events/:id', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const event = db
+      .prepare(
+        `SELECT e.*, c.name as category_name,
+                (SELECT COUNT(*) FROM tickets t WHERE t.event_id = e.id AND t.deleted_at IS NULL) as issued_tickets_count,
+                (SELECT COUNT(*) FROM tickets t WHERE t.event_id = e.id AND t.is_guest = 1 AND t.deleted_at IS NULL) as guest_tickets_count
+         FROM events e
+         JOIN categories c ON c.id = e.category_id
+         WHERE e.id = ?`
+      )
+      .get(id) as Record<string, any> | undefined;
+    if (!event) {
+      res.status(404).json({ error: 'رویداد مورد نظر یافت نشد.' });
+      return;
+    }
+    const sessions = db
+      .prepare(
+        `SELECT s.*,
+                (SELECT COUNT(*) FROM tickets t WHERE t.session_id = s.id AND t.deleted_at IS NULL) as issued_tickets_count
+         FROM event_sessions s
+         WHERE s.event_id = ?
+         ORDER BY s.session_date ASC, s.start_time ASC`
+      )
+      .all(id);
+    res.json({ event, sessions });
+  });
+
+  router.put('/api/admin/events/:id', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'رویداد یافت نشد.' });
+      return;
+    }
+    const b = req.body || {};
+
+    const summaryHtml =
+      b.summary_html !== undefined
+        ? sanitizeRichHtml(b.summary_html)
+        : existing.summary_html || '';
+    const descriptionHtml =
+      b.description_html !== undefined
+        ? sanitizeRichHtml(b.description_html)
+        : existing.description_html || '';
+
+    const summaryPlain =
+      b.summary_html !== undefined
+        ? stripHtmlToPlainText(summaryHtml)
+        : b.summary !== undefined
+          ? String(b.summary).trim()
+          : existing.summary;
+    const descriptionPlain =
+      b.description_html !== undefined
+        ? stripHtmlToPlainText(descriptionHtml)
+        : b.description !== undefined
+          ? String(b.description).trim()
+          : existing.description;
+
+    const summaryStyleObj =
+      b.summary_style !== undefined
+        ? sanitizeTextAppearanceStyle(b.summary_style, { font_size: 15, line_height: 1.85 })
+        : null;
+    const descriptionStyleObj =
+      b.description_style !== undefined
+        ? sanitizeTextAppearanceStyle(b.description_style, { font_size: 15, line_height: 1.95 })
+        : null;
+    const preShowNoticeHtml =
+      b.pre_show_notice_html !== undefined
+        ? sanitizeRichHtml(b.pre_show_notice_html)
+        : existing.pre_show_notice_html || '';
+    const preShowNoticeStyleObj =
+      b.pre_show_notice_style !== undefined
+        ? sanitizeTextAppearanceStyle(b.pre_show_notice_style, { font_size: 13, line_height: 1.8 })
+        : null;
+
+    const allowedStatuses = ['draft', 'on_sale', 'paused', 'sold_out', 'ended'];
+    const nextStatus = b.sale_status && allowedStatuses.includes(b.sale_status) ? b.sale_status : existing.sale_status;
+
+    const coverImg = b.cover_image !== undefined ? String(b.cover_image).trim() : existing.cover_image;
+    const posterImg = b.poster_image !== undefined ? String(b.poster_image).trim() : existing.poster_image;
+    const galleryJson =
+      b.gallery !== undefined
+        ? JSON.stringify(Array.isArray(b.gallery) ? b.gallery.filter((x: unknown) => typeof x === 'string' && x.trim()) : [])
+        : b.gallery_json !== undefined
+          ? String(b.gallery_json)
+          : existing.gallery_json;
+
+    const issuedTicketsCount = (
+      db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE event_id = ? AND deleted_at IS NULL AND status IN ('valid', 'used')`).get(id) as { c: number }
+    ).c;
+
+    // Resolve updated venue snapshot (saved venue lookup if requested, or direct manual edits)
+    let venueFallback: Record<string, any> = existing;
+    if (b.venue_source === 'saved' && b.venue_hall_map_id) {
+      const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(Number(b.venue_hall_map_id)) as Record<string, any> | undefined;
+      if (hm) {
+        venueFallback = {
+          ...existing,
+          venue_source: 'saved',
+          hall_map_id: hm.id,
+          venue_name: hm.venue_name || hm.name,
+          complex_name: hm.complex_name || '',
+          province: hm.province || '',
+          city: hm.city || existing.city,
+          district: hm.district || '',
+          address: hm.address || '',
+          postal_code: hm.postal_code || '',
+          venue_phone: hm.phone || '',
+          venue_description: hm.venue_description || '',
+          neshan_code: hm.neshan_code || '',
+          neshan_url: hm.neshan_url || '',
+          geo_lat: hm.geo_lat ?? null,
+          geo_lng: hm.geo_lng ?? null,
+        };
+      }
+    }
+
+    const nextSnapshot = buildVenueSnapshot(
+      {
+        venue_source: b.venue_source ?? existing.venue_source ?? 'saved',
+        hall_map_id: b.venue_hall_map_id ?? b.hall_map_id ?? existing.hall_map_id,
+        venue_name: b.venue_name !== undefined ? b.venue_name : venueFallback.venue_name,
+        complex_name: b.complex_name !== undefined ? b.complex_name : venueFallback.complex_name,
+        province: b.province !== undefined ? b.province : venueFallback.province,
+        city: b.city !== undefined ? b.city : venueFallback.city,
+        district: b.district !== undefined ? b.district : venueFallback.district,
+        address: b.address !== undefined ? b.address : venueFallback.address,
+        postal_code: b.postal_code !== undefined ? b.postal_code : venueFallback.postal_code,
+        venue_phone: b.venue_phone !== undefined ? b.venue_phone : venueFallback.venue_phone,
+        venue_description: b.venue_description !== undefined ? b.venue_description : venueFallback.venue_description,
+        neshan_code: b.neshan_code !== undefined ? b.neshan_code : venueFallback.neshan_code,
+        neshan_url: b.neshan_url !== undefined ? b.neshan_url : venueFallback.neshan_url,
+        geo_lat: b.geo_lat !== undefined ? b.geo_lat : venueFallback.geo_lat,
+        geo_lng: b.geo_lng !== undefined ? b.geo_lng : venueFallback.geo_lng,
+      },
+      venueFallback
+    );
+
+    const venueCoreChanged =
+      nextSnapshot.venue_name !== String(existing.venue_name || '') ||
+      nextSnapshot.city !== String(existing.city || '') ||
+      nextSnapshot.address !== String(existing.address || '') ||
+      nextSnapshot.complex_name !== String(existing.complex_name || '');
+
+    if (issuedTicketsCount > 0 && venueCoreChanged && !b.confirmVenueChange) {
+      res.status(409).json({
+        requiresVenueConfirmation: true,
+        issuedTicketsCount,
+        error: `برای این رویداد ${issuedTicketsCount} بلیت صادر شده است. تغییر اطلاعات محل اجرا مستقیماً روی نمایش نشانی بلیت‌ها اثر می‌گذارد و نیاز به تأیید مدیر دارد.`,
+      });
+      return;
+    }
+
+    // IMPORTANT: Preserves existing organizer/director/artists DB columns untouched & NEVER modifies past orders or master hall_maps!
+    db.prepare(
+      `UPDATE events SET
+        title = ?,
+        category_id = ?,
+        cover_image = ?,
+        poster_image = ?,
+        gallery_json = ?,
+        promo_video_url = ?,
+        summary = ?,
+        summary_html = ?,
+        summary_style_json = ?,
+        description = ?,
+        description_html = ?,
+        description_style_json = ?,
+        pre_show_notice_html = ?,
+        pre_show_notice_style_json = ?,
+        venue_source = ?,
+        venue_name = ?,
+        complex_name = ?,
+        province = ?,
+        city = ?,
+        district = ?,
+        address = ?,
+        postal_code = ?,
+        venue_phone = ?,
+        venue_description = ?,
+        neshan_code = ?,
+        neshan_url = ?,
+        geo_lat = ?,
+        geo_lng = ?,
+        venue_snapshot_json = ?,
+        duration_minutes = ?,
+        age_limit = ?,
+        rules = ?,
+        contact_info = ?,
+        sale_status = ?,
+        is_archived = ?,
+        is_featured = ?,
+        is_special_offer = ?,
+        seo_title = ?,
+        seo_description = ?
+       WHERE id = ?`
+    ).run(
+      b.title ? String(b.title).trim() : existing.title,
+      b.category_id ? Number(b.category_id) : existing.category_id,
+      coverImg || posterImg,
+      posterImg || coverImg,
+      galleryJson,
+      b.promo_video_url !== undefined ? String(b.promo_video_url).trim() : existing.promo_video_url,
+      summaryPlain,
+      summaryHtml,
+      summaryStyleObj ? JSON.stringify(summaryStyleObj) : existing.summary_style_json || '{}',
+      descriptionPlain,
+      descriptionHtml,
+      descriptionStyleObj ? JSON.stringify(descriptionStyleObj) : existing.description_style_json || '{}',
+      preShowNoticeHtml,
+      preShowNoticeStyleObj ? JSON.stringify(preShowNoticeStyleObj) : existing.pre_show_notice_style_json || '{}',
+      nextSnapshot.venue_source,
+      nextSnapshot.venue_name,
+      nextSnapshot.complex_name,
+      nextSnapshot.province,
+      nextSnapshot.city,
+      nextSnapshot.district,
+      nextSnapshot.address,
+      nextSnapshot.postal_code,
+      nextSnapshot.venue_phone,
+      nextSnapshot.venue_description,
+      nextSnapshot.neshan_code,
+      nextSnapshot.neshan_url,
+      nextSnapshot.geo_lat,
+      nextSnapshot.geo_lng,
+      JSON.stringify(nextSnapshot),
+      b.duration_minutes != null ? Number(b.duration_minutes) : existing.duration_minutes,
+      b.age_limit !== undefined ? String(b.age_limit).trim() : existing.age_limit,
+      b.rules !== undefined ? String(b.rules).trim() : existing.rules,
+      b.contact_info !== undefined ? String(b.contact_info).trim() : existing.contact_info,
+      nextStatus,
+      b.is_archived !== undefined ? (b.is_archived ? 1 : 0) : existing.is_archived || 0,
+      b.is_featured !== undefined ? (b.is_featured ? 1 : 0) : existing.is_featured,
+      b.is_special_offer !== undefined ? (b.is_special_offer ? 1 : 0) : existing.is_special_offer,
+      b.seo_title !== undefined ? String(b.seo_title).trim() : existing.seo_title,
+      b.seo_description !== undefined ? String(b.seo_description).trim() : existing.seo_description,
+      id
+    );
+
+    writeAuditLog(
+      req.authUser!.id,
+      req.authUser!.full_name,
+      venueCoreChanged ? 'event_updated_with_venue' : 'event_updated',
+      'event',
+      id,
+      { title: b.title || existing.title, sale_status: nextStatus, is_archived: b.is_archived, venueChanged: venueCoreChanged },
+      req.ip
+    );
+
+    res.json({ ok: true, event: db.prepare('SELECT * FROM events WHERE id = ?').get(id) });
+  });
+
+  router.put('/api/admin/events/:id/archive', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const rawFlag = req.body?.is_archived !== undefined ? req.body.is_archived : req.body?.archived;
+    const archive = rawFlag !== false && rawFlag !== 0 && rawFlag !== '0' ? 1 : 0;
+    const existing = db.prepare('SELECT id, title, sale_status FROM events WHERE id = ?').get(id) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'رویداد یافت نشد.' });
+      return;
+    }
+    const nextStatus = archive ? 'ended' : existing.sale_status === 'ended' || existing.sale_status === 'paused' ? 'on_sale' : existing.sale_status;
+    const nextOverride = archive ? 'archived' : 'active';
+    const nextArchivedAt = archive ? new Date().toISOString() : '';
+    db.prepare(`UPDATE events SET is_archived = ?, archive_override = ?, archived_at = ?, sale_status = ? WHERE id = ?`).run(
+      archive,
+      nextOverride,
+      nextArchivedAt,
+      nextStatus,
+      id
+    );
+    writeAuditLog(
+      req.authUser!.id,
+      req.authUser!.full_name,
+      archive ? 'event_archived' : 'event_unarchived',
+      'event',
+      id,
+      { title: existing.title, is_archived: archive, archive_override: nextOverride },
+      req.ip
+    );
+    res.json({ ok: true, is_archived: archive, archive_override: nextOverride, sale_status: nextStatus });
+  });
+
+  router.delete('/api/admin/events/:id', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    try {
+      const delTx = db.transaction(() => {
+        const ev = db.prepare('SELECT id, title, slug FROM events WHERE id = ?').get(id) as { id: number; title: string; slug: string } | undefined;
+        if (!ev) throw Object.assign(new Error('رویداد مورد نظر یافت نشد.'), { statusCode: 404 });
+
+        const issuedTicketsCount = (
+          db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE event_id = ?`).get(id) as { c: number }
+        ).c;
+        const guestTicketsCount = (
+          db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE event_id = ? AND is_guest = 1`).get(id) as { c: number }
+        ).c;
+
+        if (issuedTicketsCount > 0) {
+          const reason =
+            guestTicketsCount > 0
+              ? `برای این رویداد ${issuedTicketsCount} بلیت (شامل ${guestTicketsCount} بلیت نماینده/مهمان) ثبت شده است. حذف کامل رویداد دارای سابقه بلیت مجاز نیست؛ از «توقف فروش» یا «آرشیو کردن» استفاده کنید.`
+              : `برای این رویداد ${issuedTicketsCount} بلیت صادر شده است. جهت حفظ سوابق مالی و بلیت‌های خریداران، حذف مستقیم مجاز نیست؛ می‌توانید رویداد را متوقف یا آرشیو کنید.`;
+          throw Object.assign(new Error(reason), { statusCode: 409, code: 'HAS_ISSUED_TICKETS', issuedTicketsCount, guestTicketsCount });
+        }
+
+        const paidOrdersCount = (
+          db.prepare(`SELECT COUNT(*) as c FROM orders WHERE event_id = ? AND status IN ('paid', 'completed', 'refunded')`).get(id) as { c: number }
+        ).c;
+        if (paidOrdersCount > 0) {
+          throw Object.assign(
+            new Error(`برای این رویداد ${paidOrdersCount} سفارش مالی ثبت شده است. حذف مستقیم مجاز نیست؛ از گزینه «آرشیو کردن» استفاده کنید.`),
+            { statusCode: 409, code: 'HAS_FINANCIAL_ORDERS', paidOrdersCount }
+          );
+        }
+
+        db.prepare('DELETE FROM orders WHERE event_id = ?').run(id);
+        db.prepare('DELETE FROM hall_seats WHERE session_id IN (SELECT id FROM event_sessions WHERE event_id = ?)').run(id);
+        db.prepare('DELETE FROM event_sessions WHERE event_id = ?').run(id);
+        db.prepare('DELETE FROM events WHERE id = ?').run(id);
+
+        writeAuditLog(
+          req.authUser!.id,
+          req.authUser!.full_name,
+          'event_deleted',
+          'event',
+          id,
+          { title: ev.title, slug: ev.slug },
+          req.ip
+        );
+        return { deleted: true };
+      });
+
+      const result = delTx.immediate();
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(err.statusCode || 400).json({
+        error: err.message || 'خطا در حذف رویداد',
+        code: err.code,
+        issuedTicketsCount: err.issuedTicketsCount,
+        guestTicketsCount: err.guestTicketsCount,
+      });
+    }
+  });
+
+  // =========================================================================
+  // Q. HOMEPAGE INTRO & SEARCH BAR MANAGER
+  // =========================================================================
+
+  router.get('/api/homepage-intro', (_req, res) => {
+    const intro = db.prepare('SELECT * FROM homepage_intro_settings WHERE id = 1').get();
+    res.json({ intro });
+  });
+
+  router.get('/api/admin/homepage-intro', requireSuperAdmin, (_req, res) => {
+    const intro = db.prepare('SELECT * FROM homepage_intro_settings WHERE id = 1').get();
+    res.json({ intro });
+  });
+
+  router.put('/api/admin/homepage-intro', requireSuperAdmin, (req, res) => {
+    const b = req.body || {};
+    const existing = db.prepare('SELECT * FROM homepage_intro_settings WHERE id = 1').get() as Record<string, any>;
+    const allowedAligns = ['right', 'center', 'left'];
+    const align = allowedAligns.includes(b.text_align) ? b.text_align : existing?.text_align || 'right';
+
+    db.prepare(
+      `UPDATE homepage_intro_settings SET
+        is_active = ?,
+        title = ?,
+        description = ?,
+        title_color = ?,
+        text_color = ?,
+        title_size = ?,
+        text_size = ?,
+        font_family = ?,
+        text_align = ?,
+        bg_color = ?,
+        bg_image_url = ?,
+        padding_y = ?,
+        min_height = ?,
+        search_enabled = ?,
+        search_placeholder = ?,
+        search_bg_color = ?,
+        search_text_color = ?,
+        search_font_size = ?,
+        search_button_text = ?,
+        search_button_bg = ?,
+        search_button_text_color = ?,
+        search_radius = ?,
+        updated_at = datetime('now')
+       WHERE id = 1`
+    ).run(
+      b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active,
+      b.title !== undefined ? String(b.title) : existing.title,
+      b.description !== undefined ? String(b.description) : existing.description,
+      b.title_color !== undefined ? String(b.title_color).trim() : existing.title_color,
+      b.text_color !== undefined ? String(b.text_color).trim() : existing.text_color,
+      Math.max(16, Math.min(64, Number(b.title_size ?? existing.title_size) || 30)),
+      Math.max(11, Math.min(28, Number(b.text_size ?? existing.text_size) || 14)),
+      b.font_family !== undefined ? String(b.font_family).trim() || 'Vazirmatn' : existing.font_family,
+      align,
+      b.bg_color !== undefined ? String(b.bg_color).trim() : existing.bg_color,
+      b.bg_image_url !== undefined ? String(b.bg_image_url).trim() : existing.bg_image_url,
+      Math.max(0, Math.min(160, Number(b.padding_y ?? existing.padding_y) || 36)),
+      Math.max(0, Math.min(640, Number(b.min_height ?? existing.min_height) || 0)),
+      b.search_enabled !== undefined ? (b.search_enabled ? 1 : 0) : existing.search_enabled,
+      b.search_placeholder !== undefined ? String(b.search_placeholder) : existing.search_placeholder,
+      b.search_bg_color !== undefined ? String(b.search_bg_color).trim() : existing.search_bg_color,
+      b.search_text_color !== undefined ? String(b.search_text_color).trim() : existing.search_text_color,
+      Math.max(11, Math.min(22, Number(b.search_font_size ?? existing.search_font_size) || 14)),
+      b.search_button_text !== undefined ? String(b.search_button_text).trim() : existing.search_button_text,
+      b.search_button_bg !== undefined ? String(b.search_button_bg).trim() : existing.search_button_bg,
+      b.search_button_text_color !== undefined ? String(b.search_button_text_color).trim() : existing.search_button_text_color,
+      Math.max(0, Math.min(32, Number(b.search_radius ?? existing.search_radius) || 12))
+    );
+
+    const updated = db.prepare('SELECT * FROM homepage_intro_settings WHERE id = 1').get();
+    writeAuditLog(
+      req.authUser!.id,
+      req.authUser!.full_name,
+      'homepage_intro_updated',
+      'homepage_intro',
+      1,
+      { is_active: (updated as any).is_active, search_enabled: (updated as any).search_enabled },
+      req.ip
+    );
+    res.json({ ok: true, intro: updated });
+  });
+
+  // =========================================================================
+  // R. STATIC PAGES CMS, VERSIONING (TERMS & PAGES) & FAQ MANAGER
+  // =========================================================================
+
+  router.get('/api/admin/cms/pages', requireSuperAdmin, (_req, res) => {
+    const pages = db
+      .prepare(
+        `SELECT p.*,
+                (SELECT COUNT(*) FROM cms_page_versions v WHERE v.page_id = p.id) as versions_count
+         FROM cms_pages p
+         ORDER BY CASE p.slug WHEN 'faq' THEN 1 WHEN 'contact' THEN 2 WHEN 'terms' THEN 3 WHEN 'about' THEN 4 ELSE 5 END, p.id ASC`
+      )
+      .all();
+    res.json({ pages });
+  });
+
+  router.get('/api/admin/cms/pages/:slug', requireSuperAdmin, (req, res) => {
+    const slug = String(req.params.slug).trim();
+    const page = db.prepare('SELECT * FROM cms_pages WHERE slug = ?').get(slug) as Record<string, any> | undefined;
+    if (!page) {
+      res.status(404).json({ error: 'صفحه مورد نظر یافت نشد.' });
+      return;
+    }
+    const versions = db
+      .prepare('SELECT * FROM cms_page_versions WHERE page_id = ? ORDER BY version_number DESC, id DESC')
+      .all(page.id);
+    const faqItems =
+      slug === 'faq'
+        ? db.prepare('SELECT * FROM faq_items ORDER BY sort_order ASC, id ASC').all()
+        : [];
+    res.json({ page: { ...page, versions, faqItems } });
+  });
+
+  router.put('/api/admin/cms/pages/:slug/draft', requireSuperAdmin, (req, res) => {
+    const slug = String(req.params.slug).trim();
+    const page = db.prepare('SELECT * FROM cms_pages WHERE slug = ?').get(slug) as Record<string, any> | undefined;
+    if (!page) {
+      res.status(404).json({ error: 'صفحه یافت نشد.' });
+      return;
+    }
+    const b = req.body || {};
+    const draftTitle = b.title !== undefined ? String(b.title).trim() : page.draft_title || page.title;
+    const draftContent = b.content !== undefined ? sanitizeRichHtml(b.content) : page.draft_content || page.content;
+    const contentStyle = b.content_style
+      ? JSON.stringify(sanitizeTextAppearanceStyle(b.content_style))
+      : page.content_style_json || '{}';
+    const contactInfoJson =
+      b.contact_info !== undefined ? JSON.stringify(b.contact_info) : page.contact_info_json || '{}';
+    const aboutSectionsJson =
+      b.about_sections !== undefined ? JSON.stringify(b.about_sections) : page.about_sections_json || '{}';
+
+    db.prepare(
+      `UPDATE cms_pages SET
+        draft_title = ?,
+        draft_content = ?,
+        content_style_json = ?,
+        contact_info_json = ?,
+        about_sections_json = ?,
+        seo_title = COALESCE(?, seo_title),
+        seo_description = COALESCE(?, seo_description),
+        updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      draftTitle,
+      draftContent,
+      contentStyle,
+      contactInfoJson,
+      aboutSectionsJson,
+      b.seo_title ?? null,
+      b.seo_description ?? null,
+      page.id
+    );
+
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'cms_page_draft_saved', 'cms_page', slug, { title: draftTitle }, req.ip);
+    res.json({ ok: true, page: db.prepare('SELECT * FROM cms_pages WHERE id = ?').get(page.id) });
+  });
+
+  router.post('/api/admin/cms/pages/:slug/publish', requireSuperAdmin, (req, res) => {
+    const slug = String(req.params.slug).trim();
+    const page = db.prepare('SELECT * FROM cms_pages WHERE slug = ?').get(slug) as Record<string, any> | undefined;
+    if (!page) {
+      res.status(404).json({ error: 'صفحه یافت نشد.' });
+      return;
+    }
+    const b = req.body || {};
+    const finalTitle = String(b.title ?? page.draft_title ?? page.title).trim() || page.title;
+    const finalContent = sanitizeRichHtml(b.content !== undefined ? b.content : page.draft_content || page.content);
+    const contentStyleJson = b.content_style
+      ? JSON.stringify(sanitizeTextAppearanceStyle(b.content_style))
+      : page.content_style_json || '{}';
+    const contactInfoJson =
+      b.contact_info !== undefined ? JSON.stringify(b.contact_info) : page.contact_info_json || '{}';
+    const aboutSectionsJson =
+      b.about_sections !== undefined ? JSON.stringify(b.about_sections) : page.about_sections_json || '{}';
+    const changeNote = String(b.change_note || '').trim();
+
+    const publishTx = db.transaction(() => {
+      const maxVerRow = db.prepare('SELECT COALESCE(MAX(version_number), 0) as m FROM cms_page_versions WHERE page_id = ?').get(page.id) as { m: number };
+      const nextVersion = maxVerRow.m + 1;
+
+      // Mark previous published versions as archived (preserving full history!)
+      db.prepare(`UPDATE cms_page_versions SET status = 'archived' WHERE page_id = ? AND status = 'published'`).run(page.id);
+
+      const metaJson = JSON.stringify({
+        content_style_json: contentStyleJson,
+        contact_info_json: contactInfoJson,
+        about_sections_json: aboutSectionsJson,
+        seo_title: b.seo_title ?? page.seo_title ?? '',
+        seo_description: b.seo_description ?? page.seo_description ?? '',
+      });
+
+      const vInfo = db
+        .prepare(
+          `INSERT INTO cms_page_versions (
+            page_id, page_slug, version_number, title, content, meta_json, status, change_note,
+            created_by_user_id, created_by_name, published_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, datetime('now'))`
+        )
+        .run(
+          page.id,
+          slug,
+          nextVersion,
+          finalTitle,
+          finalContent,
+          metaJson,
+          changeNote || `انتشار نسخه ${nextVersion}`,
+          req.authUser!.id,
+          req.authUser!.full_name
+        );
+
+      db.prepare(
+        `UPDATE cms_pages SET
+          title = ?,
+          content = ?,
+          draft_title = ?,
+          draft_content = ?,
+          content_style_json = ?,
+          contact_info_json = ?,
+          about_sections_json = ?,
+          seo_title = COALESCE(?, seo_title),
+          seo_description = COALESCE(?, seo_description),
+          is_published = 1,
+          current_version = ?,
+          published_at = datetime('now'),
+          published_by_user_id = ?,
+          published_by_name = ?,
+          updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        finalTitle,
+        finalContent,
+        finalTitle,
+        finalContent,
+        contentStyleJson,
+        contactInfoJson,
+        aboutSectionsJson,
+        b.seo_title ?? null,
+        b.seo_description ?? null,
+        nextVersion,
+        req.authUser!.id,
+        req.authUser!.full_name,
+        page.id
+      );
+
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.full_name,
+        'cms_page_published',
+        'cms_page',
+        slug,
+        { version: nextVersion, title: finalTitle, changeNote },
+        req.ip
+      );
+
+      return { versionId: Number(vInfo.lastInsertRowid), versionNumber: nextVersion };
+    });
+
+    const out = publishTx.immediate();
+    const updatedPage = db.prepare('SELECT * FROM cms_pages WHERE id = ?').get(page.id) as Record<string, any>;
+    const versions = db.prepare('SELECT * FROM cms_page_versions WHERE page_id = ? ORDER BY version_number DESC, id DESC').all(page.id);
+    res.json({ ok: true, ...out, page: { ...updatedPage, versions } });
+  });
+
+  router.post('/api/admin/cms/pages/:slug/unpublish', requireSuperAdmin, (req, res) => {
+    const slug = String(req.params.slug).trim();
+    const page = db.prepare('SELECT id, title FROM cms_pages WHERE slug = ?').get(slug) as { id: number; title: string } | undefined;
+    if (!page) {
+      res.status(404).json({ error: 'صفحه یافت نشد.' });
+      return;
+    }
+    db.prepare(`UPDATE cms_pages SET is_published = 0, updated_at = datetime('now') WHERE id = ?`).run(page.id);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'cms_page_unpublished', 'cms_page', slug, { title: page.title }, req.ip);
+    res.json({ ok: true, page: db.prepare('SELECT * FROM cms_pages WHERE id = ?').get(page.id) });
+  });
+
+  router.post('/api/admin/cms/pages/:slug/revert/:versionId', requireSuperAdmin, (req, res) => {
+    const slug = String(req.params.slug).trim();
+    const versionId = Number(req.params.versionId);
+    const page = db.prepare('SELECT * FROM cms_pages WHERE slug = ?').get(slug) as Record<string, any> | undefined;
+    const targetVer = db.prepare('SELECT * FROM cms_page_versions WHERE id = ? AND page_slug = ?').get(versionId, slug) as Record<string, any> | undefined;
+    if (!page || !targetVer) {
+      res.status(404).json({ error: 'نسخه مورد نظر یافت نشد.' });
+      return;
+    }
+
+    const revertTx = db.transaction(() => {
+      let meta: any = {};
+      try {
+        meta = JSON.parse(targetVer.meta_json || '{}');
+      } catch {
+        meta = {};
+      }
+      const maxVerRow = db.prepare('SELECT COALESCE(MAX(version_number), 0) as m FROM cms_page_versions WHERE page_id = ?').get(page.id) as { m: number };
+      const nextVersion = maxVerRow.m + 1;
+
+      db.prepare(`UPDATE cms_page_versions SET status = 'archived' WHERE page_id = ? AND status = 'published'`).run(page.id);
+      db.prepare(
+        `INSERT INTO cms_page_versions (
+          page_id, page_slug, version_number, title, content, meta_json, status, change_note,
+          created_by_user_id, created_by_name, published_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, datetime('now'))`
+      ).run(
+        page.id,
+        slug,
+        nextVersion,
+        targetVer.title,
+        targetVer.content,
+        targetVer.meta_json || '{}',
+        `بازگشت به نسخه ${targetVer.version_number}`,
+        req.authUser!.id,
+        req.authUser!.full_name
+      );
+
+      db.prepare(
+        `UPDATE cms_pages SET
+          title = ?,
+          content = ?,
+          draft_title = ?,
+          draft_content = ?,
+          content_style_json = COALESCE(?, content_style_json),
+          contact_info_json = COALESCE(?, contact_info_json),
+          about_sections_json = COALESCE(?, about_sections_json),
+          is_published = 1,
+          current_version = ?,
+          published_at = datetime('now'),
+          published_by_user_id = ?,
+          published_by_name = ?,
+          updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        targetVer.title,
+        targetVer.content,
+        targetVer.title,
+        targetVer.content,
+        meta.content_style_json ?? null,
+        meta.contact_info_json ?? null,
+        meta.about_sections_json ?? null,
+        nextVersion,
+        req.authUser!.id,
+        req.authUser!.full_name,
+        page.id
+      );
+
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.full_name,
+        'cms_page_reverted',
+        'cms_page',
+        slug,
+        { revertedFromVersion: targetVer.version_number, newVersion: nextVersion },
+        req.ip
+      );
+      return nextVersion;
+    });
+
+    const newVersion = revertTx.immediate();
+    const updatedPage = db.prepare('SELECT * FROM cms_pages WHERE id = ?').get(page.id) as Record<string, any>;
+    const versions = db.prepare('SELECT * FROM cms_page_versions WHERE page_id = ? ORDER BY version_number DESC, id DESC').all(page.id);
+    res.json({ ok: true, newVersion, page: { ...updatedPage, versions } });
+  });
+
+  // Structured FAQ Items CRUD
+  router.get('/api/admin/faq', requireSuperAdmin, (_req, res) => {
+    res.json({ items: db.prepare('SELECT * FROM faq_items ORDER BY sort_order ASC, id ASC').all() });
+  });
+
+  router.post('/api/admin/faq', requireSuperAdmin, (req, res) => {
+    const b = req.body || {};
+    const question = String(b.question || '').trim();
+    const answerHtml = sanitizeRichHtml(b.answer_html ?? b.answer ?? '');
+    if (!question || !answerHtml) {
+      res.status(400).json({ error: 'متن سوال و پاسخ هر دو الزامی هستند.' });
+      return;
+    }
+    const maxOrder = (db.prepare('SELECT COALESCE(MAX(sort_order), -1) as m FROM faq_items').get() as { m: number }).m;
+    const info = db
+      .prepare('INSERT INTO faq_items (question, answer_html, sort_order, is_active) VALUES (?, ?, ?, ?)')
+      .run(question, answerHtml, b.sort_order != null ? Number(b.sort_order) : maxOrder + 1, b.is_active === false || b.is_active === 0 ? 0 : 1);
+    const id = Number(info.lastInsertRowid);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'faq_item_created', 'faq_item', id, { question }, req.ip);
+    res.json({ ok: true, id, item: db.prepare('SELECT * FROM faq_items WHERE id = ?').get(id) });
+  });
+
+  router.put('/api/admin/faq/reorder', requireSuperAdmin, (req, res) => {
+    const ids: number[] = Array.isArray(req.body?.ids) ? req.body.ids.map(Number) : [];
+    const upd = db.prepare('UPDATE faq_items SET sort_order = ?, updated_at = datetime(\'now\') WHERE id = ?');
+    const tx = db.transaction(() => {
+      ids.forEach((id, idx) => upd.run(idx, id));
+    });
+    tx();
+    res.json({ ok: true });
+  });
+
+  router.put('/api/admin/faq/:id', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM faq_items WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'سوال مورد نظر یافت نشد.' });
+      return;
+    }
+    const b = req.body || {};
+    const question = b.question !== undefined ? String(b.question).trim() : existing.question;
+    const answerHtml = b.answer_html !== undefined ? sanitizeRichHtml(b.answer_html) : b.answer !== undefined ? sanitizeRichHtml(b.answer) : existing.answer_html;
+    const isActive = b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active;
+    const sortOrder = b.sort_order !== undefined ? Number(b.sort_order) : existing.sort_order;
+    db.prepare(`UPDATE faq_items SET question = ?, answer_html = ?, sort_order = ?, is_active = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      question,
+      answerHtml,
+      sortOrder,
+      isActive,
+      id
+    );
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'faq_item_updated', 'faq_item', id, { question, isActive }, req.ip);
+    res.json({ ok: true, item: db.prepare('SELECT * FROM faq_items WHERE id = ?').get(id) });
+  });
+
+  router.delete('/api/admin/faq/:id', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    db.prepare('DELETE FROM faq_items WHERE id = ?').run(id);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'faq_item_deleted', 'faq_item', id, {}, req.ip);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // PHASE 5: REAL LIVE SEARCH, FULL ARCHIVE API & MANUAL ARCHIVE OVERRIDE
+  // =========================================================================
+
+  // Live homepage search connected to real DB (searches title, venue, city, category)
+  router.get('/api/events/search', (req, res) => {
+    syncEventArchiveStates();
+    const rawQ = String(req.query.q || '').trim();
+    const category = String(req.query.category || 'all').trim();
+    const city = String(req.query.city || 'all').trim();
+    const includeArchived = req.query.includeArchived === '1' || req.query.includeArchived === 'true';
+    const limit = Math.min(48, Math.max(1, Number(req.query.limit || 24)));
+
+    let sql = `
+      SELECT e.*, c.name as category_name, c.slug as category_slug,
+             (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id AND s.status = 'on_sale') as active_sessions_count,
+             (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) as last_session_jalali
+      FROM events e
+      JOIN categories c ON c.id = e.category_id
+      WHERE e.sale_status != 'draft'
+    `;
+    const params: unknown[] = [];
+
+    if (!includeArchived) {
+      sql += ' AND COALESCE(e.is_archived, 0) = 0';
+    }
+    if (category && category !== 'all') {
+      sql += ' AND c.slug = ?';
+      params.push(category);
+    }
+    if (city && city !== 'all') {
+      sql += ' AND e.city = ?';
+      params.push(city);
+    }
+    if (rawQ) {
+      const like = `%${rawQ}%`;
+      sql += ' AND (e.title LIKE ? OR e.venue_name LIKE ? OR e.city LIKE ? OR c.name LIKE ? OR c.slug LIKE ? OR e.summary LIKE ?)';
+      params.push(like, like, like, like, like, like);
+    }
+
+    sql += ' ORDER BY e.is_featured DESC, e.is_bestseller DESC, e.id DESC LIMIT ?';
+    params.push(limit);
+
+    const items = db.prepare(sql).all(...params);
+    res.json({
+      query: rawQ,
+      total: items.length,
+      items,
+    });
+  });
+
+  // Full Archive API (/archive) — strictly completed/archived published events with search, filters, sort & pagination
+  router.get('/api/events/archive', (req, res) => {
+    syncEventArchiveStates();
+    const rawQ = String(req.query.q || '').trim();
+    const category = String(req.query.category || 'all').trim();
+    const city = String(req.query.city || 'all').trim();
+    const sort = String(req.query.sort || 'newest_ended').trim();
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(48, Math.max(1, Number(req.query.limit || 12)));
+    const offset = (page - 1) * limit;
+
+    let whereSql = `WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 1`;
+    const params: unknown[] = [];
+
+    if (category && category !== 'all') {
+      whereSql += ' AND c.slug = ?';
+      params.push(category);
+    }
+    if (city && city !== 'all') {
+      whereSql += ' AND e.city = ?';
+      params.push(city);
+    }
+    if (rawQ) {
+      const like = `%${rawQ}%`;
+      whereSql += ' AND (e.title LIKE ? OR e.venue_name LIKE ? OR e.city LIKE ? OR c.name LIKE ?)';
+      params.push(like, like, like, like);
+    }
+
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) as c FROM events e JOIN categories c ON c.id = e.category_id ${whereSql}`)
+      .get(...params) as { c: number };
+    const total = Number(totalRow?.c || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    let orderBy = `ORDER BY COALESCE(NULLIF(e.archived_at, ''), e.end_date, e.created_at) DESC, e.id DESC`;
+    if (sort === 'oldest_ended') {
+      orderBy = `ORDER BY COALESCE(NULLIF(e.archived_at, ''), e.end_date, e.created_at) ASC, e.id ASC`;
+    } else if (sort === 'title_asc') {
+      orderBy = `ORDER BY e.title ASC, e.id DESC`;
+    }
+
+    const items = db
+      .prepare(
+        `SELECT e.*, c.name as category_name, c.slug as category_slug,
+                (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) as last_session_jalali,
+                (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id) as sessions_count
+         FROM events e
+         JOIN categories c ON c.id = e.category_id
+         ${whereSql}
+         ${orderBy}
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset);
+
+    const archiveCategories = db
+      .prepare(
+        `SELECT c.id, c.name, c.slug, COUNT(e.id) as count
+         FROM events e
+         JOIN categories c ON c.id = e.category_id
+         WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 1
+         GROUP BY c.id, c.name, c.slug
+         ORDER BY count DESC, c.sort_order ASC`
+      )
+      .all();
+
+    const archiveCities = db
+      .prepare(
+        `SELECT e.city, COUNT(e.id) as count
+         FROM events e
+         WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 1 AND COALESCE(e.city, '') != ''
+         GROUP BY e.city
+         ORDER BY count DESC`
+      )
+      .all();
+
+    res.json({
+      items,
+      total,
+      page,
+      limit,
+      totalPages,
+      categories: archiveCategories,
+      cities: archiveCities,
+    });
+  });
+
+  // Super Admin Manual Archive Override (auto | archived | active)
+  router.put('/api/admin/events/:id/archive-override', requireSuperAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const ev = db.prepare('SELECT id, title, sale_status, is_archived, archive_override FROM events WHERE id = ?').get(id) as any;
+    if (!ev) {
+      res.status(404).json({ error: 'رویداد یافت نشد.' });
+      return;
+    }
+    const mode = String(req.body?.archive_override || '').trim();
+    if (!['auto', 'archived', 'active'].includes(mode)) {
+      res.status(400).json({ error: 'حالت آرشیو باید یکی از مقادیر auto، archived یا active باشد.' });
+      return;
+    }
+
+    db.prepare(`UPDATE events SET archive_override = ? WHERE id = ?`).run(mode, id);
+    syncEventArchiveStates(id);
+    const updated = db.prepare('SELECT id, title, sale_status, is_archived, archive_override, archived_at FROM events WHERE id = ?').get(id);
+    writeAuditLog(
+      req.authUser!.id,
+      req.authUser!.full_name,
+      'event_archive_override_changed',
+      'event',
+      id,
+      { from: ev.archive_override || 'auto', to: mode, resultingArchived: (updated as any)?.is_archived },
+      req.ip
+    );
+    res.json({ ok: true, event: updated });
   });
 
   return router;
