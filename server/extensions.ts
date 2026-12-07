@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import express from 'express';
 import type { Request } from 'express';
+import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
 import QRCode from 'qrcode';
@@ -19,17 +20,20 @@ import {
   buildSeatsFromHallMapLayout,
   buildVenueSnapshot,
   db,
+  decryptSecret,
   type EventPricingRules,
   extractCoordsFromNeshanUrl,
   extractRealSeatsFromHallMap,
   generateSeatsForSession,
   generateUnique8DigitTicketNumber,
+  generateUniqueSupportTicketCode,
   getEventPricingRules,
   getSystemSettingsMap,
   type HallMapSectionSpec,
   instantiateSessionSeatsFromSnapshot,
   normalizeCoordinate,
   normalizeSessionControls,
+  PRIVATE_SUPPORT_UPLOADS_DIR,
   purgeConfirmedDemoData,
   resolveSafeNeshanUrl,
   sanitizeHttpUrl,
@@ -38,7 +42,7 @@ import {
   toJalaliDate,
   writeAuditLog,
 } from './db.ts';
-import { formatJalaliSessionDate } from './jalali.ts';
+import { formatJalaliSessionDate, gregorianToJalali, JALALI_MONTH_NAMES_FA, toPersianDigits } from './jalali.ts';
 import { buildTicketsPdfBuffer, getEffectiveTicketTemplate, type PdfTicketPayload } from './pdfTicket.ts';
 import { sanitizeRichHtml, sanitizeTextAppearanceStyle, stripHtmlToPlainText } from './htmlSanitizer.ts';
 
@@ -599,16 +603,22 @@ export function createExtensionsRouter(upload: multer.Multer) {
         'بعد از پرداخت امکان کنسلی و جابجایی نیست.\n\n● قبل از پرداخت VPN را خاموش کنید.',
       bestsellersConfig: {
         enabled: cfg.bestsellers_enabled !== '0',
-        title: cfg.bestsellers_title || 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)',
+        title: cfg.bestsellers_title || 'بیشترین استقبال',
         limit: Math.min(10, Math.max(1, Number(cfg.bestsellers_limit || 10))),
         mode: cfg.bestsellers_mode === 'sessions' ? 'sessions' : 'events',
         showImage: cfg.bestsellers_show_image !== '0',
         showCount: cfg.bestsellers_show_count !== '0',
       },
+      showcaseTabs: {
+        all: cfg.showcase_tab_all !== '0',
+        featured: cfg.showcase_tab_featured !== '0',
+        popular: cfg.showcase_tab_popular !== '0',
+        special: cfg.showcase_tab_special !== '0',
+      },
     });
   });
 
-  // Strict Online-Only Verified Bestsellers Ranking (excludes guest, box_office, rep offline, unpaid, refunded, locks)
+  // Strict Online-Only Verified Bestsellers Ranking (counts ONLY real non-deleted paid online gateway tickets; excludes rep, guest, box_office, failed, cancelled, refunded, holds, views)
   router.get('/api/bestsellers', (_req, res) => {
     syncEventArchiveStates();
     const cfg = getSystemSettingsMap();
@@ -624,19 +634,26 @@ export function createExtensionsRouter(upload: multer.Multer) {
     if (mode === 'sessions') {
       const items = db
         .prepare(
-          `SELECT s.id as session_id, s.title as session_title, s.jalali_date, s.start_time,
-                  e.id as event_id, e.title as event_title, e.slug as event_slug, e.cover_image, e.city, e.venue_name,
-                  SUM(o.ticket_count) as online_tickets_sold
-           FROM orders o
-           JOIN event_sessions s ON s.id = o.session_id
-           JOIN events e ON e.id = o.event_id
-           WHERE o.channel = 'online'
+          `SELECT s.id as session_id, s.title as session_title, s.session_date, s.jalali_date, s.start_time,
+                  e.id as event_id, e.title as event_title, e.slug as event_slug,
+                  COALESCE(NULLIF(e.poster_image, ''), e.cover_image) as cover_image, e.city, e.venue_name,
+                  COUNT(t.id) as online_tickets_sold
+           FROM tickets t
+           JOIN orders o ON o.id = t.order_id
+           JOIN event_sessions s ON s.id = t.session_id
+           JOIN events e ON e.id = t.event_id
+           JOIN categories c ON c.id = e.category_id
+           WHERE t.deleted_at IS NULL
+             AND t.status IN ('valid', 'used')
+             AND t.is_guest = 0
+             AND o.channel = 'online'
              AND o.payment_method = 'online_gateway'
              AND o.status IN ('paid', 'completed')
              AND o.is_guest = 0
              AND e.exclude_from_bestsellers = 0
              AND e.sale_status != 'draft'
              AND COALESCE(e.is_archived, 0) = 0
+             AND c.is_active = 1
            GROUP BY s.id
            HAVING online_tickets_sold > 0
            ORDER BY online_tickets_sold DESC
@@ -647,7 +664,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
       res.json({
         enabled: true,
         mode,
-        title: cfg.bestsellers_title || 'پرفروش‌ترین سانس‌ها',
+        title: cfg.bestsellers_title || 'بیشترین استقبال',
         showImage: cfg.bestsellers_show_image !== '0',
         showCount: cfg.bestsellers_show_count !== '0',
         items,
@@ -657,18 +674,27 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
     const items = db
       .prepare(
-        `SELECT e.id as event_id, e.title as event_title, e.slug as event_slug, e.cover_image, e.city, e.venue_name, e.jalali_date_label,
-                SUM(o.ticket_count) as online_tickets_sold,
+        `SELECT e.id as event_id, e.title as event_title, e.slug as event_slug,
+                COALESCE(NULLIF(e.poster_image, ''), e.cover_image) as cover_image,
+                e.city, e.venue_name, e.jalali_date_label,
+                c.name as category_name,
+                COUNT(t.id) as online_tickets_sold,
                 (SELECT s.jalali_date || ' · ' || s.start_time FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date ASC LIMIT 1) as next_session_label
-         FROM orders o
-         JOIN events e ON e.id = o.event_id
-         WHERE o.channel = 'online'
+         FROM tickets t
+         JOIN orders o ON o.id = t.order_id
+         JOIN events e ON e.id = t.event_id
+         JOIN categories c ON c.id = e.category_id
+         WHERE t.deleted_at IS NULL
+           AND t.status IN ('valid', 'used')
+           AND t.is_guest = 0
+           AND o.channel = 'online'
            AND o.payment_method = 'online_gateway'
            AND o.status IN ('paid', 'completed')
            AND o.is_guest = 0
            AND e.exclude_from_bestsellers = 0
            AND e.sale_status != 'draft'
            AND COALESCE(e.is_archived, 0) = 0
+           AND c.is_active = 1
          GROUP BY e.id
          HAVING online_tickets_sold > 0
          ORDER BY online_tickets_sold DESC
@@ -679,7 +705,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
     res.json({
       enabled: true,
       mode,
-      title: cfg.bestsellers_title || 'پرفروش‌ترین رویدادها',
+      title: cfg.bestsellers_title || 'بیشترین استقبال',
       showImage: cfg.bestsellers_show_image !== '0',
       showCount: cfg.bestsellers_show_count !== '0',
       items,
@@ -687,7 +713,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
   });
 
   // =========================================================================
-  // B. SUPER ADMIN DASHBOARD V2 (ALL 15 KPIs + DAILY/WEEKLY/MONTHLY/YEARLY CHARTS)
+  // B. SUPER ADMIN DASHBOARD V2 (ALL 15 KPIs + JALALI CHARTS)
   // =========================================================================
 
   router.get('/api/admin/dashboard-v2', requireSuperAdmin, (req, res) => {
@@ -712,37 +738,77 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const guestTicketsCount = (
       db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE is_guest = 1 AND status != 'cancelled' AND deleted_at IS NULL`).get() as { c: number }
     ).c;
-    const activeEvents = (db.prepare(`SELECT COUNT(*) as c FROM events WHERE sale_status = 'on_sale'`).get() as { c: number }).c;
+    const activeEvents = (db.prepare(`SELECT COUNT(*) as c FROM events WHERE sale_status = 'on_sale' AND COALESCE(is_archived, 0) = 0`).get() as { c: number }).c;
     const activeSessions = (db.prepare(`SELECT COUNT(*) as c FROM event_sessions WHERE status = 'on_sale'`).get() as { c: number }).c;
-    const usersCount = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c;
-    const repsCount = (db.prepare(`SELECT COUNT(*) as c FROM sales_representatives WHERE is_active = 1`).get() as { c: number }).c;
+    const usersCount = (db.prepare(`SELECT COUNT(*) as c FROM users WHERE is_active = 1`).get() as { c: number }).c;
+    const repsCount = (db.prepare(`SELECT COUNT(*) as c FROM sales_representatives WHERE is_active = 1 AND deleted_at IS NULL`).get() as { c: number }).c;
+    const unreadSupportCount = (
+      db.prepare(`SELECT COUNT(*) as c FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'`).get() as { c: number }
+    ).c;
     const remainingCapacity = (
       db
         .prepare(`SELECT COALESCE(SUM(MAX(0, capacity - sold_count - guest_count)), 0) as c FROM event_sessions WHERE status IN ('on_sale','scheduled')`)
         .get() as { c: number }
     ).c;
 
-    let groupExpr = `date(created_at)`;
-    if (period === 'weekly') groupExpr = `strftime('%Y-W%W', created_at)`;
-    else if (period === 'monthly') groupExpr = `strftime('%Y-%m', created_at)`;
-    else if (period === 'yearly') groupExpr = `strftime('%Y', created_at)`;
-
-    const chartRows = db
+    // Aggregate all orders strictly into Jalali (Asia/Tehran) buckets — zero Gregorian labels!
+    const rawOrders = db
       .prepare(
-        `SELECT ${groupExpr} as bucket,
-                COUNT(*) as orders,
-                COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 THEN total_toman ELSE 0 END), 0) as revenue,
-                COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 THEN ticket_count ELSE 0 END), 0) as tickets
+        `SELECT created_at, status, is_guest, total_toman, ticket_count
          FROM orders
-         GROUP BY ${groupExpr}
-         ORDER BY bucket ASC LIMIT 30`
+         ORDER BY created_at ASC`
       )
-      .all() as { bucket: string; orders: number; revenue: number; tickets: number }[];
+      .all() as { created_at: string; status: string; is_guest: number; total_toman: number; ticket_count: number }[];
 
-    const chart = chartRows.map((r) => ({
-      ...r,
-      label: period === 'daily' ? toJalaliDate(r.bucket) : r.bucket,
-    }));
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const bucketMap = new Map<string, { bucket: string; label: string; orders: number; revenue: number; tickets: number }>();
+
+    for (const o of rawOrders) {
+      const normalized = o.created_at.includes('T') ? o.created_at : `${o.created_at.replace(' ', 'T')}Z`;
+      const ms = Date.parse(normalized);
+      if (Number.isNaN(ms)) continue;
+      const tehran = new Date(ms + 3.5 * 60 * 60 * 1000);
+      const gy = tehran.getUTCFullYear();
+      const gm = tehran.getUTCMonth() + 1;
+      const gd = tehran.getUTCDate();
+      const j = gregorianToJalali(gy, gm, gd);
+
+      let bucket = '';
+      let label = '';
+      if (period === 'yearly') {
+        bucket = `${j.jy}`;
+        label = toPersianDigits(j.jy);
+      } else if (period === 'monthly') {
+        bucket = `${j.jy}-${pad2(j.jm)}`;
+        label = `${JALALI_MONTH_NAMES_FA[j.jm - 1] || ''} ${toPersianDigits(j.jy)}`;
+      } else if (period === 'weekly') {
+        // Compute Saturday start of the Iranian week
+        const jsDay = new Date(Date.UTC(gy, gm - 1, gd, 12, 0, 0)).getUTCDay();
+        const daysSinceSaturday = (jsDay + 1) % 7;
+        const satDate = new Date(Date.UTC(gy, gm - 1, gd - daysSinceSaturday, 12, 0, 0));
+        const sj = gregorianToJalali(satDate.getUTCFullYear(), satDate.getUTCMonth() + 1, satDate.getUTCDate());
+        bucket = `${sj.jy}-${pad2(sj.jm)}-${pad2(sj.jd)}`;
+        label = `هفته ${toPersianDigits(sj.jd)} ${JALALI_MONTH_NAMES_FA[sj.jm - 1] || ''}`;
+      } else {
+        bucket = `${j.jy}-${pad2(j.jm)}-${pad2(j.jd)}`;
+        label = `${toPersianDigits(j.jy)}/${toPersianDigits(pad2(j.jm))}/${toPersianDigits(pad2(j.jd))}`;
+      }
+
+      let entry = bucketMap.get(bucket);
+      if (!entry) {
+        entry = { bucket, label, orders: 0, revenue: 0, tickets: 0 };
+        bucketMap.set(bucket, entry);
+      }
+      entry.orders += 1;
+      if ((o.status === 'paid' || o.status === 'completed') && !o.is_guest) {
+        entry.revenue += Number(o.total_toman || 0);
+        entry.tickets += Number(o.ticket_count || 0);
+      }
+    }
+
+    const chart = Array.from(bucketMap.values())
+      .sort((a, b) => a.bucket.localeCompare(b.bucket))
+      .slice(-30);
 
     const salesByChannel = db
       .prepare(
@@ -760,6 +826,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
         active_sessions: activeSessions,
         users: usersCount,
         reps: repsCount,
+        unread_support_tickets: unreadSupportCount,
         remaining_capacity: remainingCapacity,
       },
       chart,
@@ -2188,12 +2255,13 @@ export function createExtensionsRouter(upload: multer.Multer) {
         const repBatchKey = `REPBATCH-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
         const sharedTicketNumber = generateUnique8DigitTicketNumber(null, repBatchKey);
 
+        const repUsernameSnap = String(user.username || user.full_name || '');
         const insTicket = db.prepare(`
           INSERT INTO tickets (
             ticket_code, ticket_number, rep_batch_key, reservation_code, qr_token, order_id, event_id, session_id, seat_label, section_name,
             row_label, seat_number, sale_type, template_version, template_snapshot_json,
-            buyer_name, buyer_mobile, price_toman, is_guest, issued_by_rep_id, status
-          ) VALUES (?, ?, ?, '', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'valid')
+            buyer_name, buyer_mobile, price_toman, is_guest, issued_by_rep_id, rep_username_snapshot, status
+          ) VALUES (?, ?, ?, '', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'valid')
         `);
         const logSeatHist = db.prepare(`
           INSERT INTO seat_status_history (session_id, seat_id, seat_code, from_status, to_status, actor_user_id, note)
@@ -2259,17 +2327,18 @@ export function createExtensionsRouter(upload: multer.Multer) {
               finalBuyerName,
               finalBuyerMobile,
               authoritativePrice,
-              repId
+              repId,
+              repUsernameSnap
             );
             const ticketId = Number(tInfo.lastInsertRowid);
 
             const seatUpd = db
               .prepare(
                 `UPDATE hall_seats
-                 SET status = 'guest', guest_ticket_id = ?, issued_by_rep_id = ?
+                 SET status = 'guest', guest_ticket_id = ?, issued_by_rep_id = ?, rep_username_snapshot = ?
                  WHERE id = ? AND session_id = ? AND status = 'available'`
               )
-              .run(ticketId, repId, st.id, session.id);
+              .run(ticketId, repId, repUsernameSnap, st.id, session.id);
 
             if (seatUpd.changes !== 1) {
               throw Object.assign(new Error(`تداخل هم‌زمانی روی صندلی ${st.seat_code}؛ لطفاً نقشه را به‌روزرسانی کنید.`), { statusCode: 409 });
@@ -2337,7 +2406,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
               finalBuyerName,
               finalBuyerMobile,
               authoritativePrice,
-              repId
+              repId,
+              repUsernameSnap
             );
             const ticketId = Number(tInfo.lastInsertRowid);
             issued.push(
@@ -2575,13 +2645,14 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
         db.prepare(
           `INSERT INTO ticket_deletion_logs (
-            ticket_id, ticket_code, rep_id, deleted_by_user_id, event_id, session_id,
+            ticket_id, ticket_code, rep_id, rep_username_snapshot, deleted_by_user_id, event_id, session_id,
             row_label, seat_number, seat_label, buyer_name, reason
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           ticketId,
           ticket.ticket_code,
           ticket.issued_by_rep_id || user.rep_id || null,
+          String(ticket.rep_username_snapshot || user.username || user.full_name || ''),
           user.id,
           ticket.event_id,
           ticket.session_id,
@@ -2778,6 +2849,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
     'bestsellers_mode',
     'bestsellers_show_image',
     'bestsellers_show_count',
+    'showcase_tab_all',
+    'showcase_tab_featured',
+    'showcase_tab_popular',
+    'showcase_tab_special',
   ]);
 
   router.put('/api/admin/settings', requireSuperAdmin, (req, res) => {
@@ -4057,9 +4132,13 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const allowedAligns = ['right', 'center', 'left'];
     const align = allowedAligns.includes(b.text_align) ? b.text_align : existing?.text_align || 'right';
 
+    const parsedPadding = b.padding_y !== undefined ? Number(b.padding_y) : Number(existing.padding_y ?? 36);
+    const parsedMinHeight = b.min_height !== undefined ? Number(b.min_height) : Number(existing.min_height ?? 0);
+
     db.prepare(
       `UPDATE homepage_intro_settings SET
         is_active = ?,
+        use_adaptive_theme = ?,
         title = ?,
         description = ?,
         title_color = ?,
@@ -4085,8 +4164,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
        WHERE id = 1`
     ).run(
       b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active,
-      b.title !== undefined ? String(b.title) : existing.title,
-      b.description !== undefined ? String(b.description) : existing.description,
+      b.use_adaptive_theme !== undefined ? (b.use_adaptive_theme ? 1 : 0) : (existing.use_adaptive_theme ?? 1),
+      b.title !== undefined ? String(b.title).trim() : existing.title,
+      b.description !== undefined ? String(b.description).trim() : existing.description,
       b.title_color !== undefined ? String(b.title_color).trim() : existing.title_color,
       b.text_color !== undefined ? String(b.text_color).trim() : existing.text_color,
       Math.max(16, Math.min(64, Number(b.title_size ?? existing.title_size) || 30)),
@@ -4095,8 +4175,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
       align,
       b.bg_color !== undefined ? String(b.bg_color).trim() : existing.bg_color,
       b.bg_image_url !== undefined ? String(b.bg_image_url).trim() : existing.bg_image_url,
-      Math.max(0, Math.min(160, Number(b.padding_y ?? existing.padding_y) || 36)),
-      Math.max(0, Math.min(640, Number(b.min_height ?? existing.min_height) || 0)),
+      Math.max(0, Math.min(160, Number.isFinite(parsedPadding) ? parsedPadding : 36)),
+      Math.max(0, Math.min(640, Number.isFinite(parsedMinHeight) ? parsedMinHeight : 0)),
       b.search_enabled !== undefined ? (b.search_enabled ? 1 : 0) : existing.search_enabled,
       b.search_placeholder !== undefined ? String(b.search_placeholder) : existing.search_placeholder,
       b.search_bg_color !== undefined ? String(b.search_bg_color).trim() : existing.search_bg_color,
@@ -4628,6 +4708,545 @@ export function createExtensionsRouter(upload: multer.Multer) {
       req.ip
     );
     res.json({ ok: true, event: updated });
+  });
+
+  // =========================================================================
+  // R. MULTI-ROLE SUPPORT & TICKET SYSTEM (CUSTOMER, SALES REP, SUPER ADMIN)
+  // =========================================================================
+
+  const SUPPORT_ALLOWED_STATUSES = new Set(['new', 'in_progress', 'waiting_user', 'answered', 'closed']);
+  const SUPPORT_ALLOWED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+  const SUPPORT_ALLOWED_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.pdf']);
+
+  const supportUpload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        if (!fs.existsSync(PRIVATE_SUPPORT_UPLOADS_DIR)) {
+          fs.mkdirSync(PRIVATE_SUPPORT_UPLOADS_DIR, { recursive: true });
+        }
+        cb(null, PRIVATE_SUPPORT_UPLOADS_DIR);
+      },
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        const safeExt = SUPPORT_ALLOWED_EXTS.has(ext) ? ext : '.bin';
+        cb(null, `sup_${Date.now()}_${crypto.randomBytes(8).toString('hex')}${safeExt}`);
+      },
+    }),
+    limits: { fileSize: 5 * 1024 * 1024 }, // Strict 5MB limit
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      if (SUPPORT_ALLOWED_EXTS.has(ext) && SUPPORT_ALLOWED_MIMES.has(file.mimetype)) {
+        cb(null, true);
+      } else {
+        cb(new Error('فرمت فایل پیوست مجاز نیست. فرمت‌های مجاز: JPG، PNG، WebP و PDF (حداکثر ۵ مگابایت)'));
+      }
+    },
+  });
+
+  const handleSupportUploadMiddleware = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('multipart/form-data')) {
+      next();
+      return;
+    }
+    supportUpload.single('attachment')(req, res, (err: any) => {
+      if (err) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          res.status(400).json({ error: 'حجم فایل پیوست نباید بیشتر از ۵ مگابایت باشد.' });
+          return;
+        }
+        res.status(400).json({ error: err.message || 'خطا در آپلود فایل پیوست.' });
+        return;
+      }
+      next();
+    });
+  };
+
+  function maybeLogSupportReplySms(recipientMobile: string | null | undefined, ticketCode: string, subject: string) {
+    const normalized = normalizeIranMobile(String(recipientMobile || ''));
+    if (!normalized) return;
+    const gw = db
+      .prepare(`SELECT id, name, api_key_enc, adapter_type FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1`)
+      .get() as { id: number; name: string; api_key_enc: string; adapter_type: string } | undefined;
+    const hasLiveApiKey = Boolean(gw && decryptSecret(gw.api_key_enc));
+    // Strictly send/log SMS ONLY when a real live SMS gateway API key is actually configured
+    if (!hasLiveApiKey) return;
+    const body = `تیکاما: پاسخ جدیدی برای تیکت پشتیبانی ${ticketCode} (${subject}) ثبت شد. جهت مشاهده وارد حساب کاربری خود شوید.`;
+    db.prepare(
+      `INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, status, provider_response)
+       VALUES (?, ?, 'support_ticket_reply', ?, 'sent', ?)`
+    ).run(gw!.id, normalized, body, `Dispatched via ${gw!.name} (${gw!.adapter_type})`);
+  }
+
+  function loadSupportTicketDetail(ticketId: number) {
+    const ticket = db
+      .prepare(
+        `SELECT st.*,
+                u.full_name as user_full_name, u.username as user_username, u.mobile as user_mobile, u.role as user_role,
+                au.full_name as assigned_admin_name,
+                sr.rep_code as rep_code
+         FROM support_tickets st
+         LEFT JOIN users u ON u.id = st.user_id
+         LEFT JOIN users au ON au.id = st.assigned_admin_id
+         LEFT JOIN sales_representatives sr ON sr.id = st.rep_id
+         WHERE st.id = ?`
+      )
+      .get(ticketId) as Record<string, any> | undefined;
+
+    if (!ticket) return null;
+
+    const rawMessages = db
+      .prepare(`SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY created_at ASC, id ASC`)
+      .all(ticketId) as Record<string, any>[];
+
+    const rawAttachments = db
+      .prepare(
+        `SELECT id, ticket_id, message_id, original_filename, mime_type, size_bytes, uploaded_by_user_id, created_at
+         FROM support_attachments
+         WHERE ticket_id = ?
+         ORDER BY id ASC`
+      )
+      .all(ticketId) as Record<string, any>[];
+
+    const attachmentsByMessage = new Map<number, Record<string, any>[]>();
+    for (const att of rawAttachments) {
+      const mid = Number(att.message_id || 0);
+      const list = attachmentsByMessage.get(mid) || [];
+      list.push(att);
+      attachmentsByMessage.set(mid, list);
+    }
+
+    const messages = rawMessages.map((m) => ({
+      ...m,
+      attachments: attachmentsByMessage.get(Number(m.id)) || [],
+    }));
+
+    const statusHistory = db
+      .prepare(`SELECT * FROM support_status_history WHERE ticket_id = ? ORDER BY created_at DESC, id DESC`)
+      .all(ticketId);
+
+    return { ticket, messages, statusHistory };
+  }
+
+  router.get('/api/support/unread-count', requireAuth, (req, res) => {
+    const u = req.authUser!;
+    if (u.role === 'super_admin') {
+      const row = db
+        .prepare(`SELECT COUNT(*) as c FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'`)
+        .get() as { c: number };
+      res.json({ unreadCount: Number(row?.c || 0) });
+      return;
+    }
+    const row = db
+      .prepare(`SELECT COUNT(*) as c FROM support_tickets WHERE user_id = ? AND unread_by_user = 1`)
+      .get(u.id) as { c: number };
+    res.json({ unreadCount: Number(row?.c || 0) });
+  });
+
+  // Customer & Sales Rep: strictly own tickets only (cross-rep & cross-user isolation enforced)
+  router.get('/api/support/tickets', requireAuth, (req, res) => {
+    const u = req.authUser!;
+    const statusFilter = String(req.query.status || '').trim();
+    let sql = `
+      SELECT st.*,
+             (SELECT COUNT(*) FROM support_messages sm WHERE sm.ticket_id = st.id) as messages_count,
+             (SELECT COUNT(*) FROM support_attachments sa WHERE sa.ticket_id = st.id) as attachments_count
+      FROM support_tickets st
+      WHERE st.user_id = ?
+    `;
+    const params: unknown[] = [u.id];
+    if (statusFilter && SUPPORT_ALLOWED_STATUSES.has(statusFilter)) {
+      sql += ` AND st.status = ?`;
+      params.push(statusFilter);
+    }
+    sql += ` ORDER BY COALESCE(st.last_message_at, st.created_at) DESC, st.id DESC`;
+    const tickets = db.prepare(sql).all(...params);
+    const unreadRow = db
+      .prepare(`SELECT COUNT(*) as c FROM support_tickets WHERE user_id = ? AND unread_by_user = 1`)
+      .get(u.id) as { c: number };
+    res.json({ tickets, unreadCount: Number(unreadRow?.c || 0) });
+  });
+
+  router.post('/api/support/tickets', requireAuth, handleSupportUploadMiddleware, (req, res) => {
+    const u = req.authUser!;
+    const b = req.body || {};
+    const subject = String(b.subject || '').trim();
+    const message = String(b.message || '').trim();
+    const category = String(b.category || 'general').trim() || 'general';
+    const topic = String(b.topic || '').trim();
+
+    if (!subject || subject.length < 3) {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({ error: 'عنوان تیکت الزامی است (حداقل ۳ کاراکتر).' });
+      return;
+    }
+    if (!message || message.length < 3) {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({ error: 'متن پیام پشتیبانی الزامی است.' });
+      return;
+    }
+
+    const ticketCode = generateUniqueSupportTicketCode();
+    const senderRole = u.role === 'sales_rep' ? 'sales_rep' : u.role === 'super_admin' ? 'super_admin' : 'customer';
+    const senderName = u.role === 'sales_rep' ? (u.username || u.full_name) : (u.full_name || u.mobile || 'کاربر');
+
+    const createdId = db.transaction(() => {
+      const info = db
+        .prepare(
+          `INSERT INTO support_tickets (
+            ticket_code, user_id, sender_role, rep_id, category, topic, subject, message,
+            status, unread_by_admin, unread_by_user, last_message_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', 1, 0, datetime('now'), datetime('now'))`
+        )
+        .run(ticketCode, u.id, senderRole, u.rep_id || null, category, topic, subject, message);
+
+      const ticketId = Number(info.lastInsertRowid);
+      const msgInfo = db
+        .prepare(
+          `INSERT INTO support_messages (ticket_id, sender_user_id, sender_role, sender_name, body)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(ticketId, u.id, senderRole, senderName, message);
+      const messageId = Number(msgInfo.lastInsertRowid);
+
+      if (req.file) {
+        db.prepare(
+          `INSERT INTO support_attachments (ticket_id, message_id, original_filename, stored_filename, mime_type, size_bytes, uploaded_by_user_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          ticketId,
+          messageId,
+          path.basename(req.file.originalname || req.file.filename),
+          req.file.filename,
+          req.file.mimetype,
+          req.file.size,
+          u.id
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO support_status_history (ticket_id, old_status, new_status, changed_by_user_id, changed_by_name, note)
+         VALUES (?, '', 'new', ?, ?, 'ایجاد تیکت توسط کاربر')`
+      ).run(ticketId, u.id, senderName);
+
+      return ticketId;
+    })();
+
+    writeAuditLog(u.id, senderName, 'support_ticket_created', 'support_ticket', createdId, { ticketCode, senderRole, category }, req.ip);
+    const detail = loadSupportTicketDetail(createdId);
+    res.json({ ok: true, id: createdId, ticket_code: ticketCode, ...detail });
+  });
+
+  router.get('/api/support/tickets/:id', requireAuth, (req, res) => {
+    const u = req.authUser!;
+    const ticketId = Number(req.params.id);
+    const base = db.prepare(`SELECT id, user_id FROM support_tickets WHERE id = ?`).get(ticketId) as { id: number; user_id: number } | undefined;
+    if (!base) {
+      res.status(404).json({ error: 'تیکت مورد نظر یافت نشد.' });
+      return;
+    }
+    if (u.role !== 'super_admin' && base.user_id !== u.id) {
+      res.status(403).json({ error: 'شما مجاز به مشاهده این تیکت نیستید.' });
+      return;
+    }
+
+    if (u.role === 'super_admin') {
+      db.prepare(`UPDATE support_tickets SET unread_by_admin = 0 WHERE id = ?`).run(ticketId);
+    } else {
+      db.prepare(`UPDATE support_tickets SET unread_by_user = 0 WHERE id = ?`).run(ticketId);
+    }
+
+    const detail = loadSupportTicketDetail(ticketId);
+    res.json(detail);
+  });
+
+  router.post('/api/support/tickets/:id/messages', requireAuth, handleSupportUploadMiddleware, (req, res) => {
+    const u = req.authUser!;
+    const ticketId = Number(req.params.id);
+    const ticket = db
+      .prepare(
+        `SELECT st.*, u.mobile as owner_mobile
+         FROM support_tickets st
+         LEFT JOIN users u ON u.id = st.user_id
+         WHERE st.id = ?`
+      )
+      .get(ticketId) as Record<string, any> | undefined;
+
+    if (!ticket) {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(404).json({ error: 'تیکت مورد نظر یافت نشد.' });
+      return;
+    }
+
+    const isAdmin = u.role === 'super_admin';
+    if (!isAdmin && ticket.user_id !== u.id) {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(403).json({ error: 'شما مجاز به ارسال پاسخ در این تیکت نیستید.' });
+      return;
+    }
+
+    if (!isAdmin && ticket.status === 'closed') {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      res.status(400).json({ error: 'این تیکت بسته شده است و امکان ارسال پاسخ جدید وجود ندارد.' });
+      return;
+    }
+
+    const body = String(req.body?.body || req.body?.message || '').trim();
+    if (!body && !req.file) {
+      res.status(400).json({ error: 'لطفاً متن پاسخ یا فایل پیوست را وارد کنید.' });
+      return;
+    }
+
+    const requestedStatus = isAdmin && req.body?.status && SUPPORT_ALLOWED_STATUSES.has(String(req.body.status))
+      ? String(req.body.status)
+      : null;
+
+    const senderRole = isAdmin ? 'super_admin' : u.role === 'sales_rep' ? 'sales_rep' : 'customer';
+    const senderName = isAdmin
+      ? u.full_name || 'پشتیبانی تیکاما'
+      : u.role === 'sales_rep'
+        ? u.username || u.full_name
+        : u.full_name || u.mobile || 'کاربر';
+
+    const nextStatus = isAdmin
+      ? requestedStatus || 'answered'
+      : ticket.status === 'new'
+        ? 'new'
+        : 'in_progress';
+
+    db.transaction(() => {
+      const msgInfo = db
+        .prepare(
+          `INSERT INTO support_messages (ticket_id, sender_user_id, sender_role, sender_name, body)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(ticketId, u.id, senderRole, senderName, body || '(فایل پیوست ارسال شد)');
+      const messageId = Number(msgInfo.lastInsertRowid);
+
+      if (req.file) {
+        db.prepare(
+          `INSERT INTO support_attachments (ticket_id, message_id, original_filename, stored_filename, mime_type, size_bytes, uploaded_by_user_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          ticketId,
+          messageId,
+          path.basename(req.file.originalname || req.file.filename),
+          req.file.filename,
+          req.file.mimetype,
+          req.file.size,
+          u.id
+        );
+      }
+
+      if (isAdmin) {
+        db.prepare(
+          `UPDATE support_tickets
+           SET status = ?,
+               admin_reply = ?,
+               unread_by_user = 1,
+               unread_by_admin = 0,
+               closed_at = CASE WHEN ? = 'closed' THEN datetime('now') ELSE NULL END,
+               last_message_at = datetime('now'),
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(nextStatus, body || ticket.admin_reply || '', nextStatus, ticketId);
+      } else {
+        db.prepare(
+          `UPDATE support_tickets
+           SET status = ?,
+               unread_by_admin = 1,
+               unread_by_user = 0,
+               last_message_at = datetime('now'),
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(nextStatus, ticketId);
+      }
+
+      if (ticket.status !== nextStatus) {
+        db.prepare(
+          `INSERT INTO support_status_history (ticket_id, old_status, new_status, changed_by_user_id, changed_by_name, note)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(ticketId, ticket.status, nextStatus, u.id, senderName, isAdmin ? 'پاسخ مدیر پشتیبانی' : 'پاسخ کاربر');
+      }
+    })();
+
+    if (isAdmin) {
+      maybeLogSupportReplySms(ticket.owner_mobile, ticket.ticket_code || `#${ticketId}`, ticket.subject);
+    }
+
+    writeAuditLog(u.id, senderName, 'support_message_sent', 'support_ticket', ticketId, { senderRole, nextStatus }, req.ip);
+    const detail = loadSupportTicketDetail(ticketId);
+    res.json({ ok: true, ...detail });
+  });
+
+  // Private RBAC-protected attachment download (strictly confined inside PRIVATE_SUPPORT_UPLOADS_DIR)
+  router.get('/api/support/attachments/:id', requireAuth, (req, res) => {
+    const u = req.authUser!;
+    const attId = Number(req.params.id);
+    const att = db
+      .prepare(
+        `SELECT sa.*, st.user_id as ticket_owner_id
+         FROM support_attachments sa
+         JOIN support_tickets st ON st.id = sa.ticket_id
+         WHERE sa.id = ?`
+      )
+      .get(attId) as Record<string, any> | undefined;
+
+    if (!att) {
+      res.status(404).json({ error: 'فایل پیوست یافت نشد.' });
+      return;
+    }
+    if (u.role !== 'super_admin' && att.ticket_owner_id !== u.id) {
+      res.status(403).json({ error: 'شما مجاز به دریافت این فایل پیوست نیستید.' });
+      return;
+    }
+
+    const baseDir = path.resolve(PRIVATE_SUPPORT_UPLOADS_DIR);
+    const resolvedPath = path.resolve(baseDir, path.basename(String(att.stored_filename || '')));
+    if (!resolvedPath.startsWith(baseDir + path.sep) || !fs.existsSync(resolvedPath)) {
+      res.status(404).json({ error: 'فایل پیوست روی سرور یافت نشد.' });
+      return;
+    }
+
+    const safeDisplayName = String(att.original_filename || 'attachment').replace(/[\r\n"\\]/g, '_');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', att.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeDisplayName)}`);
+    res.sendFile(resolvedPath);
+  });
+
+  // Super Admin Support Management: list, filter, search, status update, assign, close/reopen
+  router.get('/api/admin/support/tickets', requireSuperAdmin, (req, res) => {
+    const status = String(req.query.status || 'all').trim();
+    const category = String(req.query.category || 'all').trim();
+    const senderRole = String(req.query.sender_role || 'all').trim();
+    const dateFrom = String(req.query.date_from || '').trim();
+    const dateTo = String(req.query.date_to || '').trim();
+    const search = String(req.query.search || '').trim();
+
+    let sql = `
+      SELECT st.*,
+             u.full_name as user_full_name, u.username as user_username, u.mobile as user_mobile,
+             au.full_name as assigned_admin_name,
+             sr.rep_code as rep_code,
+             (SELECT COUNT(*) FROM support_messages sm WHERE sm.ticket_id = st.id) as messages_count,
+             (SELECT COUNT(*) FROM support_attachments sa WHERE sa.ticket_id = st.id) as attachments_count
+      FROM support_tickets st
+      LEFT JOIN users u ON u.id = st.user_id
+      LEFT JOIN users au ON au.id = st.assigned_admin_id
+      LEFT JOIN sales_representatives sr ON sr.id = st.rep_id
+      WHERE 1=1
+    `;
+    const params: unknown[] = [];
+    if (status && status !== 'all' && SUPPORT_ALLOWED_STATUSES.has(status)) {
+      sql += ` AND st.status = ?`;
+      params.push(status);
+    }
+    if (category && category !== 'all') {
+      sql += ` AND st.category = ?`;
+      params.push(category);
+    }
+    if (senderRole && senderRole !== 'all') {
+      sql += ` AND st.sender_role = ?`;
+      params.push(senderRole);
+    }
+    if (dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) {
+      sql += ` AND date(st.created_at) >= date(?)`;
+      params.push(dateFrom);
+    }
+    if (dateTo && /^\d{4}-\d{2}-\d{2}$/.test(dateTo)) {
+      sql += ` AND date(st.created_at) <= date(?)`;
+      params.push(dateTo);
+    }
+    if (search) {
+      const q = `%${search}%`;
+      sql += ` AND (st.ticket_code LIKE ? OR st.subject LIKE ? OR st.message LIKE ? OR COALESCE(u.full_name, '') LIKE ? OR COALESCE(u.username, '') LIKE ? OR COALESCE(u.mobile, '') LIKE ?)`;
+      params.push(q, q, q, q, q, q);
+    }
+    sql += ` ORDER BY st.unread_by_admin DESC, COALESCE(st.last_message_at, st.created_at) DESC, st.id DESC LIMIT 300`;
+
+    const tickets = db.prepare(sql).all(...params);
+    const countsRaw = db
+      .prepare(`SELECT status, COUNT(*) as c FROM support_tickets GROUP BY status`)
+      .all() as { status: string; c: number }[];
+    const counts: Record<string, number> = { all: 0, new: 0, in_progress: 0, waiting_user: 0, answered: 0, closed: 0 };
+    for (const r of countsRaw) {
+      counts[r.status] = Number(r.c || 0);
+      counts.all += Number(r.c || 0);
+    }
+    const unreadRow = db
+      .prepare(`SELECT COUNT(*) as c FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'`)
+      .get() as { c: number };
+    const admins = db
+      .prepare(`SELECT id, full_name, username FROM users WHERE role = 'super_admin' AND is_active = 1 ORDER BY id ASC`)
+      .all();
+
+    res.json({
+      tickets,
+      counts,
+      unreadCount: Number(unreadRow?.c || 0),
+      admins,
+    });
+  });
+
+  router.put('/api/admin/support/tickets/:id', requireSuperAdmin, (req, res) => {
+    const ticketId = Number(req.params.id);
+    const existing = db.prepare(`SELECT * FROM support_tickets WHERE id = ?`).get(ticketId) as Record<string, any> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'تیکت مورد نظر یافت نشد.' });
+      return;
+    }
+
+    const b = req.body || {};
+    const nextStatus = b.status !== undefined ? String(b.status).trim() : existing.status;
+    if (!SUPPORT_ALLOWED_STATUSES.has(nextStatus)) {
+      res.status(400).json({ error: 'وضعیت انتخاب‌شده برای تیکت معتبر نیست.' });
+      return;
+    }
+
+    const nextAssigned = b.assigned_admin_id !== undefined
+      ? (b.assigned_admin_id ? Number(b.assigned_admin_id) : null)
+      : existing.assigned_admin_id;
+    const note = String(b.note || '').trim();
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE support_tickets
+         SET status = ?,
+             assigned_admin_id = ?,
+             closed_at = CASE WHEN ? = 'closed' THEN COALESCE(closed_at, datetime('now')) ELSE NULL END,
+             unread_by_admin = 0,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(nextStatus, nextAssigned, nextStatus, ticketId);
+
+      if (existing.status !== nextStatus) {
+        db.prepare(
+          `INSERT INTO support_status_history (ticket_id, old_status, new_status, changed_by_user_id, changed_by_name, note)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(
+          ticketId,
+          existing.status,
+          nextStatus,
+          req.authUser!.id,
+          req.authUser!.full_name || 'مدیر کل',
+          note || (nextStatus === 'closed' ? 'بستن تیکت توسط مدیر' : existing.status === 'closed' ? 'بازگشایی تیکت توسط مدیر' : 'تغییر وضعیت تیکت')
+        );
+      }
+    })();
+
+    writeAuditLog(
+      req.authUser!.id,
+      req.authUser!.full_name,
+      'support_ticket_updated',
+      'support_ticket',
+      ticketId,
+      { from: existing.status, to: nextStatus, assigned_admin_id: nextAssigned },
+      req.ip
+    );
+
+    const detail = loadSupportTicketDetail(ticketId);
+    res.json({ ok: true, ...detail });
   });
 
   return router;

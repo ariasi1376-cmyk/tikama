@@ -1,4 +1,4 @@
-import { AlertTriangle, KeyRound, Lock, LogOut, Menu, Moon, QrCode, Shield, Sun, Ticket, User, X } from 'lucide-react';
+import { AlertTriangle, KeyRound, Lock, LogOut, Menu, Moon, QrCode, Shield, Smartphone, Sun, Ticket, User, X } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { ArchivePageView } from './components/ArchivePageView';
 import { AuthAndInstallerModal } from './components/AuthAndInstallerModal';
@@ -14,6 +14,7 @@ import type { AuthUser, BrandSettings, Category, EventItem, HeaderMenu, Homepage
 
 type ActiveView =
   | { type: 'home' }
+  | { type: 'login' }
   | { type: 'archive' }
   | { type: 'event'; slugOrId: string | number; initialSessionId?: number | null }
   | { type: 'customer' }
@@ -22,11 +23,22 @@ type ActiveView =
   | { type: 'scanner' }
   | { type: 'cms'; slug: string };
 
+function userCanUseScanner(u: AuthUser | null): boolean {
+  if (!u) return false;
+  if (u.role === 'super_admin' || u.role === 'scanner') return true;
+  if (u.role === 'sales_rep') {
+    const perms = u.permissions || [];
+    return perms.some((p) => ['rep_check_in', 'scan_tickets', 'check_in_tickets'].includes(p));
+  }
+  return false;
+}
+
 const SELLER_PATH_MAP: Record<string, SellerPanelSection> = {
   issue: 'issue',
   tickets: 'tickets',
   'online-report': 'online_report',
   'check-in': 'check_in',
+  support: 'support',
 };
 
 const SELLER_SECTION_SLUGS: Record<SellerPanelSection, string> = {
@@ -34,6 +46,7 @@ const SELLER_SECTION_SLUGS: Record<SellerPanelSection, string> = {
   tickets: 'tickets',
   online_report: 'online-report',
   check_in: 'check-in',
+  support: 'support',
 };
 
 function parseSellerRoute(pathname: string): SellerPanelSection | null | 'invalid' {
@@ -46,11 +59,199 @@ function parseSellerRoute(pathname: string): SellerPanelSection | null | 'invali
   return null;
 }
 
+const CustomerOtpLoginPage: React.FC<{
+  brand: BrandSettings;
+  onAuthenticated: (u: AuthUser) => void;
+  onOpenStaffLogin: () => void;
+  onBackHome: () => void;
+}> = ({ brand, onAuthenticated, onOpenStaffLogin, onBackHome }) => {
+  const [mobile, setMobile] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [code, setCode] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [previewOtp, setPreviewOtp] = useState('');
+  const [notice, setNotice] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleRequestOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr('');
+    setNotice('');
+    try {
+      const res = await apiRequest<{ message: string; mobile?: string; previewOtpCode?: string }>('/api/auth/otp-request', {
+        method: 'POST',
+        body: JSON.stringify({ mobile }),
+      });
+      if (res.mobile) setMobile(res.mobile);
+      setOtpSent(true);
+      setNotice(res.message);
+      setPreviewOtp(res.previewOtpCode || '');
+    } catch (error: any) {
+      setErr(error?.message || 'خطا در ارسال کد تأیید');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr('');
+    try {
+      const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/otp-verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          mobile,
+          code,
+          first_name: firstName.trim() || undefined,
+          last_name: lastName.trim() || undefined,
+        }),
+      });
+      setAuthToken(res.token);
+      onAuthenticated(res.user);
+    } catch (error: any) {
+      setErr(error?.message || 'کد تأیید نامعتبر است.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-md px-4 py-14 sm:py-20">
+      <div className="rounded-3xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="space-y-2 text-center">
+          <div className="mx-auto w-12 h-12 rounded-2xl bg-[#3B6BFF]/10 border border-[#3B6BFF]/25 flex items-center justify-center text-[#3B6BFF]">
+            <Smartphone className="w-6 h-6" />
+          </div>
+          <h1 className="text-xl font-black text-[#0E1320] dark:text-[#F4F6FA]">ورود کاربران</h1>
+          <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
+            {brand.brand_name} — ورود و ثبت‌نام کاربران صرفاً با شماره موبایل و کد یک‌بارمصرف انجام می‌شود.
+          </p>
+        </div>
+
+        {err && (
+          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-600 dark:text-rose-300 font-semibold flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{err}</span>
+          </div>
+        )}
+        {notice && (
+          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 space-y-1">
+            <div>{notice}</div>
+            {previewOtp && <div className="font-data font-bold text-sm">کد ورود تولیدشده: {previewOtp}</div>}
+          </div>
+        )}
+
+        <form onSubmit={otpSent ? handleVerifyOtp : handleRequestOtp} className="space-y-4">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">شماره تلفن همراه</label>
+              {otpSent && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOtpSent(false);
+                    setCode('');
+                    setPreviewOtp('');
+                    setNotice('');
+                    setErr('');
+                  }}
+                  className="text-[11px] font-semibold text-[#3B6BFF] cursor-pointer"
+                >
+                  تغییر شماره
+                </button>
+              )}
+            </div>
+            <input
+              required
+              dir="ltr"
+              type="tel"
+              inputMode="numeric"
+              value={mobile}
+              onChange={(e) => setMobile(e.target.value)}
+              placeholder="09123456789"
+              disabled={otpSent}
+              className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data text-[#0E1320] dark:text-white focus:outline-none focus:border-[#3B6BFF] disabled:opacity-60"
+            />
+          </div>
+
+          {otpSent && (
+            <>
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">کد تأیید ۶ رقمی</label>
+                <input
+                  required
+                  dir="ltr"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  placeholder="123456"
+                  className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data tracking-widest text-[#0E1320] dark:text-white focus:outline-none focus:border-[#3B6BFF]"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs text-slate-600 dark:text-slate-300">نام (کاربران جدید)</label>
+                  <input
+                    value={firstName}
+                    onChange={(e) => setFirstName(e.target.value)}
+                    placeholder="اختیاری"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs text-slate-600 dark:text-slate-300">نام خانوادگی (کاربران جدید)</label>
+                  <input
+                    value={lastName}
+                    onChange={(e) => setLastName(e.target.value)}
+                    placeholder="اختیاری"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-3.5 rounded-xl bg-[#3B6BFF] hover:bg-[#2754E6] text-white text-sm font-bold transition disabled:opacity-50 cursor-pointer"
+          >
+            {busy ? 'لطفاً صبر کنید...' : otpSent ? 'تأیید کد و ورود به پنل کاربری' : 'دریافت کد تأیید'}
+          </button>
+        </form>
+
+        <div className="pt-4 border-t border-slate-100 dark:border-white/5 flex items-center justify-between gap-2 text-xs">
+          <button
+            type="button"
+            onClick={onOpenStaffLogin}
+            className="font-semibold text-[#3B6BFF] hover:underline cursor-pointer"
+          >
+            ورود نمایندگان
+          </button>
+          <button
+            type="button"
+            onClick={onBackHome}
+            className="font-medium text-[#5A6478] dark:text-[#8F99AD] hover:text-[#0E1320] dark:hover:text-white transition cursor-pointer"
+          >
+            بازگشت به صفحه اصلی
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const SellerPortalLoginCard: React.FC<{
   brand: BrandSettings;
   onAuthenticated: (u: AuthUser) => void;
+  onOpenCustomerLogin: () => void;
   onBackHome: () => void;
-}> = ({ brand, onAuthenticated, onBackHome }) => {
+}> = ({ brand, onAuthenticated, onOpenCustomerLogin, onBackHome }) => {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -75,20 +276,20 @@ const SellerPortalLoginCard: React.FC<{
   };
 
   return (
-    <div className="mx-auto max-w-md px-4 py-16 sm:py-24">
+    <div className="mx-auto max-w-md px-4 py-14 sm:py-20">
       <div className="rounded-3xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 p-6 sm:p-8 shadow-xl space-y-6">
         <div className="space-y-2 text-center">
           <div className="mx-auto w-12 h-12 rounded-2xl bg-[#3B6BFF]/10 border border-[#3B6BFF]/25 flex items-center justify-center text-[#3B6BFF]">
             <KeyRound className="w-6 h-6" />
           </div>
-          <h1 className="text-xl font-black text-[#0E1320] dark:text-[#F4F6FA]">ورود به پنل نماینده فروش</h1>
+          <h1 className="text-xl font-black text-[#0E1320] dark:text-[#F4F6FA]">ورود نمایندگان</h1>
           <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
-            {brand.brand_name} — لطفاً با نام کاربری یا شماره موبایل و رمز عبور نماینده وارد شوید.
+            {brand.brand_name} — ورود نمایندگان فروش و مدیران سیستم با نام کاربری و رمز عبور.
           </p>
         </div>
 
         {err && (
-          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-500 font-semibold flex items-center gap-2">
+          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-600 dark:text-rose-300 font-semibold flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>{err}</span>
           </div>
@@ -96,7 +297,7 @@ const SellerPortalLoginCard: React.FC<{
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">نام کاربری یا شماره موبایل</label>
+            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">نام کاربری</label>
             <input
               type="text"
               required
@@ -104,7 +305,7 @@ const SellerPortalLoginCard: React.FC<{
               autoComplete="username"
               value={identifier}
               onChange={(e) => setIdentifier(e.target.value)}
-              placeholder="rep_code یا 09..."
+              placeholder="username"
               className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data text-[#0E1320] dark:text-white focus:outline-none focus:border-[#3B6BFF]"
             />
           </div>
@@ -128,17 +329,24 @@ const SellerPortalLoginCard: React.FC<{
             disabled={busy}
             className="w-full py-3.5 rounded-xl bg-[#3B6BFF] hover:bg-[#2754E6] text-white text-sm font-bold transition disabled:opacity-50 cursor-pointer"
           >
-            {busy ? 'در حال احراز هویت...' : 'ورود به پنل نماینده'}
+            {busy ? 'در حال احراز هویت...' : 'ورود نمایندگان'}
           </button>
         </form>
 
-        <div className="pt-3 border-t border-slate-100 dark:border-white/5 text-center">
+        <div className="pt-4 border-t border-slate-100 dark:border-white/5 flex items-center justify-between gap-2 text-xs">
+          <button
+            type="button"
+            onClick={onOpenCustomerLogin}
+            className="font-semibold text-[#3B6BFF] hover:underline cursor-pointer"
+          >
+            ورود کاربران
+          </button>
           <button
             type="button"
             onClick={onBackHome}
-            className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD] hover:text-[#3B6BFF] transition cursor-pointer"
+            className="font-medium text-[#5A6478] dark:text-[#8F99AD] hover:text-[#0E1320] dark:hover:text-white transition cursor-pointer"
           >
-            بازگشت به صفحه اصلی تیکاما
+            بازگشت به صفحه اصلی
           </button>
         </div>
       </div>
@@ -255,9 +463,17 @@ export default function App() {
   const syncViewFromLocation = () => {
     const pathname = window.location.pathname;
     const params = new URLSearchParams(window.location.search);
+    if (pathname === '/superadmin' || pathname.startsWith('/superadmin/')) {
+      setView({ type: 'admin' });
+      return;
+    }
     if (pathname === '/salers' || pathname.startsWith('/salers/')) {
       const sub = parseSellerRoute(pathname);
       setView({ type: 'rep', subRoute: sub === 'invalid' ? null : sub });
+      return;
+    }
+    if (pathname === '/scanner' || pathname === '/scanner/') {
+      setView({ type: 'scanner' });
       return;
     }
     if (pathname === '/archive' || pathname === '/archive/') {
@@ -286,15 +502,12 @@ export default function App() {
       setView({ type: 'event', slugOrId: qEvent, initialSessionId: null });
       return;
     }
-    if (pathname === '/login') {
-      setAuthModalMode('otp');
-      setAuthModalOpen(true);
+    if (pathname === '/login' || pathname === '/login/') {
+      setView({ type: 'login' });
       return;
     }
     if (pathname === '/account' || pathname === '/account/') {
-      setPostLoginReturnView({ type: 'customer' });
-      setAuthModalMode('otp');
-      setAuthModalOpen(true);
+      setView({ type: 'customer' });
       return;
     }
     const cleanPath = pathname.replace(/^\/+|\/+$/g, '');
@@ -307,7 +520,9 @@ export default function App() {
         .catch(() => setView({ type: 'home' }));
       return;
     }
-    setView((prev) => (prev.type === 'event' || prev.type === 'cms' || prev.type === 'archive' || prev.type === 'rep' ? { type: 'home' } : prev));
+    setView((prev) =>
+      ['event', 'cms', 'archive', 'rep', 'admin', 'login', 'customer', 'scanner'].includes(prev.type) ? { type: 'home' } : prev
+    );
   };
 
   useEffect(() => {
@@ -354,19 +569,76 @@ export default function App() {
     }
   }
 
+  function routeUserByRole(u: AuthUser) {
+    if (postLoginReturnView) {
+      const ret = postLoginReturnView;
+      setPostLoginReturnView(null);
+      setView(ret);
+      if (ret.type === 'event') {
+        window.history.pushState({}, '', `/shows/${encodeURIComponent(String(ret.slugOrId))}`);
+      } else if (ret.type === 'customer') {
+        window.history.pushState({}, '', '/account');
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (u.role === 'super_admin') {
+      setView({ type: 'admin' });
+      window.history.pushState({}, '', '/superadmin');
+    } else if (u.role === 'sales_rep') {
+      openSellerPanel(null);
+      return;
+    } else if (u.role === 'scanner') {
+      setView({ type: 'scanner' });
+      window.history.pushState({}, '', '/scanner');
+    } else {
+      setView({ type: 'customer' });
+      window.history.pushState({}, '', '/account');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
   function handleLogout() {
+    apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setAuthToken(null);
     setUser(null);
+    setMobileMenuOpen(false);
     if (window.location.pathname.startsWith('/salers')) {
       setView({ type: 'rep', subRoute: null });
       window.history.pushState({}, '', '/salers');
       return;
     }
+    if (window.location.pathname.startsWith('/superadmin')) {
+      setView({ type: 'admin' });
+      window.history.pushState({}, '', '/superadmin');
+      return;
+    }
     setView({ type: 'home' });
-    if (window.location.pathname === '/account') {
+    if (['/account', '/scanner', '/login'].includes(window.location.pathname)) {
       window.history.pushState({}, '', '/');
     }
   }
+
+  const openCustomerLogin = () => {
+    setMobileMenuOpen(false);
+    if (systemStatus?.needsSuperAdminSetup) {
+      setAuthModalMode('setup_admin');
+      setAuthModalOpen(true);
+      return;
+    }
+    setView({ type: 'login' });
+    window.history.pushState({}, '', '/login');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const openSuperAdminPanel = () => {
+    setMobileMenuOpen(false);
+    setView({ type: 'admin' });
+    if (window.location.pathname !== '/superadmin') {
+      window.history.pushState({}, '', '/superadmin');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const openSellerPanel = (subRoute: SellerPanelSection | null = null) => {
     setMobileMenuOpen(false);
@@ -457,7 +729,7 @@ export default function App() {
               <div className="hidden sm:flex items-center gap-2">
                 {user.role === 'super_admin' && (
                   <button
-                    onClick={() => setView({ type: 'admin' })}
+                    onClick={openSuperAdminPanel}
                     className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
                       view.type === 'admin' ? 'text-white' : 'bg-slate-100 dark:bg-white/10 text-slate-900 dark:text-white'
                     }`}
@@ -477,9 +749,12 @@ export default function App() {
                     پنل نماینده
                   </button>
                 )}
-                {(user.role === 'super_admin' || user.role === 'scanner' || user.role === 'sales_rep') && (
+                {userCanUseScanner(user) && (
                   <button
-                    onClick={() => setView({ type: 'scanner' })}
+                    onClick={() => {
+                      setView({ type: 'scanner' });
+                      window.history.pushState({}, '', '/scanner');
+                    }}
                     aria-label="اسکنر ورود QR"
                     title="اسکنر ورود QR"
                     className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition cursor-pointer"
@@ -487,13 +762,18 @@ export default function App() {
                     <QrCode className="w-4 h-4" />
                   </button>
                 )}
-                <button
-                  onClick={() => setView({ type: 'customer' })}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-100 dark:bg-white/10 text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <User className="w-3.5 h-3.5" />
-                  <span className="max-w-[110px] truncate">{user.full_name}</span>
-                </button>
+                {user.role === 'customer' && (
+                  <button
+                    onClick={() => {
+                      setView({ type: 'customer' });
+                      window.history.pushState({}, '', '/account');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-100 dark:bg-white/10 text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <User className="w-3.5 h-3.5" />
+                    <span className="max-w-[110px] truncate">{user.full_name}</span>
+                  </button>
+                )}
                 <button
                   onClick={handleLogout}
                   aria-label="خروج"
@@ -505,14 +785,11 @@ export default function App() {
               </div>
             ) : (
               <button
-                onClick={() => {
-                  setAuthModalMode(systemStatus?.needsSuperAdminSetup ? 'setup_admin' : 'otp');
-                  setAuthModalOpen(true);
-                }}
+                onClick={openCustomerLogin}
                 style={{ backgroundColor: 'var(--tikama-button)' }}
                 className="px-4 py-2 rounded-lg text-xs font-semibold text-white hover:opacity-95 transition whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {systemStatus?.needsSuperAdminSetup ? 'ورود / راه‌اندازی مدیر' : 'ورود با شماره موبایل'}
+                ورود
               </button>
             )}
 
@@ -547,10 +824,10 @@ export default function App() {
                 آرشیو رویدادهای برگزارشده
               </button>
             </div>
-            {user && (
+            {user ? (
               <div className="pt-3 border-t border-slate-200 dark:border-white/10 flex flex-wrap gap-2">
                 {user.role === 'super_admin' && (
-                  <button onClick={() => { setView({ type: 'admin' }); setMobileMenuOpen(false); }} className="px-3 py-2 rounded-lg text-xs font-semibold bg-[#3B6BFF] text-white">
+                  <button onClick={openSuperAdminPanel} className="px-3 py-2 rounded-lg text-xs font-semibold bg-[#3B6BFF] text-white">
                     پنل مدیریت
                   </button>
                 )}
@@ -559,16 +836,50 @@ export default function App() {
                     پنل نماینده
                   </button>
                 )}
-                {(user.role === 'super_admin' || user.role === 'scanner' || user.role === 'sales_rep') && (
-                  <button onClick={() => { setView({ type: 'scanner' }); setMobileMenuOpen(false); }} className="px-3 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-white/15">
+                {userCanUseScanner(user) && (
+                  <button
+                    onClick={() => {
+                      setView({ type: 'scanner' });
+                      window.history.pushState({}, '', '/scanner');
+                      setMobileMenuOpen(false);
+                    }}
+                    className="px-3 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-white/15"
+                  >
                     اسکنر QR
                   </button>
                 )}
-                <button onClick={() => { setView({ type: 'customer' }); setMobileMenuOpen(false); }} className="px-3 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-white/15">
-                  بلیت‌های من
-                </button>
+                {user.role === 'customer' && (
+                  <button
+                    onClick={() => {
+                      setView({ type: 'customer' });
+                      window.history.pushState({}, '', '/account');
+                      setMobileMenuOpen(false);
+                    }}
+                    className="px-3 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-white/15"
+                  >
+                    پنل کاربری
+                  </button>
+                )}
                 <button onClick={handleLogout} className="px-3 py-2 rounded-lg text-xs font-semibold text-rose-500">
                   خروج
+                </button>
+              </div>
+            ) : (
+              <div className="pt-3 border-t border-slate-200 dark:border-white/10 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openCustomerLogin}
+                  style={{ backgroundColor: 'var(--tikama-button)' }}
+                  className="flex-1 py-2.5 rounded-lg text-xs font-semibold text-white text-center cursor-pointer"
+                >
+                  ورود
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openSellerPanel(null)}
+                  className="px-3.5 py-2.5 rounded-lg text-xs font-semibold border border-slate-300 dark:border-white/15 text-[#0E1320] dark:text-white cursor-pointer"
+                >
+                  ورود نمایندگان
                 </button>
               </div>
             )}
@@ -642,6 +953,61 @@ export default function App() {
         />
       )}
 
+      {view.type === 'login' && !user && (
+        <CustomerOtpLoginPage
+          brand={brand}
+          onAuthenticated={(u) => {
+            setUser(u);
+            routeUserByRole(u);
+          }}
+          onOpenStaffLogin={() => openSellerPanel(null)}
+          onBackHome={() => {
+            setView({ type: 'home' });
+            window.history.pushState({}, '', '/');
+          }}
+        />
+      )}
+
+      {view.type === 'login' && user && (
+        <div className="mx-auto max-w-md px-4 py-16 text-center">
+          <div className="rounded-3xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 p-8 space-y-4">
+            <h2 className="text-lg font-black text-[#0E1320] dark:text-white">شما هم‌اکنون وارد حساب خود شده‌اید</h2>
+            <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">{user.full_name}</p>
+            <div className="flex justify-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => routeUserByRole(user)}
+                className="px-5 py-2.5 rounded-xl bg-[#3B6BFF] text-white text-xs font-bold cursor-pointer"
+              >
+                ورود به پنل خود
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="px-5 py-2.5 rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold cursor-pointer"
+              >
+                خروج
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {view.type === 'customer' && !user && (
+        <CustomerOtpLoginPage
+          brand={brand}
+          onAuthenticated={(u) => {
+            setUser(u);
+            routeUserByRole(u);
+          }}
+          onOpenStaffLogin={() => openSellerPanel(null)}
+          onBackHome={() => {
+            setView({ type: 'home' });
+            window.history.pushState({}, '', '/');
+          }}
+        />
+      )}
+
       {view.type === 'customer' && user && (
         <CustomerAccountView
           user={user}
@@ -649,6 +1015,53 @@ export default function App() {
           onOpenEvent={(ev) => openShowBySlug(ev.slug)}
           onUserUpdated={setUser}
         />
+      )}
+
+      {view.type === 'admin' && !user && (
+        <SellerPortalLoginCard
+          brand={brand}
+          onAuthenticated={(u) => {
+            setUser(u);
+            routeUserByRole(u);
+          }}
+          onOpenCustomerLogin={openCustomerLogin}
+          onBackHome={() => {
+            setView({ type: 'home' });
+            window.history.pushState({}, '', '/');
+          }}
+        />
+      )}
+
+      {view.type === 'admin' && user && user.role !== 'super_admin' && (
+        <div className="mx-auto max-w-lg px-4 py-20 text-center">
+          <div className="rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-8 space-y-5">
+            <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center">
+              <Shield className="w-7 h-7" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-xl font-black text-[#0E1320] dark:text-white">دسترسی غیرمجاز (۴۰۳)</h2>
+              <p className="text-xs leading-relaxed text-[#5A6478] dark:text-[#8F99AD]">
+                حساب کاربری شما مجوز ورود به پنل مدیریت را ندارد. این بخش صرفاً برای مدیران مجاز سیستم در دسترس است.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => routeUserByRole(user)}
+                className="px-5 py-2.5 rounded-xl bg-[#3B6BFF] text-white text-xs font-bold cursor-pointer"
+              >
+                انتقال به پنل مجاز من
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="px-5 py-2.5 rounded-xl bg-rose-500/15 text-rose-500 text-xs font-bold cursor-pointer"
+              >
+                خروج از حساب
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {view.type === 'admin' && user?.role === 'super_admin' && (
@@ -666,7 +1079,11 @@ export default function App() {
       {view.type === 'rep' && !user && (
         <SellerPortalLoginCard
           brand={brand}
-          onAuthenticated={(u) => setUser(u)}
+          onAuthenticated={(u) => {
+            setUser(u);
+            routeUserByRole(u);
+          }}
+          onOpenCustomerLogin={openCustomerLogin}
           onBackHome={() => {
             setView({ type: 'home' });
             window.history.pushState({}, '', '/');
@@ -718,7 +1135,43 @@ export default function App() {
         />
       )}
 
-      {view.type === 'scanner' && user && (
+      {view.type === 'scanner' && !user && (
+        <SellerPortalLoginCard
+          brand={brand}
+          onAuthenticated={(u) => {
+            setUser(u);
+            routeUserByRole(u);
+          }}
+          onOpenCustomerLogin={openCustomerLogin}
+          onBackHome={() => {
+            setView({ type: 'home' });
+            window.history.pushState({}, '', '/');
+          }}
+        />
+      )}
+
+      {view.type === 'scanner' && user && !userCanUseScanner(user) && (
+        <div className="mx-auto max-w-lg px-4 py-20 text-center">
+          <div className="rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-8 space-y-5">
+            <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center">
+              <Lock className="w-7 h-7" />
+            </div>
+            <h2 className="text-xl font-black text-[#0E1320] dark:text-white">عدم دسترسی به اسکنر ورود (۴۰۳)</h2>
+            <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
+              حساب کاربری شما مجوز چک بلیت و اسکنر ورود را ندارد.
+            </p>
+            <button
+              type="button"
+              onClick={() => routeUserByRole(user)}
+              className="px-5 py-2.5 rounded-xl bg-[#3B6BFF] text-white text-xs font-bold cursor-pointer"
+            >
+              بازگشت به پنل مجاز
+            </button>
+          </div>
+        </div>
+      )}
+
+      {view.type === 'scanner' && user && userCanUseScanner(user) && (
         <EntryScannerView user={user} />
       )}
 
@@ -739,30 +1192,13 @@ export default function App() {
         systemStatus={systemStatus}
         onClose={() => {
           setAuthModalOpen(false);
-          if (window.location.pathname === '/login') {
-            window.history.pushState({}, '', '/');
-          }
         }}
         onAuthenticated={(u, installedNow) => {
           setUser(u);
           if (installedNow) {
             loadInitialData().catch(() => {});
           }
-          if (postLoginReturnView) {
-            const ret = postLoginReturnView;
-            setPostLoginReturnView(null);
-            setView(ret);
-            if (ret.type === 'event') {
-              window.history.pushState({}, '', `/shows/${encodeURIComponent(String(ret.slugOrId))}`);
-            }
-            return;
-          }
-          if (window.location.pathname === '/login') {
-            window.history.pushState({}, '', '/');
-          }
-          if (u.role === 'super_admin') setView({ type: 'admin' });
-          else if (u.role === 'sales_rep') openSellerPanel(null);
-          else if (u.role === 'scanner') setView({ type: 'scanner' });
+          routeUserByRole(u);
         }}
       />
     </div>

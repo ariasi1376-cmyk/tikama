@@ -2,10 +2,16 @@ import Database from 'better-sqlite3';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { gregorianToJalali, pad2 } from './jalali';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+export const PRIVATE_SUPPORT_UPLOADS_DIR = path.join(DATA_DIR, 'private_support_uploads');
+if (!fs.existsSync(PRIVATE_SUPPORT_UPLOADS_DIR)) {
+  fs.mkdirSync(PRIVATE_SUPPORT_UPLOADS_DIR, { recursive: true });
 }
 
 export const DB_PATH = path.join(DATA_DIR, 'tikama.sqlite');
@@ -47,19 +53,14 @@ export function maskSecret(plain: string): string {
   return `${plain.slice(0, 3)}••••${plain.slice(-3)}`;
 }
 
-// Convert Gregorian Date to Persian Jalali string YYYY/MM/DD
+// Convert Gregorian Date to deterministic Persian Jalali string YYYY/MM/DD (Tehran timezone, no OS ICU dependency)
 export function toJalaliDate(dateInput: Date | string = new Date()): string {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (Number.isNaN(d.getTime())) return '1405/09/12';
-  try {
-    return new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(d);
-  } catch {
-    return d.toISOString().slice(0, 10);
-  }
+  const tehranMs = d.getTime() + 210 * 60 * 1000;
+  const td = new Date(tehranMs);
+  const { jy, jm, jd } = gregorianToJalali(td.getUTCFullYear(), td.getUTCMonth() + 1, td.getUTCDate());
+  return `${jy}/${pad2(jm)}/${pad2(jd)}`;
 }
 
 // Non-destructive helper: adds a column only if missing, returns true if newly added
@@ -1243,28 +1244,6 @@ export function initDatabase() {
       created_at TEXT DEFAULT (datetime('now'))
     );
 
-    CREATE TABLE IF NOT EXISTS commissions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      rep_id INTEGER NOT NULL REFERENCES sales_representatives(id) ON DELETE CASCADE,
-      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-      gross_sale_toman INTEGER NOT NULL,
-      commission_toman INTEGER NOT NULL,
-      calculation_rule TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'calculated' CHECK (status IN ('calculated', 'settled', 'reversed')),
-      settlement_id INTEGER,
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS commission_settlements (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      rep_id INTEGER NOT NULL REFERENCES sales_representatives(id) ON DELETE CASCADE,
-      amount_toman INTEGER NOT NULL,
-      reference_number TEXT NOT NULL,
-      note TEXT DEFAULT '',
-      settled_by_user_id INTEGER,
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
     CREATE TABLE IF NOT EXISTS payment_gateways (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -1406,12 +1385,23 @@ export function initDatabase() {
 
     CREATE TABLE IF NOT EXISTS support_tickets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_code TEXT UNIQUE NOT NULL,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      sender_role TEXT NOT NULL DEFAULT 'customer' CHECK (sender_role IN ('customer', 'sales_rep')),
+      rep_id INTEGER REFERENCES sales_representatives(id) ON DELETE SET NULL,
+      category TEXT NOT NULL DEFAULT 'general',
+      topic TEXT DEFAULT '',
       subject TEXT NOT NULL,
       message TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'answered', 'closed')),
+      status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'in_progress', 'waiting_user', 'answered', 'closed')),
+      assigned_admin_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       admin_reply TEXT DEFAULT '',
-      created_at TEXT DEFAULT (datetime('now'))
+      unread_by_admin INTEGER NOT NULL DEFAULT 1,
+      unread_by_user INTEGER NOT NULL DEFAULT 0,
+      last_message_at TEXT DEFAULT (datetime('now')),
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now')),
+      closed_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS newsletter_subscribers (
@@ -1987,6 +1977,234 @@ function runNonDestructiveMigrations() {
     SET sale_type = 'capacity'
     WHERE event_id IN (SELECT id FROM events WHERE has_seat_map = 0) AND sale_type = 'seated'
   `);
+
+  // =========================================================================
+  // PHASE 2 NON-DESTRUCTIVE MIGRATIONS (Preserving 100% of real data)
+  // =========================================================================
+
+  // 1. Representatives: Soft-delete + historical username snapshot columns
+  ensureColumn('sales_representatives', 'deleted_at', 'TEXT');
+  ensureColumn('sales_representatives', 'deleted_by_user_id', 'INTEGER');
+  ensureColumn('sales_representatives', 'original_username', "TEXT DEFAULT ''");
+  ensureColumn('orders', 'rep_username_snapshot', "TEXT DEFAULT ''");
+  ensureColumn('tickets', 'rep_username_snapshot', "TEXT DEFAULT ''");
+  ensureColumn('hall_seats', 'rep_username_snapshot', "TEXT DEFAULT ''");
+  ensureColumn('ticket_deletion_logs', 'rep_username_snapshot', "TEXT DEFAULT ''");
+
+  // Backfill original_username & rep_username_snapshot for any pre-existing records
+  db.exec(`
+    UPDATE sales_representatives
+    SET original_username = COALESCE(
+      (SELECT COALESCE(NULLIF(u.username, ''), u.full_name, sales_representatives.rep_code) FROM users u WHERE u.id = sales_representatives.user_id),
+      rep_code
+    )
+    WHERE COALESCE(original_username, '') = '';
+
+    UPDATE orders
+    SET rep_username_snapshot = COALESCE(
+      (SELECT COALESCE(NULLIF(u.username, ''), sr.original_username, sr.rep_code)
+       FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = orders.rep_id),
+      ''
+    )
+    WHERE rep_id IS NOT NULL AND COALESCE(rep_username_snapshot, '') = '';
+
+    UPDATE tickets
+    SET rep_username_snapshot = COALESCE(
+      (SELECT COALESCE(NULLIF(u.username, ''), sr.original_username, sr.rep_code)
+       FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = tickets.issued_by_rep_id),
+      ''
+    )
+    WHERE issued_by_rep_id IS NOT NULL AND COALESCE(rep_username_snapshot, '') = '';
+
+    UPDATE hall_seats
+    SET rep_username_snapshot = COALESCE(
+      (SELECT COALESCE(NULLIF(u.username, ''), sr.original_username, sr.rep_code)
+       FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = hall_seats.issued_by_rep_id),
+      ''
+    )
+    WHERE issued_by_rep_id IS NOT NULL AND COALESCE(rep_username_snapshot, '') = '';
+
+    UPDATE ticket_deletion_logs
+    SET rep_username_snapshot = COALESCE(
+      (SELECT COALESCE(NULLIF(u.username, ''), sr.original_username, sr.rep_code)
+       FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = ticket_deletion_logs.rep_id),
+      ''
+    )
+    WHERE rep_id IS NOT NULL AND COALESCE(rep_username_snapshot, '') = '';
+  `);
+
+  // 2. Safely drop obsolete representative commission tables ONLY if empty (preserving any legacy non-empty financial archive)
+  for (const legacyTable of ['commissions', 'commission_settlements']) {
+    const exists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`).get(legacyTable);
+    if (exists) {
+      const cnt = (db.prepare(`SELECT COUNT(*) as c FROM ${legacyTable}`).get() as { c: number }).c;
+      if (cnt === 0) {
+        db.exec(`DROP TABLE IF EXISTS ${legacyTable};`);
+      }
+    }
+  }
+
+  // 3. Discounts: Multi-event junction table + applies_to_all_events flag (0 = unlimited max_uses)
+  const addedAppliesAll = ensureColumn('discounts', 'applies_to_all_events', 'INTEGER NOT NULL DEFAULT 1');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS discount_events (
+      discount_id INTEGER NOT NULL REFERENCES discounts(id) ON DELETE CASCADE,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      PRIMARY KEY (discount_id, event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_discount_events_event ON discount_events(event_id, discount_id);
+  `);
+  if (addedAppliesAll) {
+    const legacyDiscs = db.prepare(`SELECT id, event_id FROM discounts WHERE event_id IS NOT NULL`).all() as {
+      id: number;
+      event_id: number;
+    }[];
+    const insDe = db.prepare(`INSERT OR IGNORE INTO discount_events (discount_id, event_id) VALUES (?, ?)`);
+    const updDisc = db.prepare(`UPDATE discounts SET applies_to_all_events = 0 WHERE id = ?`);
+    for (const d of legacyDiscs) {
+      insDe.run(d.id, d.event_id);
+      updDisc.run(d.id);
+    }
+  }
+
+  // 4. Homepage intro adaptive theme support
+  ensureColumn('homepage_intro_settings', 'use_adaptive_theme', 'INTEGER NOT NULL DEFAULT 1');
+
+  // 5. Support Tickets full upgrade (preserving any existing rows & migrating to 5-status + threads + private attachments)
+  const stMeta = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='support_tickets'`).get() as
+    | { sql: string }
+    | undefined;
+  if (stMeta && (!stMeta.sql.includes("'waiting_user'") || !stMeta.sql.includes('ticket_code'))) {
+    const existingRows = db.prepare(`SELECT * FROM support_tickets`).all() as any[];
+    db.pragma('foreign_keys = OFF');
+    const migrateSupport = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE support_tickets_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ticket_code TEXT UNIQUE NOT NULL,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          sender_role TEXT NOT NULL DEFAULT 'customer' CHECK (sender_role IN ('customer', 'sales_rep')),
+          rep_id INTEGER REFERENCES sales_representatives(id) ON DELETE SET NULL,
+          category TEXT NOT NULL DEFAULT 'general',
+          topic TEXT DEFAULT '',
+          subject TEXT NOT NULL,
+          message TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'in_progress', 'waiting_user', 'answered', 'closed')),
+          assigned_admin_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          admin_reply TEXT DEFAULT '',
+          unread_by_admin INTEGER NOT NULL DEFAULT 1,
+          unread_by_user INTEGER NOT NULL DEFAULT 0,
+          last_message_at TEXT DEFAULT (datetime('now')),
+          created_at TEXT DEFAULT (datetime('now')),
+          updated_at TEXT DEFAULT (datetime('now')),
+          closed_at TEXT
+        );
+      `);
+      const insSt = db.prepare(`
+        INSERT INTO support_tickets_v2 (
+          id, ticket_code, user_id, sender_role, rep_id, category, topic, subject, message, status,
+          admin_reply, unread_by_admin, unread_by_user, last_message_at, created_at, updated_at, closed_at
+        ) VALUES (?, ?, ?, ?, ?, 'general', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const row of existingRows) {
+        const mappedStatus = row.status === 'open' ? 'new' : ['answered', 'closed', 'in_progress', 'waiting_user', 'new'].includes(row.status) ? row.status : 'new';
+        const userRec = db.prepare(`SELECT role FROM users WHERE id = ?`).get(row.user_id) as { role?: string } | undefined;
+        const senderRole = userRec?.role === 'sales_rep' ? 'sales_rep' : 'customer';
+        const repRec =
+          senderRole === 'sales_rep'
+            ? (db.prepare(`SELECT id FROM sales_representatives WHERE user_id = ?`).get(row.user_id) as { id?: number } | undefined)
+            : undefined;
+        const tCode = `TKT-${String(100000 + Number(row.id))}`;
+        insSt.run(
+          row.id,
+          tCode,
+          row.user_id,
+          senderRole,
+          repRec?.id || null,
+          row.subject || 'درخواست پشتیبانی',
+          row.message || '',
+          mappedStatus,
+          row.admin_reply || '',
+          mappedStatus === 'new' ? 1 : 0,
+          mappedStatus === 'answered' ? 1 : 0,
+          row.created_at || new Date().toISOString(),
+          row.created_at || new Date().toISOString(),
+          row.created_at || new Date().toISOString(),
+          mappedStatus === 'closed' ? row.created_at || new Date().toISOString() : null
+        );
+      }
+      db.exec(`
+        DROP TABLE support_tickets;
+        ALTER TABLE support_tickets_v2 RENAME TO support_tickets;
+      `);
+    });
+    migrateSupport();
+    db.pragma('foreign_keys = ON');
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS support_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+      sender_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      sender_role TEXT NOT NULL CHECK (sender_role IN ('customer', 'sales_rep', 'super_admin')),
+      sender_name TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS support_attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+      message_id INTEGER NOT NULL REFERENCES support_messages(id) ON DELETE CASCADE,
+      stored_filename TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      uploaded_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS support_status_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+      from_status TEXT DEFAULT '',
+      to_status TEXT NOT NULL,
+      changed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      changed_by_name TEXT DEFAULT '',
+      note TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status, last_message_at);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_sender_role ON support_tickets(sender_role, status);
+    CREATE INDEX IF NOT EXISTS idx_support_messages_ticket ON support_messages(ticket_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_support_attachments_msg ON support_attachments(message_id);
+    CREATE INDEX IF NOT EXISTS idx_event_sessions_event_access ON event_sessions(event_id, access_status, session_date);
+    CREATE INDEX IF NOT EXISTS idx_orders_bestsellers ON orders(channel, payment_method, status, is_guest, event_id);
+  `);
+
+  // Backfill initial support_messages for any legacy ticket lacking message rows
+  const legacyNoMsgs = db
+    .prepare(
+      `SELECT st.*, u.full_name, u.username
+       FROM support_tickets st
+       LEFT JOIN users u ON u.id = st.user_id
+       WHERE NOT EXISTS (SELECT 1 FROM support_messages sm WHERE sm.ticket_id = st.id)`
+    )
+    .all() as any[];
+  if (legacyNoMsgs.length > 0) {
+    const insMsg = db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_user_id, sender_role, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const t of legacyNoMsgs) {
+      insMsg.run(t.id, t.user_id, t.sender_role || 'customer', t.full_name || t.username || 'کاربر', t.message, t.created_at);
+      if (t.admin_reply) {
+        insMsg.run(t.id, null, 'super_admin', 'پشتیبانی تیکاما', t.admin_reply, t.updated_at || t.created_at);
+      }
+    }
+  }
 }
 
 function seedInitialDefaults() {
@@ -2007,6 +2225,17 @@ function seedInitialDefaults() {
   setCfg.run('bestsellers_mode', 'events');
   setCfg.run('bestsellers_show_image', '1');
   setCfg.run('bestsellers_show_count', '1');
+  setCfg.run('showcase_tab_all', '1');
+  setCfg.run('showcase_tab_featured', '1');
+  setCfg.run('showcase_tab_popular', '1');
+  setCfg.run('showcase_tab_special', '1');
+
+  // Update rep notification SMS template if still mentioning commission
+  db.prepare(
+    `UPDATE sms_templates
+     SET body = 'فروش جدید از حساب نمایندگی شما ثبت شد. سفارش: {{order_number}}'
+     WHERE event_key = 'rep_notification' AND body LIKE '%پورسانت%'`
+  ).run();
 
   // Bump stored app_version on upgrade
   db.prepare(`UPDATE system_config SET value = '4.0.0', updated_at = datetime('now') WHERE key = 'app_version'`).run();
@@ -2386,3 +2615,40 @@ export function generateUnique8DigitTicketNumber(orderId: number | null = null, 
   }
   throw new Error('امکان تولید شماره بلیت ۸ رقمی یکتا در این لحظه فراهم نشد. لطفاً مجدداً تلاش کنید.');
 }
+
+const DISCOUNT_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Generates a cryptographically strong, unambiguous, unique discount code (e.g. TKM-7K9P4X2M)
+ * verified against existing discounts in the database with automatic collision retry.
+ */
+export function generateUniqueDiscountCode(prefix = 'TKM', length = 8): string {
+  const existsStmt = db.prepare(`SELECT 1 FROM discounts WHERE UPPER(code) = ?`);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const bytes = crypto.randomBytes(length);
+    let body = '';
+    for (let i = 0; i < length; i += 1) {
+      body += DISCOUNT_ALPHABET[bytes[i] % DISCOUNT_ALPHABET.length];
+    }
+    const candidate = prefix ? `${prefix}-${body}` : body;
+    if (!existsStmt.get(candidate.toUpperCase())) {
+      return candidate;
+    }
+  }
+  throw new Error('امکان تولید کد تخفیف یکتا در این لحظه فراهم نشد.');
+}
+
+/**
+ * Generates a unique human-readable support ticket code (e.g. TKT-482913).
+ */
+export function generateUniqueSupportTicketCode(): string {
+  const existsStmt = db.prepare(`SELECT 1 FROM support_tickets WHERE ticket_code = ?`);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const candidate = `TKT-${crypto.randomInt(100000, 1000000)}`;
+    if (!existsStmt.get(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error('امکان تولید شناسه یکتای تیکت پشتیبانی فراهم نشد.');
+}
+

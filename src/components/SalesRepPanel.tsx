@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Download,
+  LifeBuoy,
   Lock,
   MapPin,
   Maximize2,
@@ -43,6 +44,8 @@ import type {
   SellerPanelSection,
 } from '../types/tikama';
 import { EntryScannerView } from './EntryScannerView';
+import { JalaliDateTimePicker } from './JalaliDateTimePicker';
+import { SupportTicketsPanel } from './SupportTicketsPanel';
 
 interface SalesRepPanelProps {
   user: AuthUser;
@@ -68,6 +71,7 @@ const SECTION_META: {
   { id: 'tickets', label: 'بلیت‌های صادرشده', shortLabel: 'بلیت‌ها', icon: ClipboardList },
   { id: 'online_report', label: 'گزارش فروش اینترنتی', shortLabel: 'فروش آنلاین', icon: BarChart3 },
   { id: 'check_in', label: 'چک بلیت', shortLabel: 'چک بلیت', icon: QrCode },
+  { id: 'support', label: 'پشتیبانی و تیکت‌ها', shortLabel: 'پشتیبانی', icon: LifeBuoy },
 ];
 
 function normalizeIranMobileClient(raw: string): string {
@@ -98,6 +102,13 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [repCode, setRepCode] = useState<string>(user.rep_code || '');
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [bannerMsg, setBannerMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [unreadSupport, setUnreadSupport] = useState(0);
+
+  useEffect(() => {
+    apiRequest<{ unreadCount: number }>('/api/support/unread-count')
+      .then((res) => setUnreadSupport(Number(res.unreadCount || 0)))
+      .catch(() => {});
+  }, [user.id]);
 
   // Section 1: Issue Ticket State
   const [issueEventId, setIssueEventId] = useState<number>(0);
@@ -498,14 +509,25 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     setBannerMsg(null);
                     onNavigateSection(item.id);
                   }}
-                  className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-xs font-bold transition cursor-pointer ${
+                  className={`w-full flex items-center justify-between gap-2 px-3.5 py-3 rounded-xl text-xs font-bold transition cursor-pointer ${
                     isActive
                       ? 'bg-[#3B6BFF] text-white shadow-sm'
                       : 'text-[#5A6478] dark:text-[#8F99AD] hover:bg-slate-100 dark:hover:bg-white/5 hover:text-[#0E1320] dark:hover:text-white'
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.id === 'support' && unreadSupport > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-black font-data shrink-0 ${
+                        isActive ? 'bg-white text-[#3B6BFF]' : 'bg-rose-500 text-white'
+                      }`}
+                    >
+                      {formatNumberFa(unreadSupport)}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1373,26 +1395,30 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 </div>
 
                 <div className="space-y-1">
-                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">از تاریخ (میلادی)</label>
-                  <input
-                    type="date"
-                    dir="ltr"
-                    value={repFromDate}
-                    onChange={(e) => setRepFromDate(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 font-data text-[#0E1320] dark:text-white"
+                  <JalaliDateTimePicker
+                    label="از تاریخ (شمسی)"
+                    gregorianDate={repFromDate}
+                    showTime={false}
+                    clearable
+                    placeholder="انتخاب تاریخ شروع"
+                    onChange={(v) => setRepFromDate(v.gregorianDate)}
+                    onClear={() => setRepFromDate('')}
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="font-semibold text-[#5A6478] dark:text-[#8F99AD]">تا تاریخ (میلادی)</label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="date"
-                      dir="ltr"
-                      value={repToDate}
-                      onChange={(e) => setRepToDate(e.target.value)}
-                      className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 font-data text-[#0E1320] dark:text-white"
-                    />
+                  <div className="flex items-end gap-1.5">
+                    <div className="flex-1 min-w-0">
+                      <JalaliDateTimePicker
+                        label="تا تاریخ (شمسی)"
+                        gregorianDate={repToDate}
+                        showTime={false}
+                        clearable
+                        placeholder="انتخاب تاریخ پایان"
+                        onChange={(v) => setRepToDate(v.gregorianDate)}
+                        onClear={() => setRepToDate('')}
+                      />
+                    </div>
                     {(repFromDate || repToDate || repReportEventId || repReportSessionId) && (
                       <button
                         type="button"
@@ -1402,8 +1428,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                           setRepReportEventId('');
                           setRepReportSessionId('');
                         }}
-                        title="پاک‌سازی فیلترها"
-                        className="px-2.5 rounded-xl bg-slate-100 dark:bg-white/10 text-slate-500 hover:text-rose-500 cursor-pointer"
+                        title="پاک‌سازی همه فیلترها"
+                        className="p-2.5 rounded-xl bg-slate-100 dark:bg-white/10 text-slate-500 hover:text-rose-500 cursor-pointer shrink-0"
                       >
                         <X className="w-4 h-4" />
                       </button>
@@ -1571,11 +1597,17 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
               <EntryScannerView user={user} eventsOverride={reportEvents} compact={true} />
             </div>
           )}
+          {/* ===============================================================
+              SECTION 5: پشتیبانی و تیکت‌ها (ISOLATED REP SUPPORT)
+             =============================================================== */}
+          {isSectionPermitted && currentSection === 'support' && (
+            <SupportTicketsPanel mode="sales_rep" onUnreadChanged={setUnreadSupport} />
+          )}
         </main>
       </div>
 
       {/* Mobile Bottom Tab Bar */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#121620]/95 backdrop-blur-md border-t border-slate-200 dark:border-white/10 px-2 py-1.5 flex items-center justify-around">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#121620]/95 backdrop-blur-md border-t border-slate-200 dark:border-white/10 px-1.5 py-1.5 flex items-center justify-around">
         {SECTION_META.filter((item) => allowedSections.includes(item.id)).map((item) => {
           const Icon = item.icon;
           const isActive = currentSection === item.id;
@@ -1587,12 +1619,17 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 setBannerMsg(null);
                 onNavigateSection(item.id);
               }}
-              className={`flex flex-col items-center justify-center gap-1 px-3 py-1.5 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+              className={`relative flex flex-col items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-[10px] font-bold transition cursor-pointer ${
                 isActive ? 'text-[#3B6BFF]' : 'text-[#5A6478] dark:text-[#8F99AD]'
               }`}
             >
               <Icon className="w-4 h-4" />
               <span>{item.shortLabel}</span>
+              {item.id === 'support' && unreadSupport > 0 && (
+                <span className="absolute top-0.5 right-1 px-1 min-w-[16px] h-4 rounded-full bg-rose-500 text-white text-[9px] font-black font-data flex items-center justify-center">
+                  {formatNumberFa(unreadSupport)}
+                </span>
+              )}
             </button>
           );
         })}

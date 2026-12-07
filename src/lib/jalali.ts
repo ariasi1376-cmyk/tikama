@@ -187,7 +187,7 @@ function toEnDigits(v: string | number): string {
 export function formatJalaliWeekdayDate(
   sessionDate?: string | null,
   jalaliDate?: string | null
-): { weekdayFa: string; fullDateFa: string } {
+): { weekdayFa: string; fullDateFa: string; shortDateFa: string } {
   const gRaw = toEnDigits(sessionDate || '').trim();
   const gMatch = gRaw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (gMatch) {
@@ -198,7 +198,8 @@ export function formatJalaliWeekdayDate(
     const jsDay = new Date(Date.UTC(gy, gm - 1, gd, 12, 0, 0)).getUTCDay();
     const weekdayFa = JALALI_WEEKDAYS_FULL[(jsDay + 1) % 7] || 'شنبه';
     const monthName = JALALI_MONTHS[Math.max(0, Math.min(11, jm - 1))] || '';
-    return { weekdayFa, fullDateFa: `${toFaDigits(jd)} ${monthName} ${toFaDigits(jy)}` };
+    const shortDateFa = `${toFaDigits(jd)} ${monthName}`;
+    return { weekdayFa, fullDateFa: `${shortDateFa} ${toFaDigits(jy)}`, shortDateFa };
   }
 
   const jRaw = toEnDigits(jalaliDate || '').trim();
@@ -209,8 +210,10 @@ export function formatJalaliWeekdayDate(
     const jd = Number(jMatch[3]);
     const weekdayFa = JALALI_WEEKDAYS_FULL[getJalaliWeekday(jy, jm, jd)] || 'شنبه';
     const monthName = JALALI_MONTHS[Math.max(0, Math.min(11, jm - 1))] || '';
-    return { weekdayFa, fullDateFa: `${toFaDigits(jd)} ${monthName} ${toFaDigits(jy)}` };
+    const shortDateFa = `${toFaDigits(jd)} ${monthName}`;
+    return { weekdayFa, fullDateFa: `${shortDateFa} ${toFaDigits(jy)}`, shortDateFa };
   }
 
-  return { weekdayFa: '', fullDateFa: jalaliDate ? toFaDigits(jalaliDate) : '—' };
+  const fallback = jalaliDate ? toFaDigits(jalaliDate) : '—';
+  return { weekdayFa: '', fullDateFa: fallback, shortDateFa: fallback };
 }

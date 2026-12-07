@@ -9,6 +9,7 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, downloadAuthPdf, formatNumberFa, formatToman, resolveSafeNeshanUrl, statusLabelFa, toPersianDigits } from '../lib/api';
+import { formatJalaliWeekdayDate } from '../lib/jalali';
 import type {
   AuthUser,
   BrandSettings,
@@ -689,10 +691,16 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
             </button>
             <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">{event.title}</h1>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300 font-data">
-              <span className="inline-flex items-center gap-1.5">
-                <Calendar className="w-3.5 h-3.5 text-[var(--tikama-primary)]" />
-                {selectedSession.title} · {selectedSession.jalali_date} ساعت {selectedSession.start_time}
-              </span>
+              {(() => {
+                const dp = formatJalaliWeekdayDate(selectedSession.session_date, selectedSession.jalali_date);
+                return (
+                  <span className="inline-flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-100">
+                    <Calendar className="w-3.5 h-3.5 text-[var(--tikama-primary)]" />
+                    {dp.weekdayFa ? `${dp.weekdayFa}، ` : ''}
+                    {dp.shortDateFa} · ساعت {toPersianDigits(selectedSession.start_time)}
+                  </span>
+                );
+              })()}
               <span className="inline-flex items-center gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-[var(--tikama-primary)]" />
                 {[event.venue_name, event.complex_name, event.city].filter(Boolean).join(' · ')}
@@ -720,13 +728,17 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                   const found = visibleSessions.find((s) => s.id === Number(e.target.value));
                   if (found) enterSessionSeatSelection(found);
                 }}
-                className="px-3.5 py-2 rounded-xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/15 text-xs font-semibold text-slate-800 dark:text-slate-100"
+                className="px-3.5 py-2 rounded-xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/15 text-xs font-semibold text-slate-800 dark:text-slate-100 font-data"
               >
-                {visibleSessions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.title} — {s.jalali_date} ({s.start_time})
-                  </option>
-                ))}
+                {visibleSessions.map((s) => {
+                  const dp = formatJalaliWeekdayDate(s.session_date, s.jalali_date);
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {dp.weekdayFa ? `${dp.weekdayFa}، ` : ''}
+                      {dp.shortDateFa} — ساعت {toPersianDigits(s.start_time)}
+                    </option>
+                  );
+                })}
               </select>
             )}
           </div>
@@ -1357,107 +1369,166 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
           </p>
         </section>
       ) : (
-        <section className="p-6 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/[0.09] space-y-5">
+        <section className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/[0.09] space-y-5 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">انتخاب سانس و خرید بلیت</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                سانس موردنظر خود را انتخاب کنید تا وارد صفحه اختصاصی نقشه سالن و انتخاب صندلی شوید.
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                سانس موردنظر خود را انتخاب کنید تا وارد صفحه نقشه سالن و انتخاب صندلی شوید.
               </p>
             </div>
-            <span className="text-xs font-semibold text-slate-500 font-data">{formatNumberFa(visibleSessions.length)} سانس</span>
+            <span className="text-xs font-bold text-slate-600 dark:text-slate-300 font-data px-3 py-1 rounded-lg bg-slate-100 dark:bg-white/5">
+              {formatNumberFa(visibleSessions.length)} سانس
+            </span>
           </div>
 
           {visibleSessions.length === 0 ? (
-            <p className="text-sm text-slate-500 py-6 text-center">در حال حاضر سانسی برای این رویداد منتشر نشده است.</p>
+            <p className="text-sm text-slate-500 dark:text-slate-400 py-8 text-center">
+              در حال حاضر سانسی برای این رویداد منتشر نشده است.
+            </p>
           ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {visibleSessions.map((s) => {
-              const av = s.availability;
-              const eff = av?.effective_status || s.status;
-              const cardCountdown = getSecondsUntilSale(s, nowTick, serverClockOffsetMs);
-              const isWaitingCountdown = eff === 'scheduled' && cardCountdown > 0;
-              const canBuy = av ? (av.can_buy && cardCountdown <= 0) : s.status === 'on_sale';
-              const showBadge = Boolean(s.badge_active && s.badge_text && s.badge_text.trim());
-              const badgeCls = BADGE_STYLE_MAP[s.badge_color || 'violet'] || BADGE_STYLE_MAP.violet;
-              const remaining = av ? av.remaining_capacity : Math.max(0, s.capacity - s.sold_count);
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {visibleSessions.map((s) => {
+                const av = s.availability;
+                const eff = av?.effective_status || s.status;
+                const cardCountdown = getSecondsUntilSale(s, nowTick, serverClockOffsetMs);
+                const isFutureSale = eff === 'scheduled' && cardCountdown > 0;
+                const isSoldOut = eff === 'sold_out' || (av ? av.remaining_capacity <= 0 : s.capacity - s.sold_count <= 0);
+                const isClosed = eff === 'sales_closed_cutoff' || eff === 'sales_closed';
+                const isPaused = eff === 'paused';
+                const canBuy = !isSoldOut && !isClosed && !isPaused && (av ? av.can_buy && cardCountdown <= 0 : s.status === 'on_sale');
+                const isSelected = selectedSession?.id === s.id && canBuy;
+                const showBadge = Boolean(s.badge_active && s.badge_text && s.badge_text.trim());
+                const badgeCls = BADGE_STYLE_MAP[s.badge_color || 'violet'] || BADGE_STYLE_MAP.violet;
+                const dateParts = formatJalaliWeekdayDate(s.session_date, s.jalali_date);
 
-              return (
-                <div
-                  key={s.id}
-                  className="p-5 rounded-2xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 hover:border-[var(--tikama-primary)] transition flex flex-col justify-between gap-4"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">{s.title}</h3>
-                        {showBadge && (
-                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${badgeCls}`}>{s.badge_text}</span>
-                        )}
-                      </div>
-                      <span className="text-xs font-bold text-[var(--tikama-primary)] font-data shrink-0">
-                        {formatToman(s.price_toman)}
-                      </span>
-                    </div>
+                const statusConfig = isSelected
+                  ? {
+                      label: 'انتخاب‌شده',
+                      badgeClass: 'bg-[#3B6BFF]/15 text-[#2754E6] dark:text-[#8EB0FF] border border-[#3B6BFF]/35',
+                      cardClass:
+                        'bg-[#3B6BFF]/[0.05] dark:bg-[#3B6BFF]/[0.10] border-2 border-[#3B6BFF] shadow-md shadow-[#3B6BFF]/10',
+                    }
+                  : canBuy
+                    ? {
+                        label: 'قابل خرید',
+                        badgeClass:
+                          'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25',
+                        cardClass:
+                          'bg-slate-50/90 dark:bg-[#0B0E17] border border-slate-200 dark:border-white/10 hover:border-[#3B6BFF] hover:shadow-md',
+                      }
+                    : isFutureSale
+                      ? {
+                          label: 'فروش آینده',
+                          badgeClass: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border border-sky-500/25',
+                          cardClass: 'bg-slate-50/70 dark:bg-[#0B0E17] border border-sky-500/25',
+                        }
+                      : isSoldOut
+                        ? {
+                            label: 'تکمیل ظرفیت',
+                            badgeClass: 'bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-white/10',
+                            cardClass: 'bg-slate-100/70 dark:bg-[#090B11] border border-slate-200/80 dark:border-white/[0.06] opacity-75',
+                          }
+                        : isPaused
+                          ? {
+                              label: 'توقف موقت',
+                              badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25',
+                              cardClass: 'bg-slate-100/70 dark:bg-[#090B11] border border-amber-500/20 opacity-85',
+                            }
+                          : {
+                              label: 'پایان مهلت',
+                              badgeClass: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25',
+                              cardClass: 'bg-slate-100/70 dark:bg-[#090B11] border border-slate-200/80 dark:border-white/[0.06] opacity-75',
+                            };
 
-                    <div className="space-y-1 text-xs text-slate-600 dark:text-slate-300 font-data">
-                      <div>تاریخ اجرا: {toPersianDigits(s.jalali_date)}</div>
-                      <div>
-                        ساعت: {toPersianDigits(s.start_time)}
-                        {s.end_time ? ` تا ${toPersianDigits(s.end_time)}` : ''}
-                      </div>
-                      <div className="pt-0.5">
-                        {eff === 'sold_out' ? (
-                          <span className="text-rose-500 font-bold">ظرفیت تکمیل</span>
-                        ) : eff === 'sales_closed_cutoff' || eff === 'sales_closed' ? (
-                          <span className="text-rose-500 font-bold">پایان مهلت خرید اینترنتی</span>
-                        ) : eff === 'paused' ? (
-                          <span className="text-amber-500 font-bold">توقف موقت فروش اینترنتی</span>
-                        ) : isWaitingCountdown ? (
-                          <div className="mt-1.5 px-3 py-1.5 rounded-xl bg-sky-500/10 border border-sky-500/25 flex items-center justify-between gap-2 text-[11px]">
-                            <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-300 font-bold">
-                              <Timer className="w-3.5 h-3.5 shrink-0" />
-                              شروع فروش در:
-                            </span>
-                            <span className="font-data tabular-nums font-black text-sky-700 dark:text-sky-200" dir="ltr">
-                              {formatCountdownHms(cardCountdown)}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                            ظرفیت آزاد: {formatNumberFa(remaining)} صندلی
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => enterSessionSeatSelection(s)}
-                    style={canBuy ? { backgroundColor: 'var(--tikama-button)' } : undefined}
-                    className={`w-full py-2.5 px-4 rounded-xl text-xs font-bold transition inline-flex items-center justify-center gap-2 cursor-pointer ${
-                      canBuy
-                        ? 'text-white hover:opacity-95'
-                        : 'bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/15'
-                    }`}
+                return (
+                  <div
+                    key={s.id}
+                    className={`p-5 rounded-2xl transition-all duration-200 flex flex-col justify-between gap-4 ${statusConfig.cardClass}`}
                   >
-                    <Ticket className="w-4 h-4" />
-                    <span>
-                      {canBuy
-                        ? s.sale_type === 'capacity'
-                          ? 'انتخاب بلیت و خرید'
-                          : 'انتخاب صندلی و خرید بلیت'
-                        : isWaitingCountdown
-                          ? 'مشاهده زمان‌شمار شروع فروش'
-                          : 'مشاهده وضعیت سالن'}
-                    </span>
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                    {/* Top Row: Prominent Weekday + Explicit State */}
+                    <div className="space-y-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-base sm:text-lg font-black text-slate-900 dark:text-white tracking-tight truncate">
+                            {dateParts.weekdayFa || 'سانس اجرا'}
+                          </span>
+                          {showBadge && (
+                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${badgeCls}`}>
+                              {s.badge_text}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold shrink-0 ${statusConfig.badgeClass}`}>
+                          {statusConfig.label}
+                        </span>
+                      </div>
+
+                      {/* Middle Focal Block: Jalali Date (NO YEAR) + Emphasized Start Time */}
+                      <div className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl bg-white dark:bg-[#131826] border border-slate-200/80 dark:border-white/[0.08]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Calendar className="w-4 h-4 text-[var(--tikama-primary)] shrink-0" />
+                          <span className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white font-data truncate">
+                            {dateParts.shortDateFa}
+                          </span>
+                        </div>
+                        <div
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-white/[0.07] text-slate-900 dark:text-white font-data font-black text-sm sm:text-base shrink-0 tabular-nums"
+                          dir="ltr"
+                        >
+                          <Clock className="w-4 h-4 text-[var(--tikama-primary)] shrink-0" />
+                          <span>{toPersianDigits(s.start_time)}</span>
+                        </div>
+                      </div>
+
+                      {/* Future Sale Countdown */}
+                      {isFutureSale && (
+                        <div className="px-3 py-2 rounded-xl bg-sky-500/10 border border-sky-500/25 flex items-center justify-between gap-2 text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 text-sky-700 dark:text-sky-300 font-bold">
+                            <Timer className="w-3.5 h-3.5 shrink-0" />
+                            آغاز فروش تا:
+                          </span>
+                          <span className="font-data tabular-nums font-black text-sky-800 dark:text-sky-200" dir="ltr">
+                            {formatCountdownHms(cardCountdown)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Action Button */}
+                    <button
+                      type="button"
+                      disabled={isSoldOut || isClosed || isPaused}
+                      onClick={() => enterSessionSeatSelection(s)}
+                      style={canBuy ? { backgroundColor: 'var(--tikama-button)' } : undefined}
+                      className={`w-full py-2.5 px-4 rounded-xl text-xs font-extrabold transition inline-flex items-center justify-center gap-2 ${
+                        canBuy
+                          ? 'text-white hover:opacity-95 cursor-pointer shadow-sm'
+                          : isFutureSale
+                            ? 'bg-sky-600/15 hover:bg-sky-600/25 text-sky-700 dark:text-sky-200 border border-sky-500/30 cursor-pointer'
+                            : 'bg-slate-200 dark:bg-white/10 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                      }`}
+                    >
+                      <Ticket className="w-4 h-4" />
+                      <span>
+                        {canBuy
+                          ? s.sale_type === 'capacity'
+                            ? 'انتخاب تعداد و خرید بلیت'
+                            : 'انتخاب صندلی و خرید بلیت'
+                          : isFutureSale
+                            ? 'مشاهده زمان‌شمار شروع فروش'
+                            : isSoldOut
+                              ? 'تکمیل ظرفیت'
+                              : isPaused
+                                ? 'توقف موقت فروش'
+                                : 'پایان مهلت خرید'}
+                      </span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -1578,7 +1649,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
               className="px-4 py-2 rounded-xl text-white font-bold cursor-pointer"
               style={{ backgroundColor: 'var(--tikama-primary)' }}
             >
-              ورود با شماره موبایل
+              ورود
             </button>
           </div>
         )}

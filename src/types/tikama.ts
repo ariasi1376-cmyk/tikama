@@ -49,12 +49,20 @@ export interface BestsellersConfig {
   showCount: boolean;
 }
 
+export interface ShowcaseTabsConfig {
+  all: boolean;
+  featured: boolean;
+  popular: boolean;
+  special: boolean;
+}
+
 export interface PublicSettings {
   serverNowIso: string;
   seatColors: SeatColors;
   cutoffMinutes: number;
   prePaymentWarningText?: string;
   bestsellersConfig: BestsellersConfig;
+  showcaseTabs?: ShowcaseTabsConfig;
 }
 
 export interface BestsellerItem {
@@ -194,6 +202,7 @@ export interface EventItem {
   active_sessions_count?: number;
   session_count?: number;
   sold_total?: number;
+  online_tickets_sold?: number;
   issued_tickets_count?: number;
   sessions?: EventSession[];
 }
@@ -533,7 +542,7 @@ export interface OrderRecord {
   paid_at?: string;
 }
 
-export type SellerPanelSection = 'issue' | 'tickets' | 'online_report' | 'check_in';
+export type SellerPanelSection = 'issue' | 'tickets' | 'online_report' | 'check_in' | 'support';
 
 export interface RepIssuedTicket {
   id: number;
@@ -683,6 +692,7 @@ export interface RichTextStyle {
 export interface HomepageIntroSettings {
   id?: number;
   is_active: number;
+  use_adaptive_theme?: number;
   title: string;
   description: string;
   title_color: string;
@@ -771,4 +781,67 @@ export interface FaqItem {
   created_at?: string;
   updated_at?: string;
 }
+
+export type SupportTicketStatus = 'new' | 'in_progress' | 'waiting_user' | 'answered' | 'closed';
+
+export interface SupportAttachmentItem {
+  id: number;
+  ticket_id: number;
+  message_id: number;
+  original_filename: string;
+  mime_type: string;
+  size_bytes: number;
+  uploaded_by_user_id: number;
+  created_at: string;
+}
+
+export interface SupportMessageItem {
+  id: number;
+  ticket_id: number;
+  sender_user_id: number;
+  sender_role: 'customer' | 'sales_rep' | 'super_admin' | string;
+  sender_name: string;
+  body: string;
+  created_at: string;
+  attachments: SupportAttachmentItem[];
+}
+
+export interface SupportStatusHistoryItem {
+  id: number;
+  ticket_id: number;
+  old_status: string;
+  new_status: string;
+  changed_by_user_id: number | null;
+  changed_by_name: string;
+  note: string;
+  created_at: string;
+}
+
+export interface SupportTicketItem {
+  id: number;
+  ticket_code: string;
+  user_id: number;
+  sender_role: 'customer' | 'sales_rep' | 'super_admin' | string;
+  rep_id?: number | null;
+  rep_code?: string | null;
+  category: string;
+  topic: string;
+  subject: string;
+  message: string;
+  status: SupportTicketStatus;
+  assigned_admin_id?: number | null;
+  assigned_admin_name?: string | null;
+  unread_by_admin: number;
+  unread_by_user: number;
+  user_full_name?: string;
+  user_username?: string;
+  user_mobile?: string;
+  messages_count?: number;
+  attachments_count?: number;
+  last_message_at?: string;
+  created_at: string;
+  updated_at?: string;
+  closed_at?: string | null;
+}
+
 

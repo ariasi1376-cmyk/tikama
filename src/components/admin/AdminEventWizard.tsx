@@ -916,7 +916,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <JalaliDateTimePicker
                     label="تاریخ و ساعت اجرای سانس *"
                     gregorianDate={s.session_date}
@@ -927,7 +927,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                     }
                   />
                   <JalaliDateTimePicker
-                    label="زمان شروع فروش اینترنتی (تنظیم خودکار شمارش معکوس)"
+                    label="زمان شروع فروش اینترنتی (شمسی — اختیاری)"
                     gregorianDate={s.sale_starts_date}
                     jalaliDate={s.sale_starts_jalali}
                     time={s.sale_starts_time}
@@ -940,6 +940,20 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                         sale_starts_utc: utcIso,
                         online_sale_status: gregorianDate ? 'scheduled' : 'active',
                         timer_enabled: Boolean(gregorianDate),
+                      })
+                    }
+                  />
+                  <JalaliDateTimePicker
+                    label="زمان پایان فروش اینترنتی (شمسی — اختیاری)"
+                    gregorianDate={s.sale_ends_date}
+                    jalaliDate={s.sale_ends_jalali}
+                    time={s.sale_ends_time || '23:59'}
+                    optional
+                    onChange={({ gregorianDate, jalaliDate, time }) =>
+                      updateSession(s.uid, {
+                        sale_ends_date: gregorianDate,
+                        sale_ends_jalali: jalaliDate,
+                        sale_ends_time: time,
                       })
                     }
                   />

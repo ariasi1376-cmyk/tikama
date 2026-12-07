@@ -4,6 +4,7 @@ import { apiRequest, downloadAuthPdf, formatJalaliFromIso, formatNumberFa, forma
 import { formatJalaliWeekdayDate } from '../lib/jalali';
 import type { AuthUser, BrandSettings, EventItem, IssuedTicket, OrderRecord } from '../types/tikama';
 import { OfficialTicketCard } from './OfficialTicketCard';
+import { SupportTicketsPanel } from './SupportTicketsPanel';
 
 interface CustomerAccountViewProps {
   user: AuthUser;
@@ -40,15 +41,18 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   const [firstName, setFirstName] = useState(user.first_name || initNames.first);
   const [lastName, setLastName] = useState(user.last_name || initNames.last);
   const [email, setEmail] = useState(user.email || '');
-  const [supSubject, setSupSubject] = useState('');
-  const [supMessage, setSupMessage] = useState('');
+  const [unreadSupport, setUnreadSupport] = useState(0);
   const [msg, setMsg] = useState('');
 
   async function loadDashboard() {
     setLoading(true);
     try {
-      const res = await apiRequest<any>('/api/customer/dashboard');
+      const [res, unreadRes] = await Promise.all([
+        apiRequest<any>('/api/customer/dashboard'),
+        apiRequest<{ unreadCount: number }>('/api/support/unread-count').catch(() => ({ unreadCount: 0 })),
+      ]);
       setData(res);
+      setUnreadSupport(Number(unreadRes.unreadCount || 0));
     } finally {
       setLoading(false);
     }
@@ -71,18 +75,6 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
     });
     onUserUpdated(res.user);
     setMsg('اطلاعات حساب کاربری به‌روزرسانی شد.');
-  }
-
-  async function submitSupport(e: React.FormEvent) {
-    e.preventDefault();
-    await apiRequest('/api/customer/support', {
-      method: 'POST',
-      body: JSON.stringify({ subject: supSubject, message: supMessage }),
-    });
-    setSupSubject('');
-    setSupMessage('');
-    setMsg('درخواست پشتیبانی شما با موفقیت ثبت شد.');
-    loadDashboard();
   }
 
   return (
@@ -110,13 +102,18 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
                 setTab(item.id as any);
                 setMsg('');
               }}
-              className={`px-3.5 py-2 rounded-lg text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer ${
                 tab === item.id
                   ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              {item.label}
+              <span>{item.label}</span>
+              {item.id === 'support' && unreadSupport > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-black font-data">
+                  {formatNumberFa(unreadSupport)}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -304,14 +301,25 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
 
           {tab === 'discounts' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {data.discounts.map((d) => (
-                <div key={d.code} className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-2">
-                  <div className="font-data text-lg font-bold text-[var(--tikama-primary)]">{d.code}</div>
-                  <div className="text-xs text-slate-600 dark:text-slate-300">
-                    {d.type === 'percent' ? `${formatNumberFa(d.value)} درصد تخفیف` : `${formatToman(d.value)} تخفیف مستقیم`}
+              {data.discounts.length === 0 ? (
+                <p className="text-sm text-slate-500 col-span-full py-10 text-center">
+                  در حال حاضر کد تخفیف عمومی فعالی ثبت نشده است.
+                </p>
+              ) : (
+                data.discounts.map((d) => (
+                  <div key={d.code} className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-2">
+                    <div className="font-data text-lg font-bold text-[var(--tikama-primary)]" dir="ltr">
+                      {d.code}
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      {d.type === 'percent' ? `${formatNumberFa(d.value)} درصد تخفیف` : `${formatToman(d.value)} تخفیف مستقیم`}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-data">
+                      {d.ends_at ? `اعتبار تا: ${formatJalaliFromIso(d.ends_at)}` : 'اعتبار: نامحدود'}
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))
+              )}
             </div>
           )}
 
@@ -363,41 +371,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
           )}
 
           {tab === 'support' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <form onSubmit={submitSupport} className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">ثبت تیکت پشتیبانی جدید</h3>
-                <input
-                  required
-                  value={supSubject}
-                  onChange={(e) => setSupSubject(e.target.value)}
-                  placeholder="موضوع درخواست"
-                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm"
-                />
-                <textarea
-                  required
-                  rows={4}
-                  value={supMessage}
-                  onChange={(e) => setSupMessage(e.target.value)}
-                  placeholder="توضیحات خود را بنویسید..."
-                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm"
-                />
-                <button type="submit" style={{ backgroundColor: 'var(--tikama-button)' }} className="px-6 py-2.5 rounded-xl text-sm font-semibold text-white cursor-pointer">
-                  ارسال درخواست
-                </button>
-              </form>
-              <div className="space-y-3">
-                {data.support.map((t) => (
-                  <div key={t.id} className="p-4 rounded-xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-1.5">
-                    <div className="flex justify-between text-xs">
-                      <span className="font-bold text-slate-900 dark:text-white">{t.subject}</span>
-                      <span className="text-slate-400 tabular-nums">{formatJalaliFromIso(t.created_at)}</span>
-                    </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-300">{t.message}</p>
-                    {t.admin_reply && <p className="text-xs text-emerald-500 pt-1">پاسخ پشتیبانی: {t.admin_reply}</p>}
-                  </div>
-                ))}
-              </div>
-            </div>
+            <SupportTicketsPanel mode="customer" onUnreadChanged={setUnreadSupport} />
           )}
         </>
       )}

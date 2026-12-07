@@ -37,6 +37,10 @@ export function toAsciiDigits(input: string | number): string {
     .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
 }
 
+export function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
 function div(a: number, b: number): number {
   return ~~(a / b);
 }

@@ -160,13 +160,19 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
       <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 p-6 sm:p-8 space-y-6 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-              {mode === 'setup_admin' ? 'راه‌اندازی مدیر اصلی تیکاما (نصب اولیه)' : 'ورود به حساب کاربری تیکاما'}
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            <h2 className="text-lg font-bold text-[#0E1320] dark:text-[#F4F6FA]">
               {mode === 'setup_admin'
-                ? 'حساب Super Admin فقط یک‌بار ایجاد شده و پس از آن نصب قفل می‌شود.'
-                : 'ورود مشتریان فقط از طریق شماره موبایل و کد یک‌بارمصرف (OTP) انجام می‌شود.'}
+                ? 'راه‌اندازی مدیر اصلی تیکاما (نصب اولیه)'
+                : mode === 'login'
+                  ? 'ورود نمایندگان'
+                  : 'ورود کاربران'}
+            </h2>
+            <p className="text-xs text-[#5A6478] dark:text-[#8F99AD] mt-0.5">
+              {mode === 'setup_admin'
+                ? 'حساب مدیر اصلی فقط یک‌بار ایجاد شده و پس از آن نصب قفل می‌شود.'
+                : mode === 'login'
+                  ? 'ویژه نمایندگان فروش و مدیران دارای حساب کاربری معتبر (با نام کاربری و رمز عبور).'
+                  : 'ورود کاربران عادی صرفاً از طریق شماره موبایل و کد تأیید یک‌بارمصرف انجام می‌شود.'}
             </p>
           </div>
           <button
@@ -180,43 +186,45 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
 
         {/* Clean 2-Tab Mode Switch (No Google/Social Login) */}
         {mode !== 'setup_admin' && (
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-xs">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-xs">
             <button
               type="button"
               onClick={() => {
                 setMode('otp');
                 setError('');
+                setNotice('');
               }}
               className={`py-2.5 rounded-lg font-semibold transition cursor-pointer ${
-                mode === 'otp' ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
+                mode === 'otp' ? 'bg-white dark:bg-[#1A2030] text-[#0E1320] dark:text-white shadow-sm' : 'text-[#5A6478] dark:text-[#8F99AD]'
               }`}
             >
-              ورود با شماره موبایل (OTP)
+              ورود کاربران
             </button>
             <button
               type="button"
               onClick={() => {
                 setMode('login');
                 setError('');
+                setNotice('');
               }}
               className={`py-2.5 rounded-lg font-semibold transition cursor-pointer ${
-                mode === 'login' ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
+                mode === 'login' ? 'bg-white dark:bg-[#1A2030] text-[#0E1320] dark:text-white shadow-sm' : 'text-[#5A6478] dark:text-[#8F99AD]'
               }`}
             >
-              ورود مدیر / نماینده
+              ورود نمایندگان
             </button>
           </div>
         )}
 
         {systemStatus?.needsSuperAdminSetup && mode !== 'setup_admin' && (
-          <div className="p-3.5 rounded-xl bg-violet-500/10 border border-violet-500/30 flex items-center justify-between gap-3 text-xs">
-            <span className="text-violet-700 dark:text-violet-300">مدیر اصلی سیستم هنوز ایجاد نشده است.</span>
+          <div className="p-3.5 rounded-xl bg-[#3B6BFF]/10 border border-[#3B6BFF]/30 flex items-center justify-between gap-3 text-xs">
+            <span className="text-[#2754E6] dark:text-[#93B4FF]">مدیر اصلی سیستم هنوز ایجاد نشده است.</span>
             <button
               type="button"
               onClick={() => setMode('setup_admin')}
-              className="px-3 py-1.5 rounded-lg bg-violet-600 text-white font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-[#3B6BFF] text-white font-semibold whitespace-nowrap shrink-0 cursor-pointer"
             >
-              راه‌اندازی Super Admin
+              راه‌اندازی مدیر اصلی
             </button>
           </div>
         )}
@@ -227,18 +235,18 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
           </div>
         )}
         {notice && (
-          <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-600 dark:text-emerald-300 space-y-1">
+          <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 space-y-1">
             <div>{notice}</div>
             {previewOtp && <div className="font-data font-bold text-sm">کد ورود تولیدشده: {previewOtp}</div>}
           </div>
         )}
 
-        {/* Mobile-Only OTP Login (Auto-creates account for new mobiles, logs into existing) */}
+        {/* Mobile-Only OTP Login («ورود کاربران») */}
         {mode === 'otp' && (
           <form onSubmit={otpSent ? handleOtpVerify : handleOtpRequest} className="space-y-4">
             <div className="space-y-1">
               <div className="flex items-center justify-between">
-                <label className="text-xs text-slate-500 dark:text-slate-400">شماره تلفن همراه</label>
+                <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">شماره تلفن همراه</label>
                 {otpSent && (
                   <button
                     type="button"
@@ -248,7 +256,7 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
                       setPreviewOtp('');
                       setNotice('');
                     }}
-                    className="text-[11px] font-semibold text-[var(--tikama-primary)] cursor-pointer"
+                    className="text-[11px] font-semibold text-[#3B6BFF] cursor-pointer"
                   >
                     تغییر شماره
                   </button>
@@ -263,14 +271,14 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
                 onChange={(e) => setOtpMobile(e.target.value)}
                 placeholder="09123456789"
                 disabled={otpSent}
-                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm font-data text-slate-900 dark:text-white disabled:opacity-60"
+                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data text-[#0E1320] dark:text-white disabled:opacity-60"
               />
             </div>
 
             {otpSent && (
               <>
                 <div className="space-y-1">
-                  <label className="text-xs text-slate-500 dark:text-slate-400">کد تأیید ۶ رقمی پیامک‌شده</label>
+                  <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">کد تأیید ۶ رقمی پیامک‌شده</label>
                   <input
                     required
                     dir="ltr"
@@ -279,26 +287,26 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
                     value={otpCode}
                     onChange={(e) => setOtpCode(e.target.value)}
                     placeholder="123456"
-                    className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm font-data tracking-widest text-slate-900 dark:text-white"
+                    className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data tracking-widest text-[#0E1320] dark:text-white"
                   />
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1">
-                    <label className="text-xs text-slate-500 dark:text-slate-400">نام (برای کاربران جدید)</label>
+                    <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">نام (برای کاربران جدید)</label>
                     <input
                       value={otpFirstName}
                       onChange={(e) => setOtpFirstName(e.target.value)}
                       placeholder="اختیاری برای اعضای فعلی"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs text-slate-500 dark:text-slate-400">نام خانوادگی (کاربران جدید)</label>
+                    <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">نام خانوادگی (کاربران جدید)</label>
                     <input
                       value={otpLastName}
                       onChange={(e) => setOtpLastName(e.target.value)}
                       placeholder="اختیاری برای اعضای فعلی"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
                     />
                   </div>
                 </div>
@@ -312,44 +320,46 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
               className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition cursor-pointer inline-flex items-center justify-center gap-2 disabled:opacity-50"
             >
               <Smartphone className="w-4 h-4" />
-              <span>{busy ? 'لطفاً صبر کنید...' : otpSent ? 'تأیید کد و ورود به حساب' : 'دریافت کد یک‌بارمصرف'}</span>
+              <span>{busy ? 'لطفاً صبر کنید...' : otpSent ? 'تأیید کد و ورود به پنل کاربری' : 'دریافت کد یک‌بارمصرف'}</span>
             </button>
           </form>
         )}
 
-        {/* Staff / Admin Password Login */}
+        {/* Representatives & Admins Password Login («ورود نمایندگان») */}
         {mode === 'login' && (
           <form onSubmit={handleLogin} className="space-y-4">
             <div className="space-y-1">
-              <label className="text-xs text-slate-500 dark:text-slate-400">نام کاربری، شماره موبایل یا ایمیل</label>
+              <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">نام کاربری</label>
               <input
                 required
                 dir="ltr"
+                autoComplete="username"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="admin یا 0912..."
-                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
+                placeholder="نام کاربری نماینده یا مدیر"
+                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data text-[#0E1320] dark:text-white"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-xs text-slate-500 dark:text-slate-400">رمز عبور</label>
+              <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">رمز عبور</label>
               <input
                 required
                 type="password"
                 dir="ltr"
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm text-slate-900 dark:text-white"
+                className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data text-[#0E1320] dark:text-white"
               />
             </div>
             <button
               type="submit"
               disabled={busy}
               style={{ backgroundColor: 'var(--tikama-button)' }}
-              className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition cursor-pointer inline-flex items-center justify-center gap-2"
+              className="w-full py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition cursor-pointer inline-flex items-center justify-center gap-2 disabled:opacity-50"
             >
               <KeyRound className="w-4 h-4" />
-              <span>{busy ? 'در حال بررسی...' : 'ورود به پنل مدیریت / نماینده'}</span>
+              <span>{busy ? 'در حال بررسی...' : 'ورود نمایندگان'}</span>
             </button>
           </form>
         )}

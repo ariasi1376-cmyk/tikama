@@ -270,11 +270,11 @@ export function loadAuthUser(userId: number): AuthUser | null {
   } else if (row.role === 'sales_rep') {
     const rep = db
       .prepare(
-        `SELECT sr.id, sr.rep_code, sr.custom_permissions_json, sr.allowed_event_ids_json, sr.is_active,
+        `SELECT sr.id, sr.rep_code, sr.custom_permissions_json, sr.allowed_event_ids_json, sr.is_active, sr.deleted_at,
                 pg.permissions_json as group_permissions_json
          FROM sales_representatives sr
          LEFT JOIN permission_groups pg ON pg.id = sr.permission_group_id
-         WHERE sr.user_id = ?`
+         WHERE sr.user_id = ? AND sr.deleted_at IS NULL`
       )
       .get(row.id) as
       | {
@@ -283,10 +283,11 @@ export function loadAuthUser(userId: number): AuthUser | null {
           custom_permissions_json: string;
           allowed_event_ids_json: string;
           is_active: number;
+          deleted_at: string | null;
           group_permissions_json: string | null;
         }
       | undefined;
-    if (rep && rep.is_active) {
+    if (rep && rep.is_active && !rep.deleted_at) {
       repId = rep.id;
       repCode = rep.rep_code;
       const groupPerms: string[] = rep.group_permissions_json ? JSON.parse(rep.group_permissions_json) : [];

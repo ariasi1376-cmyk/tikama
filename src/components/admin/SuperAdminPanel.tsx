@@ -12,15 +12,19 @@ import {
   Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
+  LifeBuoy,
   MessageSquare,
   MessageSquareText,
   Palette,
+  Pencil,
   Plus,
   Receipt,
   Settings,
   ShieldCheck,
+  Shuffle,
   Tag,
   Ticket,
+  Trash2,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -48,6 +52,9 @@ import {
 } from './AdminOperationsPanels';
 import { AdminRepresentatives } from './AdminRepresentatives';
 import { AdminTicketTemplateEditor } from './AdminTicketTemplateEditor';
+import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
+import { SupportTicketsPanel } from '../SupportTicketsPanel';
+import { utcIsoToTehranParts } from '../../lib/jalali';
 
 interface SuperAdminPanelProps {
   brand: BrandSettings;
@@ -65,6 +72,7 @@ type AdminSection =
   | 'tickets'
   | 'reps'
   | 'users'
+  | 'support'
   | 'reviews'
   | 'reports'
   | 'discounts'
@@ -96,7 +104,33 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
   const [orders, setOrders] = useState<any[]>([]);
   const [orderFilter, setOrderFilter] = useState({ status: 'all', channel: 'all', search: '' });
   const [discounts, setDiscounts] = useState<any[]>([]);
-  const [discForm, setDiscForm] = useState({ code: '', type: 'percent', value: 10, max_uses: 100 });
+  const [discForm, setDiscForm] = useState<{
+    id: number | null;
+    code: string;
+    type: 'percent' | 'fixed';
+    value: number;
+    max_uses: number;
+    per_customer_limit: number;
+    applies_to_all_events: boolean;
+    event_ids: number[];
+    starts_at: string;
+    ends_at: string;
+    is_active: boolean;
+  }>({
+    id: null,
+    code: '',
+    type: 'percent',
+    value: 10,
+    max_uses: 0,
+    per_customer_limit: 0,
+    applies_to_all_events: true,
+    event_ids: [],
+    starts_at: '',
+    ends_at: '',
+    is_active: true,
+  });
+  const [generatingCode, setGeneratingCode] = useState(false);
+  const [unreadSupport, setUnreadSupport] = useState(0);
   const [cmsData, setCmsData] = useState<{ pages: any[]; menus: any[]; sections: any[] }>({ pages: [], menus: [], sections: [] });
   const [users, setUsers] = useState<any[]>([]);
   const [userSearch, setUserSearch] = useState('');
@@ -146,10 +180,16 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
   }
 
   useEffect(() => {
+    apiRequest<{ unreadCount: number }>('/api/support/unread-count')
+      .then((res) => setUnreadSupport(Number(res.unreadCount || 0)))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     setFeedback('');
     setErrorFeedback('');
     if (section === 'dashboard') loadDashboardV2(chartPeriod);
-    if (section === 'events' || section === 'reps' || section === 'banners' || section === 'ticket_templates') loadEvents();
+    if (section === 'events' || section === 'reps' || section === 'banners' || section === 'ticket_templates' || section === 'discounts') loadEvents();
     if (section === 'orders') loadOrders();
     if (section === 'discounts') loadDiscounts();
     if (section === 'cms') loadCms();
@@ -211,16 +251,116 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
       method: 'POST',
       body: JSON.stringify({ action }),
     });
-    setFeedback(action === 'refund' ? 'سفارش مسترد، صندلی آزاد و پورسانت اصلاح شد.' : 'سفارش لغو و صندلی‌ها آزاد شدند.');
+    setFeedback(action === 'refund' ? 'سفارش مسترد و صندلی‌ها آزاد شدند.' : 'سفارش لغو و صندلی‌ها آزاد شدند.');
     loadOrders();
   }
 
-  async function handleCreateDiscount(e: React.FormEvent) {
+  function resetDiscountForm() {
+    setDiscForm({
+      id: null,
+      code: '',
+      type: 'percent',
+      value: 10,
+      max_uses: 0,
+      per_customer_limit: 0,
+      applies_to_all_events: true,
+      event_ids: [],
+      starts_at: '',
+      ends_at: '',
+      is_active: true,
+    });
+  }
+
+  async function handleGenerateRandomDiscountCode() {
+    setGeneratingCode(true);
+    setErrorFeedback('');
+    try {
+      const res = await apiRequest<{ code: string }>('/api/admin/discounts/generate-code');
+      setDiscForm((prev) => ({ ...prev, code: res.code }));
+    } catch (err: any) {
+      setErrorFeedback(err.message || 'خطا در تولید کد تصادفی');
+    } finally {
+      setGeneratingCode(false);
+    }
+  }
+
+  async function handleSaveDiscount(e: React.FormEvent) {
     e.preventDefault();
-    await apiRequest('/api/admin/discounts', { method: 'POST', body: JSON.stringify(discForm) });
-    setDiscForm({ code: '', type: 'percent', value: 10, max_uses: 100 });
-    setFeedback('کد تخفیف جدید فعال شد.');
-    loadDiscounts();
+    setErrorFeedback('');
+    setFeedback('');
+    if (!discForm.applies_to_all_events && discForm.event_ids.length === 0) {
+      setErrorFeedback('حداقل یک رویداد انتخاب کنید یا گزینه «اعمال روی همه رویدادها» را فعال نمایید.');
+      return;
+    }
+    try {
+      const payload = {
+        code: discForm.code.trim(),
+        type: discForm.type,
+        value: Number(discForm.value),
+        max_uses: Math.max(0, Number(discForm.max_uses || 0)),
+        per_customer_limit: Math.max(0, Number(discForm.per_customer_limit || 0)),
+        applies_to_all_events: discForm.applies_to_all_events,
+        event_ids: discForm.applies_to_all_events ? [] : discForm.event_ids,
+        starts_at: discForm.starts_at || null,
+        ends_at: discForm.ends_at || null,
+        is_active: discForm.is_active,
+      };
+      if (discForm.id) {
+        await apiRequest(`/api/admin/discounts/${discForm.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+        setFeedback('کد تخفیف با موفقیت ویرایش و ذخیره شد.');
+      } else {
+        await apiRequest('/api/admin/discounts', { method: 'POST', body: JSON.stringify(payload) });
+        setFeedback('کد تخفیف جدید با موفقیت ایجاد و فعال شد.');
+      }
+      resetDiscountForm();
+      loadDiscounts();
+    } catch (err: any) {
+      setErrorFeedback(err.message || 'خطا در ذخیره کد تخفیف');
+    }
+  }
+
+  function startEditDiscount(d: any) {
+    setErrorFeedback('');
+    setFeedback('');
+    setDiscForm({
+      id: d.id,
+      code: d.code || '',
+      type: d.type === 'fixed' ? 'fixed' : 'percent',
+      value: Number(d.value || 0),
+      max_uses: Number(d.max_uses || 0),
+      per_customer_limit: Number(d.per_customer_limit || 0),
+      applies_to_all_events: Boolean(d.applies_to_all_events) || !Array.isArray(d.event_ids) || d.event_ids.length === 0,
+      event_ids: Array.isArray(d.event_ids) ? d.event_ids.map(Number) : [],
+      starts_at: d.starts_at || '',
+      ends_at: d.ends_at || '',
+      is_active: Boolean(d.is_active),
+    });
+  }
+
+  async function handleToggleDiscountActive(d: any) {
+    setErrorFeedback('');
+    try {
+      await apiRequest(`/api/admin/discounts/${d.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ is_active: !d.is_active }),
+      });
+      setFeedback(`وضعیت کد تخفیف ${d.code} تغییر کرد.`);
+      loadDiscounts();
+    } catch (err: any) {
+      setErrorFeedback(err.message || 'خطا در تغییر وضعیت کد تخفیف');
+    }
+  }
+
+  async function handleDeleteDiscount(d: any) {
+    setErrorFeedback('');
+    try {
+      await apiRequest(`/api/admin/discounts/${d.id}`, { method: 'DELETE' });
+      setFeedback(`کد تخفیف ${d.code} حذف شد.`);
+      if (discForm.id === d.id) resetDiscountForm();
+      loadDiscounts();
+    } catch (err: any) {
+      setErrorFeedback(err.message || 'خطا در حذف کد تخفیف');
+    }
   }
 
   async function handleDownloadFile(url: string, filename: string) {
@@ -271,7 +411,8 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
         { id: 'tickets', label: '۶. مدیریت بلیت‌ها', icon: Ticket },
         { id: 'reps', label: '۷. مدیریت نمایندگان', icon: UserCheck },
         { id: 'users', label: '۸. مدیریت کاربران', icon: Users },
-        { id: 'reviews', label: '۹. نظرات و دیدگاه‌ها', icon: MessageSquare },
+        { id: 'support', label: '۹. پشتیبانی و تیکت‌ها', icon: LifeBuoy },
+        { id: 'reviews', label: '۱۰. نظرات و دیدگاه‌ها', icon: MessageSquare },
       ],
     },
     {
@@ -331,7 +472,12 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                       style={active ? { backgroundColor: 'var(--tikama-primary)' } : undefined}
                     >
                       <Icon className="w-3.5 h-3.5 shrink-0" />
-                      <span>{item.label}</span>
+                      <span className="flex-1">{item.label}</span>
+                      {item.id === 'support' && unreadSupport > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-rose-500 text-white text-[10px] font-bold tabular-nums">
+                          {formatNumberFa(unreadSupport)}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -550,11 +696,43 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                           افزودن دسته‌بندی
                         </button>
                       </form>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                         {eventsData.categories.map((c) => (
-                          <div key={c.id} className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 flex items-center justify-between">
-                            <span className="font-bold">{c.name}</span>
-                            <span className="font-data text-[10px] text-slate-400">{c.slug}</span>
+                          <div
+                            key={c.id}
+                            className={`p-3.5 rounded-xl border flex items-center justify-between gap-2 transition ${
+                              c.is_active
+                                ? 'bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10'
+                                : 'bg-slate-100/80 dark:bg-white/[0.02] border-dashed border-slate-300 dark:border-white/10 opacity-70'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900 dark:text-white truncate">{c.name}</div>
+                              <div className="font-data text-[10px] text-slate-400" dir="ltr">{c.slug}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiRequest(`/api/admin/categories/${c.id}`, {
+                                  method: 'PUT',
+                                  body: JSON.stringify({ is_active: !c.is_active }),
+                                });
+                                setFeedback(
+                                  c.is_active
+                                    ? `دسته‌بندی «${c.name}» غیرفعال شد (اطلاعات و رویدادها حفظ شدند).`
+                                    : `دسته‌بندی «${c.name}» مجدداً فعال شد.`
+                                );
+                                loadEvents();
+                                onCatalogChanged();
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer transition ${
+                                c.is_active
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                                  : 'bg-slate-200 dark:bg-white/10 text-slate-600 dark:text-slate-300 hover:bg-slate-300 dark:hover:bg-white/20'
+                              }`}
+                            >
+                              {c.is_active ? 'فعال' : 'غیرفعال'}
+                            </button>
                           </div>
                         ))}
                       </div>
@@ -902,7 +1080,12 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
             </div>
           )}
 
-          {/* 9. REVIEWS MODERATION */}
+          {/* 9. SUPPORT TICKETS */}
+          {section === 'support' && (
+            <SupportTicketsPanel mode="admin" onUnreadChanged={(c) => setUnreadSupport(c)} />
+          )}
+
+          {/* 10. REVIEWS MODERATION */}
           {section === 'reviews' && <AdminReviewsModerator />}
 
           {/* 10. FINANCIAL REPORTS */}

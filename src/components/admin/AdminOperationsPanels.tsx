@@ -81,6 +81,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
     timer_enabled: false,
     allow_late_rep_sale: false,
     sale_starts_at: '' as string,
+    sale_ends_at: '' as string,
     badge_text: '',
     badge_color: 'violet',
     badge_active: false,
@@ -160,6 +161,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
           timer_enabled: newSess.timer_enabled || newSess.online_sale_status === 'scheduled',
           allow_late_rep_sale: newSess.allow_late_rep_sale,
           sale_starts_at: newSess.sale_starts_at || null,
+          sale_ends_at: newSess.sale_ends_at || null,
           badge_text: newSess.badge_text,
           badge_color: newSess.badge_color,
           badge_active: Boolean(newSess.badge_active && newSess.badge_text.trim()),
@@ -281,7 +283,9 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
   };
 
   const newSaleStartsParts = useMemo(() => utcIsoToTehranParts(newSess.sale_starts_at), [newSess.sale_starts_at]);
+  const newSaleEndsParts = useMemo(() => utcIsoToTehranParts(newSess.sale_ends_at), [newSess.sale_ends_at]);
   const editSaleStartsParts = useMemo(() => utcIsoToTehranParts(editing?.sale_starts_at), [editing?.sale_starts_at]);
+  const editSaleEndsParts = useMemo(() => utcIsoToTehranParts(editing?.sale_ends_at), [editing?.sale_ends_at]);
   const selectedNewEvent = useMemo(
     () => eventsList.find((ev) => String(ev.id) === newSess.event_id) || null,
     [eventsList, newSess.event_id]
@@ -412,7 +416,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
               onChange={(v) => setNewSess({ ...newSess, session_date: v.gregorianDate, jalali_date: v.jalaliDate, start_time: v.time })}
             />
             <JalaliDateTimePicker
-              label="زمان شروع فروش اینترنتی (شمارنده — اختیاری)"
+              label="زمان شروع فروش اینترنتی (شمسی — اختیاری)"
               gregorianDate={newSaleStartsParts.gregorianDate}
               jalaliDate={newSaleStartsParts.jalaliDate}
               time={newSaleStartsParts.time}
@@ -423,6 +427,19 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                   sale_starts_at: v.utcIso,
                   online_sale_status: v.utcIso ? 'scheduled' : 'active',
                   timer_enabled: Boolean(v.utcIso),
+                })
+              }
+            />
+            <JalaliDateTimePicker
+              label="زمان پایان فروش اینترنتی (شمسی — اختیاری)"
+              gregorianDate={newSaleEndsParts.gregorianDate}
+              jalaliDate={newSaleEndsParts.jalaliDate}
+              time={newSaleEndsParts.time}
+              optional
+              onChange={(v) =>
+                setNewSess({
+                  ...newSess,
+                  sale_ends_at: v.utcIso,
                 })
               }
             />
@@ -725,9 +742,9 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <JalaliDateTimePicker
-                label="زمان شروع فروش اینترنتی / شمارش معکوس (شمسی — اختیاری)"
+                label="زمان شروع فروش اینترنتی (شمسی — اختیاری)"
                 gregorianDate={editSaleStartsParts.gregorianDate}
                 jalaliDate={editSaleStartsParts.jalaliDate}
                 time={editSaleStartsParts.time}
@@ -738,6 +755,19 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                     sale_starts_at: v.utcIso || null,
                     online_sale_status: v.utcIso ? 'scheduled' : 'active',
                     timer_enabled: v.utcIso ? 1 : 0,
+                  })
+                }
+              />
+              <JalaliDateTimePicker
+                label="زمان پایان فروش اینترنتی (شمسی — اختیاری)"
+                gregorianDate={editSaleEndsParts.gregorianDate}
+                jalaliDate={editSaleEndsParts.jalaliDate}
+                time={editSaleEndsParts.time}
+                optional
+                onChange={(v) =>
+                  setEditing({
+                    ...editing,
+                    sale_ends_at: v.utcIso || null,
                   })
                 }
               />
@@ -854,6 +884,11 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                     {s.sale_starts_at && s.online_sale_status === 'scheduled' && (
                       <div className="text-[10px] text-slate-400 font-data">
                         شروع: {formatJalaliFromIso(s.sale_starts_at)}
+                      </div>
+                    )}
+                    {s.sale_ends_at && (
+                      <div className="text-[10px] text-slate-400 font-data">
+                        پایان: {formatJalaliFromIso(s.sale_ends_at)}
                       </div>
                     )}
                   </td>

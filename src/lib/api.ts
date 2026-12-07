@@ -1,4 +1,5 @@
 import type { AuthUser, BrandSettings, SellerPanelSection } from '../types/tikama';
+import { gregorianToJalali, pad2 } from './jalali';
 
 // Hold Bearer token strictly in JavaScript memory (never localStorage/sessionStorage)
 let inMemoryToken: string | null = null;
@@ -162,21 +163,24 @@ export function toPersianDigits(val: string | number | null | undefined): string
   return String(val ?? '').replace(/\d/g, (d) => map[Number(d)]);
 }
 
-export function formatJalaliFromIso(iso: string | null | undefined): string {
+export function formatJalaliFromIso(iso: string | null | undefined, includeTime = true): string {
   if (!iso) return '—';
-  const d = new Date(iso.endsWith('Z') ? iso : iso.replace(' ', 'T') + 'Z');
-  if (Number.isNaN(d.getTime())) return iso;
-  try {
-    return new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(d);
-  } catch {
-    return iso.slice(0, 16);
-  }
+  const raw = String(iso).trim();
+  const normalized = raw.includes('T')
+    ? raw.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(raw)
+      ? raw
+      : `${raw}Z`
+    : /^\d{4}-\d{2}-\d{2}$/.test(raw)
+      ? `${raw}T12:00:00Z`
+      : `${raw.replace(' ', 'T')}Z`;
+  const ms = Date.parse(normalized);
+  if (Number.isNaN(ms)) return raw;
+  const tehran = new Date(ms + 3.5 * 60 * 60 * 1000);
+  const { jy, jm, jd } = gregorianToJalali(tehran.getUTCFullYear(), tehran.getUTCMonth() + 1, tehran.getUTCDate());
+  const datePart = toPersianDigits(`${jy}/${pad2(jm)}/${pad2(jd)}`);
+  if (!includeTime || /^\d{4}-\d{2}-\d{2}$/.test(raw)) return datePart;
+  const timePart = toPersianDigits(`${pad2(tehran.getUTCHours())}:${pad2(tehran.getUTCMinutes())}`);
+  return `${datePart} · ${timePart}`;
 }
 
 export function statusLabelFa(status: string): string {
@@ -194,16 +198,18 @@ export function statusLabelFa(status: string): string {
     ended: 'پایان‌یافته',
     valid: 'معتبر',
     used: 'مصرف‌شده',
-    calculated: 'محاسبه‌شده',
-    settled: 'تسویه‌شده',
-    reversed: 'برگشت‌خورده',
     online: 'فروش آنلاین',
     representative: 'نماینده فروش',
     box_office: 'گیشه حضوری',
     online_gateway: 'درگاه آنلاین',
     cash: 'نقدی',
     pos_terminal: 'کارت‌خوان',
-    rep_credit: 'پرداخت نماینده',
+    rep_credit: 'صدور نماینده',
+    new: 'جدید',
+    in_progress: 'در حال بررسی',
+    waiting_user: 'منتظر پاسخ کاربر',
+    answered: 'پاسخ داده‌شده',
+    closed: 'بسته‌شده',
   };
   return map[status] || status;
 }
@@ -241,6 +247,7 @@ export function hasSellerSectionAccess(user: AuthUser | null | undefined, sectio
   if (!user) return false;
   if (user.role === 'super_admin') return true;
   if (user.role !== 'sales_rep' || !user.rep_id) return false;
+  if (section === 'support') return true;
   const perms = user.permissions || [];
   if (section === 'issue') {
     return perms.some((p) => ['rep_issue_ticket', 'issue_ticket', 'issue_guest_ticket', 'sell_ticket'].includes(p));
@@ -258,6 +265,6 @@ export function hasSellerSectionAccess(user: AuthUser | null | undefined, sectio
 }
 
 export function getRepAllowedSections(user: AuthUser | null | undefined): SellerPanelSection[] {
-  const sections: SellerPanelSection[] = ['issue', 'tickets', 'online_report', 'check_in'];
+  const sections: SellerPanelSection[] = ['issue', 'tickets', 'online_report', 'check_in', 'support'];
   return sections.filter((sec) => hasSellerSectionAccess(user, sec));
 }

@@ -40,6 +40,8 @@ import {
   extractRealSeatsFromHallMap,
   generateSeatsForSession,
   generateUnique8DigitTicketNumber,
+  generateUniqueDiscountCode,
+  generateUniqueSupportTicketCode,
   getEventPricingRules,
   getSystemSettingsMap,
   initDatabase,
@@ -125,57 +127,78 @@ function logSmsDispatch(eventKey: string, recipientMobile: string, vars: Record<
   `).run(gw?.id || null, recipientMobile, eventKey, body, status, providerResponse);
 }
 
-// Helper: calculate sales representative commission
-function computeRepCommission(repId: number, eventId: number, grossSaleToman: number, ticketCount: number) {
-  const rep = db.prepare('SELECT * FROM sales_representatives WHERE id = ?').get(repId) as
-    | {
-        id: number;
-        commission_type: 'percent' | 'fixed_per_ticket' | 'tiered';
-        commission_rate: number;
-        fixed_amount_toman: number;
-        tiered_rules_json: string;
-      }
-    | undefined;
-  if (!rep) return { amount: 0, rule: 'none' };
+// Helper: load discount allowed event IDs & validate scope/limits (0 max_uses = unlimited)
+function getDiscountEventIds(discountId: number, legacyEventId: number | null): number[] {
+  const rows = db.prepare(`SELECT event_id FROM discount_events WHERE discount_id = ?`).all(discountId) as { event_id: number }[];
+  const ids = rows.map((r) => Number(r.event_id)).filter((n) => Number.isFinite(n) && n > 0);
+  if (ids.length === 0 && legacyEventId) return [Number(legacyEventId)];
+  return ids;
+}
 
-  const ev = db.prepare('SELECT commission_override_percent FROM events WHERE id = ?').get(eventId) as
-    | { commission_override_percent: number | null }
-    | undefined;
-
-  if (ev?.commission_override_percent != null && ev.commission_override_percent > 0) {
-    return {
-      amount: Math.round((grossSaleToman * ev.commission_override_percent) / 100),
-      rule: `درصد اختصاصی رویداد (${ev.commission_override_percent}%)`,
-    };
+function validateDiscountRecord(
+  d: {
+    id: number;
+    code: string;
+    type: 'percent' | 'fixed';
+    value: number;
+    event_id: number | null;
+    applies_to_all_events?: number | null;
+    max_uses: number;
+    used_count: number;
+    per_customer_limit?: number | null;
+    starts_at: string | null;
+    ends_at: string | null;
+  },
+  resolvedEventId: number,
+  buyerMobile?: string
+): { valid: true } | { valid: false; error: string } {
+  const maxUses = Number(d.max_uses ?? 0);
+  if (maxUses > 0 && Number(d.used_count || 0) >= maxUses) {
+    return { valid: false, error: 'ظرفیت استفاده از این کد تخفیف به پایان رسیده است.' };
   }
 
-  if (rep.commission_type === 'fixed_per_ticket') {
-    return {
-      amount: rep.fixed_amount_toman * ticketCount,
-      rule: `مبلغ ثابت به ازای هر بلیت (${rep.fixed_amount_toman.toLocaleString()} تومان)`,
-    };
+  const eventIds = getDiscountEventIds(d.id, d.event_id);
+  const appliesAll =
+    d.applies_to_all_events !== undefined && d.applies_to_all_events !== null
+      ? Number(d.applies_to_all_events) === 1
+      : eventIds.length === 0;
+
+  if (!appliesAll) {
+    if (!resolvedEventId || !eventIds.includes(resolvedEventId)) {
+      return { valid: false, error: 'این کد تخفیف برای رویداد انتخاب‌شده معتبر نیست.' };
+    }
   }
 
-  if (rep.commission_type === 'tiered') {
-    const monthlyTotal = (
+  const nowMs = Date.now();
+  if (d.starts_at) {
+    const startMs = Date.parse(d.starts_at);
+    if (Number.isFinite(startMs) && nowMs < startMs) {
+      return { valid: false, error: 'زمان شروع استفاده از این کد تخفیف هنوز فرا نرسیده است.' };
+    }
+  }
+  if (d.ends_at) {
+    const endMs = Date.parse(d.ends_at);
+    if (Number.isFinite(endMs) && nowMs > endMs) {
+      return { valid: false, error: 'مهلت استفاده از این کد تخفیف به پایان رسیده است.' };
+    }
+  }
+
+  const perLimit = Number(d.per_customer_limit ?? 0);
+  if (perLimit > 0 && buyerMobile) {
+    const usedByBuyer = (
       db
         .prepare(
-          `SELECT COALESCE(SUM(total_toman), 0) as total FROM orders
-           WHERE rep_id = ? AND status IN ('paid', 'completed') AND created_at >= datetime('now', '-30 days')`
+          `SELECT COUNT(*) as c FROM orders
+           WHERE UPPER(discount_code) = UPPER(?) AND buyer_mobile = ? AND status IN ('pending_payment', 'paid', 'completed')`
         )
-        .get(repId) as { total: number }
-    ).total;
-    const rate = monthlyTotal >= 50000000 ? rep.commission_rate + 4 : monthlyTotal >= 20000000 ? rep.commission_rate + 2 : rep.commission_rate;
-    return {
-      amount: Math.round((grossSaleToman * rate) / 100),
-      rule: `پورسانت پلکانی (${rate}%)`,
-    };
+        .get(d.code, buyerMobile) as { c: number }
+    ).c;
+    if (usedByBuyer >= perLimit) {
+      return { valid: false, error: 'سقف استفاده مجاز شما از این کد تخفیف تکمیل شده است.' };
+    }
   }
 
-  return {
-    amount: Math.round((grossSaleToman * rep.commission_rate) / 100),
-    rule: `درصدی از فروش (${rep.commission_rate}%)`,
-  };
+  return { valid: true };
 }
 
 // =========================================================================
@@ -281,94 +304,103 @@ app.get('/api/auth/me', (req, res) => {
   res.json({ user: req.authUser || null });
 });
 
-app.post('/api/auth/register', (req, res) => {
-  const { full_name, mobile, email, password } = req.body || {};
-  if (!full_name || !mobile || !password || String(password).length < 6) {
-    res.status(400).json({ error: 'نام و نام خانوادگی، شماره موبایل و رمز عبور (حداقل ۶ کاراکتر) الزامی است.' });
-    return;
-  }
-  const cleanMobile = String(mobile).trim();
-  if (!/^09\d{9}$/.test(cleanMobile)) {
-    res.status(400).json({ error: 'فرمت شماره موبایل باید ۱۱ رقم و با ۰۹ شروع شود.' });
-    return;
-  }
-  try {
-    const hash = hashPassword(String(password));
-    const info = db
-      .prepare(`INSERT INTO users (full_name, mobile, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, 'customer', 1)`)
-      .run(String(full_name).trim(), cleanMobile, email ? String(email).trim() : null, hash);
-    const userId = Number(info.lastInsertRowid);
-    logSmsDispatch('register_welcome', cleanMobile, { customer_name: String(full_name).trim() });
-    writeAuditLog(userId, String(full_name), 'user_registered', 'user', userId, { mobile: cleanMobile }, req.ip);
-    const user = loadAuthUser(userId);
-    const token = createSessionToken(userId, 'customer');
-    res.json({ token, user });
-  } catch {
-    res.status(409).json({ error: 'کاربری با این شماره موبایل یا ایمیل قبلاً ثبت‌نام کرده است.' });
-  }
+app.post('/api/auth/logout', requireAuth, (req, res) => {
+  const u = req.authUser!;
+  writeAuditLog(u.id, u.full_name, 'user_logout', 'user', u.id, { role: u.role }, req.ip);
+  res.json({ ok: true });
 });
 
+// Customer self-registration is OTP-only via /api/auth/otp-request + /api/auth/otp-verify
+app.post('/api/auth/register', (_req, res) => {
+  res.status(403).json({ error: 'ثبت‌نام و ورود کاربران عادی صرفاً از طریق بخش «ورود کاربران» با شماره موبایل و کد یک‌بارمصرف انجام می‌شود.' });
+});
+
+// Staff / Representative / Super Admin Password Login («ورود نمایندگان»)
 app.post('/api/auth/login', (req, res) => {
   const { identifier, password } = req.body || {};
-  if (!identifier || !password) {
-    res.status(400).json({ error: 'نام کاربری یا شماره موبایل و رمز عبور را وارد کنید.' });
+  const cleanId = String(identifier || '').trim();
+  if (!cleanId || !password) {
+    res.status(400).json({ error: 'نام کاربری و رمز عبور را وارد کنید.' });
     return;
   }
-  const rateKey = `login:${req.ip}:${String(identifier).trim().toLowerCase()}`;
-  if (!checkRateLimit(rateKey, 8, 5 * 60 * 1000)) {
-    res.status(429).json({ error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. ۵ دقیقه بعد مجدداً تلاش کنید.' });
+  const rateKey = `login:${req.ip}:${cleanId.toLowerCase()}`;
+  if (!checkRateLimit(rateKey, 6, 10 * 60 * 1000)) {
+    res.status(429).json({ error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. ۱۰ دقیقه بعد مجدداً تلاش کنید.' });
     return;
   }
 
-  const cleanId = String(identifier).trim();
   const row = db
-    .prepare(`SELECT * FROM users WHERE mobile = ? OR username = ? OR email = ?`)
+    .prepare(`SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR mobile = ? OR LOWER(email) = LOWER(?)`)
     .get(cleanId, cleanId, cleanId) as
-    | { id: number; full_name: string; password_hash: string; role: string; is_active: number }
+    | { id: number; full_name: string; username: string | null; password_hash: string; role: string; is_active: number }
     | undefined;
+
+  // Strict Role Separation: Customers MUST NOT log in via Representatives/Admins portal
+  if (row && row.role === 'customer') {
+    res.status(403).json({ error: 'حساب‌های کاربری عادی امکان ورود از بخش «ورود نمایندگان» را ندارند. لطفاً از بخش «ورود کاربران» با شماره موبایل وارد شوید.' });
+    return;
+  }
 
   // Support optional env override password for Super Admin if configured
   const envAdminPass = process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim();
   const envOverrideMatch = Boolean(row && row.role === 'super_admin' && envAdminPass && String(password) === envAdminPass);
 
   if (!row || (!envOverrideMatch && !verifyPassword(String(password), row.password_hash))) {
-    res.status(401).json({ error: 'مشخصات ورود نامعتبر است.' });
+    res.status(401).json({ error: 'نام کاربری یا رمز عبور نامعتبر است.' });
     return;
   }
   if (!row.is_active) {
-    res.status(403).json({ error: 'حساب کاربری شما غیرفعال شده است.' });
+    res.status(403).json({ error: 'این حساب کاربری غیرفعال یا حذف شده است.' });
+    return;
+  }
+  if (!['super_admin', 'sales_rep', 'scanner'].includes(row.role)) {
+    res.status(403).json({ error: 'نقش کاربری شما مجوز ورود از این بخش را ندارد.' });
+    return;
+  }
+
+  const user = loadAuthUser(row.id);
+  if (!user) {
+    res.status(403).json({ error: 'حساب نمایندگی شما غیرفعال یا حذف شده است.' });
     return;
   }
 
   resetRateLimit(rateKey);
   db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(row.id);
-  const user = loadAuthUser(row.id);
-  if (!user) {
-    res.status(403).json({ error: 'دسترسی نماینده غیرفعال است.' });
-    return;
-  }
   const token = createSessionToken(row.id, row.role);
-  writeAuditLog(row.id, row.full_name, 'user_login', 'user', row.id, { role: row.role }, req.ip);
-  res.json({ token, user });
+  const redirectTo = row.role === 'super_admin' ? '/superadmin' : row.role === 'sales_rep' ? '/salers' : '/scanner';
+  writeAuditLog(row.id, row.full_name, 'staff_login', 'user', row.id, { role: row.role, username: row.username }, req.ip);
+  res.json({ token, user, redirectTo });
 });
 
+// Customer-Only Mobile OTP Request («ورود کاربران»)
 app.post('/api/auth/otp-request', (req, res) => {
   const mobile = normalizeIranMobile(String(req.body?.mobile || ''));
   if (!mobile) {
     res.status(400).json({ error: 'شماره موبایل معتبر ایران وارد کنید (مثال: 09123456789).' });
     return;
   }
-  if (!checkRateLimit(`otp:${req.ip}:${mobile}`, 8, 5 * 60 * 1000)) {
+  if (!checkRateLimit(`otp:${req.ip}:${mobile}`, 6, 5 * 60 * 1000)) {
     res.status(429).json({ error: 'درخواست کد بیش از حد مجاز است. لطفاً کمی صبر کنید.' });
     return;
   }
+
+  // Strict Role Separation: Block staff/rep/admin mobiles from customer OTP login
+  const existingStaff = db
+    .prepare(`SELECT role FROM users WHERE mobile = ? AND role != 'customer'`)
+    .get(mobile) as { role: string } | undefined;
+  if (existingStaff) {
+    res.status(403).json({
+      error: 'این شماره متعلق به حساب مدیریت یا نمایندگی است. لطفاً از بخش «ورود نمایندگان» با نام کاربری و رمز عبور وارد شوید.',
+    });
+    return;
+  }
+
   const code = String(crypto.randomInt(100000, 999999));
   const codeHash = hashPassword(code);
   db.prepare(`UPDATE otp_codes SET used = 1 WHERE mobile = ? AND used = 0`).run(mobile);
   db.prepare(`INSERT INTO otp_codes (mobile, code_hash, expires_at, attempts) VALUES (?, ?, datetime('now', '+5 minutes'), 0)`).run(mobile, codeHash);
   logSmsDispatch('otp_login', mobile, { otp_code: code });
 
-  // Check if live SMS provider key is configured; if not, indicate queued mode clearly
   const activeGw = db.prepare(`SELECT api_key_enc FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1`).get() as
     | { api_key_enc: string }
     | undefined;
@@ -379,7 +411,6 @@ app.post('/api/auth/otp-request', (req, res) => {
     mobile,
     expiresInSeconds: 300,
     liveSmsConfigured,
-    // Expose preview verification code only when no live SMS carrier API key is configured yet so user can test OTP login end-to-end
     previewOtpCode: liveSmsConfigured ? undefined : code,
     message: liveSmsConfigured
       ? 'کد تأیید ۶ رقمی از طریق سامانه پیامکی ارسال شد.'
@@ -387,6 +418,7 @@ app.post('/api/auth/otp-request', (req, res) => {
   });
 });
 
+// Customer-Only Mobile OTP Verify («ورود کاربران»)
 app.post('/api/auth/otp-verify', (req, res) => {
   const mobile = normalizeIranMobile(String(req.body?.mobile || ''));
   const code = normalizeDigitsToAscii(String(req.body?.code || '')).replace(/\s+/g, '');
@@ -401,6 +433,12 @@ app.post('/api/auth/otp-verify', (req, res) => {
   }
   if (!/^\d{6}$/.test(code)) {
     res.status(400).json({ error: 'کد تأیید باید ۶ رقم معتبر باشد.' });
+    return;
+  }
+
+  const verifyRateKey = `otp-verify:${req.ip}:${mobile}`;
+  if (!checkRateLimit(verifyRateKey, 10, 10 * 60 * 1000)) {
+    res.status(429).json({ error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً بعداً مجدداً تلاش کنید.' });
     return;
   }
 
@@ -433,6 +471,11 @@ app.post('/api/auth/otp-verify', (req, res) => {
         | { id: number; role: string; is_active: number; full_name: string; first_name?: string; last_name?: string }
         | undefined;
 
+      // Strict Role Separation: Customer OTP cannot elevate to super_admin / sales_rep / scanner
+      if (userRow && userRow.role !== 'customer') {
+        throw new Error('STAFF_NOT_ALLOWED_OTP');
+      }
+
       let accountCreated = false;
       const existingAccount = Boolean(userRow);
 
@@ -454,7 +497,6 @@ app.post('/api/auth/otp-verify', (req, res) => {
         if (!userRow.is_active) {
           throw new Error('ACCOUNT_INACTIVE');
         }
-        // SECURITY: Preserve existing user's identity! Never overwrite existing name with checkout input; only backfill blank first/last name if empty.
         if (!userRow.first_name && !userRow.last_name && firstName && lastName && (!userRow.full_name || userRow.full_name.startsWith('کاربر '))) {
           db.prepare(`UPDATE users SET first_name = ?, last_name = ?, full_name = ? WHERE id = ?`).run(
             firstName,
@@ -467,15 +509,22 @@ app.post('/api/auth/otp-verify', (req, res) => {
 
       db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(userRow.id);
       const user = loadAuthUser(userRow.id);
-      const token = createSessionToken(userRow.id, userRow.role);
-      return { token, user, accountCreated, existingAccount };
+      const token = createSessionToken(userRow.id, 'customer');
+      return { token, user, accountCreated, existingAccount, redirectTo: '/account' };
     });
 
     const out = verifyTx.immediate();
+    resetRateLimit(verifyRateKey);
     res.json(out);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'ACCOUNT_INACTIVE') {
       res.status(403).json({ error: 'حساب کاربری غیرفعال است.' });
+      return;
+    }
+    if (err instanceof Error && err.message === 'STAFF_NOT_ALLOWED_OTP') {
+      res.status(403).json({
+        error: 'این شماره متعلق به حساب مدیریت یا نمایندگی است. لطفاً از بخش «ورود نمایندگان» با نام کاربری و رمز عبور وارد شوید.',
+      });
       return;
     }
     res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در تأیید کد یک‌بارمصرف' });
@@ -502,10 +551,11 @@ app.get('/api/catalog', (req, res) => {
     SELECT e.*, c.name as category_name, c.slug as category_slug,
            (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled' AND COALESCE(s.online_sale_status, 'active') != 'disabled') as active_sessions_count,
            (SELECT COALESCE(SUM(MAX(0, s.capacity - s.sold_count - COALESCE(s.guest_count, 0))), 0) FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled' AND COALESCE(s.online_sale_status, 'active') NOT IN ('disabled', 'paused')) as remaining_capacity,
-           (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) as last_session_jalali
+           (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) as last_session_jalali,
+           (SELECT COUNT(*) FROM tickets t JOIN orders o ON o.id = t.order_id WHERE t.event_id = e.id AND t.deleted_at IS NULL AND t.status IN ('valid', 'used') AND o.channel = 'online' AND o.payment_method = 'online_gateway' AND o.status IN ('paid', 'completed') AND o.is_guest = 0) as online_tickets_sold
     FROM events e
     JOIN categories c ON c.id = e.category_id
-    WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0
+    WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0 AND c.is_active = 1
   `;
   const params: unknown[] = [];
   if (category && category !== 'all') {
@@ -525,7 +575,7 @@ app.get('/api/catalog', (req, res) => {
     const q = `%${String(search).trim()}%`;
     params.push(q, q, q, q, q);
   }
-  sql += ' ORDER BY e.is_featured DESC, e.is_bestseller DESC, e.id DESC';
+  sql += ' ORDER BY e.is_featured DESC, online_tickets_sold DESC, e.id DESC';
 
   const events = db.prepare(sql).all(...params);
   const archivePreview = db
@@ -543,10 +593,11 @@ app.get('/api/catalog', (req, res) => {
     .prepare(`SELECT COUNT(*) as c FROM events WHERE sale_status != 'draft' AND COALESCE(is_archived, 0) = 1`)
     .get() as { c: number };
   const cities = db
-    .prepare(`SELECT city, COUNT(*) as count FROM events WHERE sale_status != 'draft' AND COALESCE(is_archived, 0) = 0 GROUP BY city ORDER BY count DESC`)
+    .prepare(`SELECT e.city, COUNT(*) as count FROM events e JOIN categories c ON c.id = e.category_id WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0 AND c.is_active = 1 GROUP BY e.city ORDER BY count DESC`)
     .all();
   const organizers: { organizer: string; event_count: number }[] = [];
   const cmsPages = db.prepare(`SELECT slug, title, page_type, current_version FROM cms_pages WHERE is_published = 1`).all();
+  const sysCfg = getSystemSettingsMap();
 
   res.json({
     categories,
@@ -556,6 +607,12 @@ app.get('/api/catalog', (req, res) => {
     cities,
     organizers,
     cmsPages,
+    showcaseTabs: {
+      all: sysCfg.showcase_tab_all !== '0',
+      featured: sysCfg.showcase_tab_featured !== '0',
+      popular: sysCfg.showcase_tab_popular !== '0',
+      special: sysCfg.showcase_tab_special !== '0',
+    },
   });
 });
 
@@ -864,8 +921,10 @@ app.post('/api/discounts/validate', (req, res) => {
         type: 'percent' | 'fixed';
         value: number;
         event_id: number | null;
+        applies_to_all_events: number | null;
         max_uses: number;
         used_count: number;
+        per_customer_limit: number | null;
         starts_at: string | null;
         ends_at: string | null;
       }
@@ -873,10 +932,6 @@ app.post('/api/discounts/validate', (req, res) => {
 
   if (!d) {
     res.status(404).json({ error: 'کد تخفیف معتبر نیست.' });
-    return;
-  }
-  if (d.used_count >= d.max_uses) {
-    res.status(400).json({ error: 'ظرفیت استفاده از این کد تخفیف به پایان رسیده است.' });
     return;
   }
 
@@ -903,13 +958,9 @@ app.post('/api/discounts/validate', (req, res) => {
     }
   }
 
-  if (d.event_id && resolvedEventId && d.event_id !== resolvedEventId) {
-    res.status(400).json({ error: 'این کد تخفیف برای رویداد انتخاب‌شده معتبر نیست.' });
-    return;
-  }
-  const nowIso = new Date().toISOString();
-  if ((d.starts_at && nowIso < d.starts_at) || (d.ends_at && nowIso > d.ends_at)) {
-    res.status(400).json({ error: 'بازه زمانی استفاده از این کد تخفیف به پایان رسیده یا هنوز شروع نشده است.' });
+  const check = validateDiscountRecord(d, resolvedEventId, req.authUser?.mobile || normalizeIranMobile(String(req.body?.buyerMobile || '')));
+  if (!check.valid) {
+    res.status(400).json({ error: check.error });
     return;
   }
 
@@ -1087,26 +1138,24 @@ app.post('/api/orders', (req, res) => {
         const disc = db.prepare(`SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1`).get(cleanCode) as
           | {
               id: number;
+              code: string;
               type: 'percent' | 'fixed';
               value: number;
               event_id: number | null;
+              applies_to_all_events: number | null;
               max_uses: number;
               used_count: number;
+              per_customer_limit: number | null;
               rep_id: number | null;
               starts_at: string | null;
               ends_at: string | null;
             }
           | undefined;
         if (!disc) throw new Error('کد تخفیف واردشده نامعتبر است.');
-        if (disc.used_count >= disc.max_uses) throw new Error('ظرفیت کد تخفیف تکمیل شده است.');
-        if (disc.event_id && disc.event_id !== event.id) throw new Error('کد تخفیف برای این رویداد معتبر نیست.');
-        const nowIso = new Date().toISOString();
-        if ((disc.starts_at && nowIso < disc.starts_at) || (disc.ends_at && nowIso > disc.ends_at)) {
-          throw new Error('بازه زمانی استفاده از این کد تخفیف معتبر نیست یا منقضی شده است.');
-        }
+        const check = validateDiscountRecord(disc, event.id, cleanMobile);
+        if (!check.valid) throw new Error(check.error);
         discountToman = disc.type === 'percent' ? Math.round((subtotal * disc.value) / 100) : Math.min(subtotal, disc.value);
         db.prepare(`UPDATE discounts SET used_count = used_count + 1 WHERE id = ?`).run(disc.id);
-        if (!repId && disc.rep_id) repId = disc.rep_id;
       }
 
       const totalToman = Math.max(0, subtotal - discountToman);
@@ -1119,6 +1168,14 @@ app.post('/api/orders', (req, res) => {
       if (finalChannel !== 'online') {
         const matchedCustomer = db.prepare(`SELECT id FROM users WHERE mobile = ?`).get(cleanMobile) as { id: number } | undefined;
         ownerUserId = matchedCustomer?.id || req.authUser?.id || null;
+      }
+
+      let repUsernameSnapshot = '';
+      if (repId) {
+        const repInfo = db
+          .prepare(`SELECT COALESCE(NULLIF(u.username, ''), sr.original_username, sr.rep_code) as uname FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = ?`)
+          .get(repId) as { uname?: string } | undefined;
+        repUsernameSnapshot = repInfo?.uname || req.authUser?.username || '';
       }
 
       let resolvedGatewayId = gatewayId ? Number(gatewayId) : null;
@@ -1144,17 +1201,18 @@ app.post('/api/orders', (req, res) => {
       const ordInfo = db
         .prepare(
           `INSERT INTO orders (
-            order_number, idempotency_key, user_id, rep_id, event_id, session_id,
+            order_number, idempotency_key, user_id, rep_id, rep_username_snapshot, event_id, session_id,
             buyer_name, buyer_first_name, buyer_last_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id,
             subtotal_toman, discount_code, discount_toman, site_fee_toman, site_fee_percent, total_toman, ticket_count,
             terms_version_id, terms_version_number, payment_authority, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
         )
         .run(
           orderNumber,
           idempotencyKey ? String(idempotencyKey) : null,
           ownerUserId,
           repId,
+          repUsernameSnapshot,
           event.id,
           session.id,
           cleanFullName,
@@ -1494,18 +1552,10 @@ function finalizeOrderSettlementTx(
   }
 
   if (order.rep_id) {
-    const comm = computeRepCommission(order.rep_id, order.event_id, order.total_toman, items.length);
-    db.prepare(`INSERT INTO commissions (rep_id, order_id, gross_sale_toman, commission_toman, calculation_rule, status) VALUES (?, ?, ?, ?, ?, 'calculated')`).run(
-      order.rep_id,
-      orderId,
-      order.total_toman,
-      comm.amount,
-      comm.rule
-    );
     const repUser = db
       .prepare(`SELECT u.mobile FROM sales_representatives sr JOIN users u ON u.id = sr.user_id WHERE sr.id = ?`)
       .get(order.rep_id) as { mobile: string } | undefined;
-    if (repUser) {
+    if (repUser && /^09\d{9}$/.test(String(repUser.mobile || ''))) {
       logSmsDispatch('rep_notification', repUser.mobile, { order_number: order.order_number });
     }
   }
@@ -2436,8 +2486,15 @@ app.get('/api/customer/dashboard', requireAuth, async (req, res) => {
     )
     .all(uid);
 
-  const support = db.prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC`).all(uid);
-  const discounts = db.prepare(`SELECT code, type, value, ends_at FROM discounts WHERE is_active = 1 AND used_count < max_uses`).all();
+  const support = db.prepare(`SELECT * FROM support_tickets WHERE user_id = ? ORDER BY COALESCE(last_message_at, created_at) DESC`).all(uid);
+  const discounts = db
+    .prepare(
+      `SELECT code, type, value, max_uses, used_count, ends_at
+       FROM discounts
+       WHERE is_active = 1 AND (max_uses = 0 OR used_count < max_uses)
+         AND (ends_at IS NULL OR ends_at = '' OR ends_at >= datetime('now'))`
+    )
+    .all();
 
   res.json({ orders, tickets, favorites, support, discounts });
 });
@@ -2475,17 +2532,41 @@ app.put('/api/customer/profile', requireAuth, (req, res) => {
 });
 
 app.post('/api/customer/support', requireAuth, (req, res) => {
-  const { subject, message } = req.body || {};
-  if (!subject || !message) {
+  const { subject, message, category, topic } = req.body || {};
+  const cleanSubject = String(subject || '').trim();
+  const cleanMessage = String(message || '').trim();
+  if (!cleanSubject || !cleanMessage) {
     res.status(400).json({ error: 'موضوع و متن درخواست الزامی است.' });
     return;
   }
-  db.prepare(`INSERT INTO support_tickets (user_id, subject, message) VALUES (?, ?, ?)`).run(
-    req.authUser!.id,
-    String(subject).trim(),
-    String(message).trim()
-  );
-  res.json({ ok: true });
+  const u = req.authUser!;
+  const ticketCode = generateUniqueSupportTicketCode();
+  const senderRole = u.role === 'sales_rep' ? 'sales_rep' : u.role === 'super_admin' ? 'super_admin' : 'customer';
+  const cleanCategory = String(category || 'general').trim() || 'general';
+  const cleanTopic = String(topic || '').trim();
+
+  const createdId = db.transaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO support_tickets (
+          ticket_code, user_id, sender_role, rep_id, category, topic, subject, message,
+          status, unread_by_admin, unread_by_user, last_message_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', 1, 0, datetime('now'), datetime('now'))`
+      )
+      .run(ticketCode, u.id, senderRole, u.rep_id || null, cleanCategory, cleanTopic, cleanSubject, cleanMessage);
+    const tid = Number(info.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO support_messages (ticket_id, sender_user_id, sender_role, sender_name, body)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(tid, u.id, senderRole, u.full_name || u.username || 'کاربر', cleanMessage);
+    db.prepare(
+      `INSERT INTO support_status_history (ticket_id, old_status, new_status, changed_by_user_id, changed_by_name, note)
+       VALUES (?, '', 'new', ?, ?, 'ثبت تیکت جدید')`
+    ).run(tid, u.id, u.full_name || u.username || 'کاربر');
+    return tid;
+  })();
+
+  res.json({ ok: true, id: createdId, ticket_code: ticketCode });
 });
 
 // =========================================================================
@@ -2604,16 +2685,12 @@ app.get('/api/admin/dashboard', requireSuperAdmin, (_req, res) => {
     )
     .get() as Record<string, number>;
 
-  const totalCommissions = (
-    db.prepare(`SELECT COALESCE(SUM(CASE WHEN status != 'reversed' THEN commission_toman ELSE 0 END), 0) as c FROM commissions`).get() as { c: number }
-  ).c;
-
   const counts = {
-    users: (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c,
-    reps: (db.prepare(`SELECT COUNT(*) as c FROM sales_representatives WHERE is_active = 1`).get() as { c: number }).c,
+    users: (db.prepare(`SELECT COUNT(*) as c FROM users WHERE is_active = 1`).get() as { c: number }).c,
+    reps: (db.prepare(`SELECT COUNT(*) as c FROM sales_representatives WHERE is_active = 1 AND deleted_at IS NULL`).get() as { c: number }).c,
     active_events: (db.prepare(`SELECT COUNT(*) as c FROM events WHERE sale_status = 'on_sale'`).get() as { c: number }).c,
-    net_revenue: Math.max(0, (kpis.total_sales || 0) - totalCommissions),
-    total_commissions: totalCommissions,
+    net_revenue: Number(kpis.total_sales || 0),
+    unread_support_tickets: (db.prepare(`SELECT COUNT(*) as c FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'`).get() as { c: number }).c,
   };
 
   const salesByChannel = db
@@ -2802,7 +2879,7 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
       b.contact_info || venueSnap.venue_phone || '021-88901234',
       Number(b.total_capacity || 60),
       Number(b.base_price_toman || 350000),
-      b.commission_override_percent ? Number(b.commission_override_percent) : null,
+      null,
       b.has_seat_map ? 1 : 0,
       b.sale_status || 'on_sale',
       b.is_featured ? 1 : 0,
@@ -2983,13 +3060,41 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
 
 app.post('/api/admin/categories', requireSuperAdmin, (req, res) => {
   const { name, slug } = req.body || {};
-  if (!name) {
+  if (!name || !String(name).trim()) {
     res.status(400).json({ error: 'نام دسته‌بندی الزامی است.' });
     return;
   }
-  const cleanSlug = (slug || `cat-${Date.now()}`).toLowerCase().replace(/[^a-z0-9-]/g, '-');
-  db.prepare(`INSERT INTO categories (name, slug, sort_order) VALUES (?, ?, 99)`).run(String(name).trim(), cleanSlug);
-  res.json({ ok: true });
+  const cleanSlug = String(slug || `cat-${Date.now()}`).toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const info = db.prepare(`INSERT INTO categories (name, slug, sort_order, is_active) VALUES (?, ?, 99, 1)`).run(String(name).trim(), cleanSlug);
+  const created = db.prepare('SELECT * FROM categories WHERE id = ?').get(Number(info.lastInsertRowid));
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'category_created', 'category', Number(info.lastInsertRowid), { name: String(name).trim(), slug: cleanSlug }, req.ip);
+  res.json({ ok: true, category: created });
+});
+
+app.put('/api/admin/categories/:id', requireSuperAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(id) as Record<string, any> | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'دسته‌بندی یافت نشد.' });
+    return;
+  }
+  const b = req.body || {};
+  const nextName = b.name !== undefined ? String(b.name).trim() : existing.name;
+  if (!nextName) {
+    res.status(400).json({ error: 'نام دسته‌بندی نمی‌تواند خالی باشد.' });
+    return;
+  }
+  const nextActive = b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active;
+  const nextSort = b.sort_order !== undefined ? Number(b.sort_order) : existing.sort_order;
+  db.prepare(`UPDATE categories SET name = ?, is_active = ?, sort_order = ? WHERE id = ?`).run(
+    nextName,
+    nextActive,
+    Number.isFinite(nextSort) ? nextSort : existing.sort_order,
+    id
+  );
+  const updated = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'category_updated', 'category', id, { name: nextName, is_active: nextActive }, req.ip);
+  res.json({ ok: true, category: updated });
 });
 
 // Orders Management, Cancellation & Refund (with automatic commission reversal & seat release)
@@ -3058,9 +3163,6 @@ app.post('/api/admin/orders/:id/refund', requireSuperAdmin, (req, res) => {
           order.session_id
         );
       }
-
-      // Automatically reverse commission
-      db.prepare(`UPDATE commissions SET status = 'reversed' WHERE order_id = ?`).run(orderId);
 
       logSmsDispatch('order_refunded', order.buyer_mobile, { order_number: order.order_number });
       writeAuditLog(req.authUser!.id, req.authUser!.full_name, `order_${actionType}`, 'order', orderId, { note }, req.ip);

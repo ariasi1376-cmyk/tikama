@@ -30,6 +30,7 @@ const FONT_OPTIONS = [
 const DEFAULT_INTRO: HomepageIntroSettings = {
   id: 1,
   is_active: 1,
+  use_adaptive_theme: 1,
   title: 'تیکاما؛ بلیت تجربه‌های تازه',
   description: 'مرجع خرید آنلاین بلیت تئاتر، کنسرت، سینما و رویدادهای فرهنگی سراسر ایران با انتخاب آنلاین صندلی.',
   title_color: '#0f172a',
@@ -55,8 +56,15 @@ const DEFAULT_INTRO: HomepageIntroSettings = {
 
 export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps> = ({ onChanged }) => {
   const [settings, setSettings] = useState<HomepageIntroSettings>(DEFAULT_INTRO);
+  const [showcaseTabs, setShowcaseTabs] = useState({
+    showcase_tab_all: '1',
+    showcase_tab_featured: '1',
+    showcase_tab_popular: '1',
+    showcase_tab_special: '1',
+  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [savingTabs, setSavingTabs] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [previewMode, setPreviewMode] = useState<'desktop' | 'mobile'>('desktop');
   const [feedback, setFeedback] = useState('');
@@ -64,9 +72,19 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
 
   useEffect(() => {
     setLoading(true);
-    apiRequest<{ intro: HomepageIntroSettings }>('/api/admin/homepage-intro')
-      .then((res) => {
-        if (res.intro) setSettings({ ...DEFAULT_INTRO, ...res.intro });
+    Promise.all([
+      apiRequest<{ intro: HomepageIntroSettings }>('/api/admin/homepage-intro'),
+      apiRequest<{ settings: Record<string, string> }>('/api/admin/settings'),
+    ])
+      .then(([introRes, sysRes]) => {
+        if (introRes.intro) setSettings({ ...DEFAULT_INTRO, ...introRes.intro });
+        const s = sysRes.settings || {};
+        setShowcaseTabs({
+          showcase_tab_all: s.showcase_tab_all === '0' ? '0' : '1',
+          showcase_tab_featured: s.showcase_tab_featured === '0' ? '0' : '1',
+          showcase_tab_popular: s.showcase_tab_popular === '0' ? '0' : '1',
+          showcase_tab_special: s.showcase_tab_special === '0' ? '0' : '1',
+        });
       })
       .catch((err: any) => setError(err.message || 'خطا در دریافت تنظیمات بخش معرفی'))
       .finally(() => setLoading(false));
@@ -94,6 +112,47 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
       setError(err.message || 'خطا در آپلود تصویر پس‌زمینه');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleClearIntroText = async () => {
+    setSaving(true);
+    setError('');
+    setFeedback('');
+    try {
+      const next = { ...settings, title: '', description: '' };
+      const res = await apiRequest<{ intro: HomepageIntroSettings }>('/api/admin/homepage-intro', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      });
+      if (res.intro) setSettings({ ...DEFAULT_INTRO, ...res.intro });
+      setFeedback('متن و عنوان معرفی صفحه اصلی با موفقیت حذف شد و فضای اضافی آن از صفحه اصلی برداشته شد.');
+      onChanged?.();
+    } catch (err: any) {
+      setError(err.message || 'خطا در حذف متن معرفی');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleShowcaseTab = async (key: keyof typeof showcaseTabs) => {
+    const nextVal = showcaseTabs[key] === '1' ? '0' : '1';
+    const nextTabs = { ...showcaseTabs, [key]: nextVal };
+    setShowcaseTabs(nextTabs);
+    setSavingTabs(true);
+    setError('');
+    setFeedback('');
+    try {
+      await apiRequest('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ [key]: nextVal }),
+      });
+      setFeedback('تنظیمات نمایش تب‌های صفحه اصلی با موفقیت ذخیره شد.');
+      onChanged?.();
+    } catch (err: any) {
+      setError(err.message || 'خطا در ذخیره تنظیمات تب‌ها');
+    } finally {
+      setSavingTabs(false);
     }
   };
 
@@ -161,6 +220,16 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
           </button>
 
           <button
+            type="button"
+            disabled={saving}
+            onClick={handleClearIntroText}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-300 font-extrabold hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4" />
+            <span>حذف کامل متن معرفی</span>
+          </button>
+
+          <button
             type="submit"
             disabled={saving}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold disabled:opacity-50 cursor-pointer"
@@ -168,6 +237,50 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
             <Save className="w-4 h-4" />
             <span>{saving ? 'در حال ذخیره...' : 'ذخیره و انتشار تغییرات'}</span>
           </button>
+        </div>
+      </div>
+
+      {/* Independent Showcase Tabs Manager */}
+      <div className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-black text-sm text-slate-900 dark:text-white">
+              مدیریت مستقل تب‌های فهرست اجراها در صفحه اصلی
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              هر تب را می‌توانید بدون حذف داده‌ها به‌صورت مستقل فعال یا غیرفعال کنید؛ تب غیرفعال بدون ایجاد فضای خالی از صفحه اصلی مخفی می‌شود.
+            </p>
+          </div>
+          {savingTabs && <span className="text-[11px] text-[#3B6BFF] font-bold">در حال ذخیره...</span>}
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {(
+            [
+              { key: 'showcase_tab_all', label: 'همه اجراها' },
+              { key: 'showcase_tab_featured', label: 'برگزیده‌ها' },
+              { key: 'showcase_tab_popular', label: 'پرمخاطب' },
+              { key: 'showcase_tab_special', label: 'پیشنهاد ویژه' },
+            ] as const
+          ).map((t) => {
+            const active = showcaseTabs[t.key] === '1';
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => handleToggleShowcaseTab(t.key)}
+                className={`p-3 rounded-xl border flex items-center justify-between gap-2 font-bold transition cursor-pointer ${
+                  active
+                    ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-500'
+                }`}
+              >
+                <span>{t.label}</span>
+                <span className="text-[10px] px-2 py-0.5 rounded bg-white/70 dark:bg-black/30">
+                  {active ? 'فعال' : 'مخفی'}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -225,9 +338,11 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
             </div>
           ) : (
             <div
-              className="rounded-2xl overflow-hidden border border-slate-200/80 shadow-xs relative"
+              className={`rounded-2xl overflow-hidden border border-slate-200/80 dark:border-white/10 shadow-xs relative ${
+                settings.use_adaptive_theme !== 0 ? 'bg-white dark:bg-[#0D1017]' : ''
+              }`}
               style={{
-                backgroundColor: settings.bg_color || '#ffffff',
+                backgroundColor: settings.use_adaptive_theme === 0 ? settings.bg_color || '#ffffff' : undefined,
                 backgroundImage: settings.bg_image_url ? `url(${settings.bg_image_url})` : undefined,
                 backgroundSize: 'cover',
                 backgroundPosition: 'center',
@@ -238,27 +353,34 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
               }}
             >
               <div className={`px-6 sm:px-10 flex flex-col justify-center gap-4 ${alignClass}`}>
-                <h1
-                  style={{
-                    color: settings.title_color,
-                    fontSize: `${previewMode === 'mobile' ? Math.max(20, Math.round(settings.title_size * 0.72)) : settings.title_size}px`,
-                    lineHeight: 1.3,
-                  }}
-                  className="font-black max-w-3xl"
-                >
-                  {settings.title || 'عنوان بخش معرفی'}
-                </h1>
-                {settings.description && (
+                {settings.title?.trim() ? (
+                  <h1
+                    style={{
+                      color: settings.use_adaptive_theme === 0 ? settings.title_color : undefined,
+                      fontSize: `${previewMode === 'mobile' ? Math.max(20, Math.round(settings.title_size * 0.72)) : settings.title_size}px`,
+                      lineHeight: 1.3,
+                    }}
+                    className="font-black max-w-3xl text-[#0E1320] dark:text-[#F4F6FA]"
+                  >
+                    {settings.title}
+                  </h1>
+                ) : null}
+                {settings.description?.trim() && (
                   <p
                     style={{
-                      color: settings.text_color,
+                      color: settings.use_adaptive_theme === 0 ? settings.text_color : undefined,
                       fontSize: `${settings.text_size}px`,
                       lineHeight: 1.8,
                     }}
-                    className="max-w-2xl"
+                    className="max-w-2xl text-[#5A6478] dark:text-[#8F99AD]"
                   >
                     {settings.description}
                   </p>
+                )}
+                {!settings.title?.trim() && !settings.description?.trim() && (
+                  <div className="text-[11px] text-slate-400">
+                    متن معرفی خالی است (بلوک متن در صفحه اصلی نمایش داده نمی‌شود).
+                  </div>
                 )}
                 {Boolean(settings.search_enabled) && (
                   <div
@@ -399,7 +521,7 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
                 max={56}
                 value={settings.title_size}
                 onChange={(e) => updateField('title_size', Number(e.target.value))}
-                className="w-full accent-rose-600"
+                className="w-full accent-[#3B6BFF]"
               />
             </div>
             <div>
@@ -412,17 +534,29 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
                 max={24}
                 value={settings.text_size}
                 onChange={(e) => updateField('text_size', Number(e.target.value))}
-                className="w-full accent-rose-600"
+                className="w-full accent-[#3B6BFF]"
               />
             </div>
           </div>
+
+          <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.use_adaptive_theme !== 0}
+              onChange={(e) => updateField('use_adaptive_theme', e.target.checked ? 1 : 0)}
+            />
+            <div>
+              <div className="font-bold text-slate-800 dark:text-white">تطبیق خودکار رنگ‌ها با حالت روشن و تاریک (توصیه‌شده)</div>
+              <div className="text-[11px] text-slate-500">در صورت فعال بودن، رنگ متن و پس‌زمینه به‌صورت خودکار در Dark Mode و Light Mode با کنتراست استاندارد نمایش داده می‌شود.</div>
+            </div>
+          </label>
         </div>
 
         {/* 2. Background, Dimensions & Search Bar */}
         <div className="space-y-6">
           <div className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
             <h3 className="font-black text-sm text-slate-900 dark:text-white border-b border-slate-100 dark:border-white/10 pb-2.5 flex items-center gap-2">
-              <ImageIcon className="w-4 h-4 text-rose-500" />
+              <ImageIcon className="w-4 h-4 text-[#3B6BFF]" />
               ۲. پس‌زمینه و ابعاد بخش
             </h3>
 
@@ -454,7 +588,7 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
                   max={120}
                   value={settings.padding_y}
                   onChange={(e) => updateField('padding_y', Number(e.target.value))}
-                  className="w-full accent-rose-600 mt-2"
+                  className="w-full accent-[#3B6BFF] mt-2"
                 />
               </div>
             </div>
@@ -511,7 +645,7 @@ export const AdminHomepageIntroManager: React.FC<AdminHomepageIntroManagerProps>
           <div className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-white/10 pb-2.5">
               <h3 className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-2">
-                <Search className="w-4 h-4 text-rose-500" />
+                <Search className="w-4 h-4 text-[#3B6BFF]" />
                 ۳. تنظیمات نوار جست‌وجو
               </h3>
               <label className="inline-flex items-center gap-2 font-bold cursor-pointer">

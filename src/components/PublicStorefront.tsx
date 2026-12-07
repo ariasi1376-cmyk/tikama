@@ -68,6 +68,12 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
   const [introSettings, setIntroSettings] = useState<HomepageIntroSettings | null>(null);
   const [introLoaded, setIntroLoaded] = useState(false);
+  const [showcaseTabs, setShowcaseTabs] = useState<{ all: boolean; featured: boolean; popular: boolean; special: boolean }>({
+    all: true,
+    featured: true,
+    popular: true,
+    special: true,
+  });
 
   // Real DB Live Search state
   const [liveResults, setLiveResults] = useState<EventItem[] | null>(null);
@@ -83,6 +89,11 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       .then((res) => setIntroSettings(res.intro || null))
       .catch(() => {})
       .finally(() => setIntroLoaded(true));
+    apiRequest<{ showcaseTabs?: { all: boolean; featured: boolean; popular: boolean; special: boolean } }>('/api/settings/public')
+      .then((res) => {
+        if (res.showcaseTabs) setShowcaseTabs(res.showcaseTabs);
+      })
+      .catch(() => {});
   }, [bestsellersRefreshKey]);
 
   // Close search dropdown on outside click
@@ -132,20 +143,46 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     };
   }, [searchQuery, selectedCategory, selectedCity]);
 
+  const enabledShowcaseTabs = useMemo(() => {
+    const allTabs: { id: 'all' | 'featured' | 'bestseller' | 'special'; label: string; enabled: boolean }[] = [
+      { id: 'all', label: 'همه اجراها', enabled: showcaseTabs.all },
+      { id: 'featured', label: 'برگزیده‌ها', enabled: showcaseTabs.featured },
+      { id: 'bestseller', label: 'پرمخاطب', enabled: showcaseTabs.popular },
+      { id: 'special', label: 'پیشنهاد ویژه', enabled: showcaseTabs.special },
+    ];
+    return allTabs.filter((t) => t.enabled);
+  }, [showcaseTabs]);
+
+  useEffect(() => {
+    if (enabledShowcaseTabs.length === 0) {
+      if (sortFilter !== 'all') setSortFilter('all');
+      return;
+    }
+    if (!enabledShowcaseTabs.some((t) => t.id === sortFilter)) {
+      setSortFilter(enabledShowcaseTabs[0].id);
+    }
+  }, [enabledShowcaseTabs, sortFilter]);
+
   const isSectionActive = (key: string) => {
     const found = sections.find((s) => s.section_key === key);
     return found ? Boolean(found.is_active) : true;
   };
 
-  const showIntroSection = isSectionActive('hero') && (!introLoaded || (introSettings ? Boolean(introSettings.is_active) : true));
-  const showIntroSearch = showIntroSection && (introSettings ? Boolean(introSettings.search_enabled) : true);
+  const hasIntroTitle = Boolean(introSettings?.title?.trim());
+  const hasIntroDesc = Boolean(introSettings?.description?.trim());
+  const hasIntroText = introLoaded ? hasIntroTitle || hasIntroDesc : true;
+  const introActive = isSectionActive('hero') && (!introLoaded || (introSettings ? Boolean(introSettings.is_active) : true));
+  const showIntroSearch = introActive && (introSettings ? Boolean(introSettings.search_enabled) : true);
+  // Completely omit the intro section (zero empty space) if disabled OR both text & search are empty/disabled
+  const showIntroSection = introActive && (hasIntroText || showIntroSearch);
+  const useAdaptiveIntroTheme = introSettings ? introSettings.use_adaptive_theme !== 0 : true;
 
   const filteredEvents = useMemo(() => {
     const source = searchQuery.trim() && liveResults !== null ? liveResults : events;
-    return source.filter((ev) => {
+    const matched = source.filter((ev) => {
       if (selectedCategory !== 'all' && ev.category_slug !== selectedCategory) return false;
       if (selectedCity !== 'all' && ev.city !== selectedCity) return false;
-      if (sortFilter === 'bestseller' && !ev.is_bestseller) return false;
+      if (sortFilter === 'bestseller' && Number(ev.online_tickets_sold || 0) <= 0 && !ev.is_bestseller) return false;
       if (sortFilter === 'featured' && !ev.is_featured) return false;
       if (sortFilter === 'special' && !ev.is_special_offer) return false;
       if (searchQuery.trim() && liveResults === null) {
@@ -155,6 +192,10 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       }
       return true;
     });
+    if (sortFilter === 'bestseller') {
+      return [...matched].sort((a, b) => Number(b.online_tickets_sold || 0) - Number(a.online_tickets_sold || 0));
+    }
+    return matched;
   }, [events, liveResults, selectedCategory, selectedCity, sortFilter, searchQuery]);
 
   async function handleNewsletter(e: React.FormEvent) {
@@ -305,59 +346,67 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       {/* 1. Dynamic Hero Banner Slider (real DB banners only) */}
       <HeroBannerSlider onOpenEventSlug={onOpenEventSlug} refreshKey={bestsellersRefreshKey} />
 
-      {/* 2. Minimal Editorial Intro & Real Live Search Bar */}
+      {/* 2. Minimal Editorial Intro & Real Live Search Bar (Adaptive Dark/Light, zero gap when empty) */}
       {showIntroSection && (
         <section
-          className="border-b border-slate-200/80 dark:border-white/[0.08] transition-all"
+          className={`border-b border-slate-200/80 dark:border-white/[0.08] transition-all ${
+            useAdaptiveIntroTheme ? 'bg-white dark:bg-[#0D1017]' : ''
+          }`}
           style={{
-            backgroundColor: introSettings?.bg_color || undefined,
+            backgroundColor: !useAdaptiveIntroTheme ? introSettings?.bg_color || undefined : undefined,
             backgroundImage: introSettings?.bg_image_url ? `url(${introSettings.bg_image_url})` : undefined,
             backgroundSize: 'cover',
             backgroundPosition: 'center',
-            paddingTop: `${introSettings?.padding_y ?? 40}px`,
-            paddingBottom: `${introSettings?.padding_y ?? 40}px`,
-            minHeight: introSettings && introSettings.min_height > 0 ? `${introSettings.min_height}px` : undefined,
+            paddingTop: `${hasIntroText ? (introSettings?.padding_y ?? 36) : 20}px`,
+            paddingBottom: `${hasIntroText ? (introSettings?.padding_y ?? 36) : 20}px`,
+            minHeight: hasIntroText && introSettings && introSettings.min_height > 0 ? `${introSettings.min_height}px` : undefined,
             fontFamily: introSettings?.font_family || 'Vazirmatn, sans-serif',
           }}
         >
           <div
             className={`mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 flex flex-col gap-5 ${
-              introSettings?.text_align === 'center'
-                ? 'items-center text-center'
-                : introSettings?.text_align === 'left'
-                  ? 'items-end text-left'
-                  : 'lg:flex-row lg:items-center justify-between text-right'
+              !hasIntroText
+                ? 'items-center'
+                : introSettings?.text_align === 'center'
+                  ? 'items-center text-center'
+                  : introSettings?.text_align === 'left'
+                    ? 'items-end text-left'
+                    : 'lg:flex-row lg:items-center justify-between text-right'
             }`}
           >
-            <div className="space-y-2 max-w-2xl">
-              <h1
-                className="font-extrabold tracking-tight leading-tight text-[#0E1320] dark:text-[#F4F6FA] text-balance"
-                style={{
-                  color: introSettings?.title_color || undefined,
-                  fontSize: `clamp(22px, 3vw, ${introSettings?.title_size || 34}px)`,
-                }}
-              >
-                {introSettings?.title || brand.slogan || 'تیکاما؛ بلیت تجربه‌های تازه'}
-              </h1>
-              {introSettings?.description && (
-                <p
-                  className="leading-relaxed text-[#5A6478] dark:text-[#8F99AD]"
-                  style={{
-                    color: introSettings.text_color || undefined,
-                    fontSize: `${introSettings.text_size || 15}px`,
-                  }}
-                >
-                  {introSettings.description}
-                </p>
-              )}
-            </div>
+            {hasIntroText && (
+              <div className="space-y-2 max-w-2xl">
+                {hasIntroTitle && (
+                  <h1
+                    className="font-extrabold tracking-tight leading-tight text-[#0E1320] dark:text-[#F4F6FA] text-balance"
+                    style={{
+                      color: !useAdaptiveIntroTheme ? introSettings?.title_color || undefined : undefined,
+                      fontSize: `clamp(22px, 3vw, ${introSettings?.title_size || 34}px)`,
+                    }}
+                  >
+                    {introSettings?.title}
+                  </h1>
+                )}
+                {hasIntroDesc && (
+                  <p
+                    className="leading-relaxed text-[#5A6478] dark:text-[#A3ADBF]"
+                    style={{
+                      color: !useAdaptiveIntroTheme ? introSettings?.text_color || undefined : undefined,
+                      fontSize: `${introSettings?.text_size || 15}px`,
+                    }}
+                  >
+                    {introSettings?.description}
+                  </p>
+                )}
+              </div>
+            )}
 
             {showIntroSearch &&
               renderSearchBar(
                 introSettings
                   ? {
-                      bg: introSettings.search_bg_color || undefined,
-                      text: introSettings.search_text_color || undefined,
+                      bg: !useAdaptiveIntroTheme ? introSettings.search_bg_color || undefined : undefined,
+                      text: !useAdaptiveIntroTheme ? introSettings.search_text_color || undefined : undefined,
                       fontSize: introSettings.search_font_size || 14,
                       radius: introSettings.search_radius ?? 14,
                       placeholder: introSettings.search_placeholder || undefined,
@@ -383,27 +432,24 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-[#121620] border border-slate-200/80 dark:border-white/[0.08] overflow-x-auto no-scrollbar">
-            {[
-              { id: 'all', label: 'همه اجراها' },
-              { id: 'featured', label: 'برگزیده‌ها' },
-              { id: 'bestseller', label: 'پرمخاطب' },
-              { id: 'special', label: 'پیشنهاد ویژه' },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSortFilter(tab.id as any)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
-                  sortFilter === tab.id
-                    ? 'bg-white dark:bg-[#1C2233] text-[#0E1320] dark:text-[#F4F6FA] shadow-xs'
-                    : 'text-[#5A6478] dark:text-[#8F99AD] hover:text-[#0E1320] dark:hover:text-white'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+          {enabledShowcaseTabs.length > 0 && (
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-[#121620] border border-slate-200/80 dark:border-white/[0.08] overflow-x-auto no-scrollbar">
+              {enabledShowcaseTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setSortFilter(tab.id)}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                    sortFilter === tab.id
+                      ? 'bg-white dark:bg-[#1C2233] text-[#0E1320] dark:text-[#F4F6FA] shadow-xs'
+                      : 'text-[#5A6478] dark:text-[#8F99AD] hover:text-[#0E1320] dark:hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Category & City Minimal Filter Bar */}
@@ -545,22 +591,27 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         )}
       </section>
 
-      {/* 4. Online Bestsellers (Optional Admin-Configured Section) */}
+      {/* 4. Online Bestsellers («بیشترین استقبال» — Modern Vertical Ranked List, Max 10 Events, Real Paid Online Tickets Only) */}
       {bestsellers?.enabled && bestsellers.items.length > 0 && (
         <section className="border-t border-slate-200/80 dark:border-white/[0.08] bg-slate-100/60 dark:bg-[#0D1017]">
           <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-12 space-y-6">
-            <div className="space-y-1">
-              <h2 className="text-xl sm:text-2xl font-extrabold text-[#0E1320] dark:text-[#F4F6FA] flex items-center gap-2">
-                <Flame className="w-5 h-5 text-[#E6A23C]" />
-                <span>{bestsellers.title || 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)'}</span>
-              </h2>
-              <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
-                بر اساس بلیت‌های واقعی فروخته‌شده از طریق درگاه پرداخت اینترنتی
-              </p>
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-xl sm:text-2xl font-extrabold text-[#0E1320] dark:text-[#F4F6FA] flex items-center gap-2">
+                  <Flame className="w-5 h-5 text-[#E6A23C]" />
+                  <span>{bestsellers.title || 'بیشترین استقبال'}</span>
+                </h2>
+                <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
+                  بر اساس تعداد بلیت‌های واقعی خریداری‌شده با پرداخت موفق آنلاین (حداکثر ۱۰ رویداد برتر)
+                </p>
+              </div>
+              <span className="text-[11px] font-semibold text-[#5A6478] dark:text-[#8F99AD] tabular-nums">
+                {formatNumberFa(Math.min(10, bestsellers.items.length))} رویداد برتر
+              </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5 sm:gap-4">
-              {bestsellers.items.map((item, idx) => (
+            <div className="rounded-2xl border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#121620] divide-y divide-slate-100 dark:divide-white/[0.06] overflow-hidden shadow-xs">
+              {bestsellers.items.slice(0, 10).map((item, idx) => (
                 <button
                   key={`${item.event_id}-${item.session_id || 'ev'}`}
                   type="button"
@@ -571,40 +622,68 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                       if (found) onOpenEvent(found);
                     }
                   }}
-                  className="group text-right rounded-2xl overflow-hidden border border-slate-200/90 dark:border-white/[0.08] bg-white dark:bg-[#121620] hover:border-[#3B6BFF]/60 transition cursor-pointer flex flex-col"
+                  className="group w-full px-4 sm:px-5 py-3.5 flex items-center gap-3.5 sm:gap-4 text-right hover:bg-slate-50 dark:hover:bg-white/[0.03] transition cursor-pointer"
                 >
+                  {/* Rank Number */}
+                  <div
+                    className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl font-extrabold text-xs sm:text-sm flex items-center justify-center shrink-0 tabular-nums ${
+                      idx === 0
+                        ? 'bg-[#E6A23C]/20 text-[#B45309] dark:text-[#FBBF24] border border-[#E6A23C]/40'
+                        : idx === 1
+                          ? 'bg-slate-200 dark:bg-white/15 text-slate-700 dark:text-slate-200'
+                          : idx === 2
+                            ? 'bg-amber-700/15 text-amber-800 dark:text-amber-300'
+                            : 'bg-slate-100 dark:bg-white/[0.06] text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {formatNumberFa(idx + 1)}
+                  </div>
+
+                  {/* Poster Thumbnail */}
                   {bestsellers.showImage && (
-                    <div className="relative aspect-[16/10] bg-[#121620] overflow-hidden">
-                      <img
-                        src={item.cover_image}
-                        alt={item.event_title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      />
-                      <span className="absolute top-2 right-2 w-6 h-6 rounded-lg bg-black/80 text-[#E6A23C] font-extrabold text-[11px] flex items-center justify-center tabular-nums">
-                        {formatNumberFa(idx + 1)}
-                      </span>
+                    <div className="w-11 h-14 sm:w-12 sm:h-16 rounded-xl overflow-hidden bg-slate-200 dark:bg-[#090B10] shrink-0">
+                      {item.cover_image ? (
+                        <img
+                          src={item.cover_image}
+                          alt={item.event_title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-slate-400">
+                          <Ticket className="w-4 h-4" />
+                        </div>
+                      )}
                     </div>
                   )}
-                  <div className="p-3.5 flex-1 flex flex-col justify-between gap-2">
-                    <div>
-                      <h3 className="text-xs font-bold text-[#0E1320] dark:text-[#F4F6FA] line-clamp-2 leading-5">
-                        {bestsellers.mode === 'sessions' && item.session_title
-                          ? `${item.event_title} — ${item.session_title}`
-                          : item.event_title}
-                      </h3>
-                      <p className="text-[11px] text-[#5A6478] dark:text-[#8F99AD] mt-1 truncate">
-                        {item.venue_name} · {item.city}
-                      </p>
+
+                  {/* Event Details */}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="text-sm sm:text-[15px] font-bold text-[#0E1320] dark:text-[#F4F6FA] group-hover:text-[#3B6BFF] dark:group-hover:text-[#93B4FF] transition truncate">
+                      {bestsellers.mode === 'sessions' && item.session_title
+                        ? `${item.event_title} — ${item.session_title}`
+                        : item.event_title}
                     </div>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] sm:text-xs text-[#5A6478] dark:text-[#8F99AD]">
+                      <span className="truncate">{item.venue_name}</span>
+                      {item.city && <span>· {item.city}</span>}
+                      {item.next_session_label && (
+                        <span className="hidden sm:inline tabular-nums text-slate-400">· {item.next_session_label}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Paid Online Ticket Count + Action Arrow */}
+                  <div className="flex items-center gap-3 shrink-0">
                     {bestsellers.showCount && (
-                      <div className="pt-2 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between text-[11px]">
-                        <span className="text-[#8F99AD]">فروش اینترنتی:</span>
-                        <strong className="text-emerald-600 dark:text-emerald-400 tabular-nums">
+                      <div className="text-left">
+                        <div className="text-xs sm:text-sm font-extrabold text-emerald-600 dark:text-emerald-400 tabular-nums">
                           {formatNumberFa(item.online_tickets_sold)} بلیت
-                        </strong>
+                        </div>
+                        <div className="text-[10px] text-[#5A6478] dark:text-[#8F99AD]">فروش آنلاین</div>
                       </div>
                     )}
+                    <ArrowLeft className="w-4 h-4 text-slate-400 group-hover:text-[#3B6BFF] group-hover:-translate-x-0.5 transition" />
                   </div>
                 </button>
               ))}
