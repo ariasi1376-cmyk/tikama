@@ -431,4 +431,7 @@ export const ALL_REP_PERMISSIONS: { key: string; label: string; group: string }[
   { key: 'create_order', label: 'ثبت سفارش در سیستم', group: 'فروش و عملیات' },
   { key: 'view_prices', label: 'مشاهده قیمت بلیت‌ها', group: 'فروش و عملیات' },
   { key: 'view_capacity', label: 'مشاهده ظرفیت سالن‌ها', group: 'فروش و عملیات' },
+  { key: 'manage_contacts', label: 'مدیریت بانک مخاطبان', group: 'مخاطبان و ارتباطات' },
+  { key: 'export_contacts', label: 'خروجی اکسل (XLSX) مخاطبان', group: 'مخاطبان و ارتباطات' },
+  { key: 'send_bulk_sms', label: 'ارسال پیامک گروهی به مخاطبان رویداد و سانس', group: 'مخاطبان و ارتباطات' },
 ];

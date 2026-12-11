@@ -1618,6 +1618,9 @@ const PERMISSION_LABELS: Record<string, string> = {
   create_order: 'ثبت سفارش در سیستم',
   view_prices: 'مشاهده قیمت بلیت‌ها',
   view_capacity: 'مشاهده ظرفیت سالن‌ها',
+  manage_contacts: 'مدیریت بانک مخاطبان',
+  export_contacts: 'خروجی اکسل (XLSX) مخاطبان',
+  send_bulk_sms: 'ارسال پیامک گروهی به مخاطبان',
 };
 
 export const AdminPermissionsManager: React.FC = () => {

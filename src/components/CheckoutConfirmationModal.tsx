@@ -102,7 +102,18 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
 
   // Pending order / Gateway verification step
   const [pendingOrder, setPendingOrder] = useState<OrderRecord | null>(null);
-  const [paymentMeta, setPaymentMeta] = useState<{ authority: string; gatewayName: string; amountToman: number } | null>(null);
+  const [paymentMeta, setPaymentMeta] = useState<{
+    mode?: 'external_redirect' | 'dev_sandbox_fallback';
+    authority: string;
+    resNum?: string;
+    gatewayName: string;
+    providerCode?: string;
+    amountToman: number;
+    redirectUrl?: string;
+    redirectMethod?: 'GET' | 'POST';
+    formFields?: Record<string, string>;
+  } | null>(null);
+  const [redirectingToBank, setRedirectingToBank] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
@@ -116,6 +127,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
     setInfoMsg('');
     setPendingOrder(null);
     setPaymentMeta(null);
+    setRedirectingToBank(false);
     setAppliedDiscount(null);
     setDiscountInput('');
     if (gateways.length > 0) {
@@ -266,6 +278,27 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
     }
   }
 
+  function launchExternalGatewayRedirect(meta: NonNullable<typeof paymentMeta>) {
+    if (!meta.redirectUrl) return;
+    if (meta.redirectMethod === 'POST' && meta.formFields) {
+      const form = document.createElement('form');
+      form.method = 'POST';
+      form.action = meta.redirectUrl;
+      form.style.display = 'none';
+      for (const [k, v] of Object.entries(meta.formFields)) {
+        const inp = document.createElement('input');
+        inp.type = 'hidden';
+        inp.name = k;
+        inp.value = String(v);
+        form.appendChild(inp);
+      }
+      document.body.appendChild(form);
+      form.submit();
+      return;
+    }
+    window.location.assign(meta.redirectUrl);
+  }
+
   async function handleProceedToGateway(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg('');
@@ -289,7 +322,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
       const idempotencyKey = `ord-${session.id}-${normalizedMobile}-${selectedSeats.map((s) => s.id).join('_') || quantity}-${Date.now()}`;
       const res = await apiRequest<{
         order: OrderRecord;
-        payment: { authority: string; gatewayName: string; amountToman: number };
+        payment: NonNullable<typeof paymentMeta>;
       }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify({
@@ -309,7 +342,14 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
       });
       setPendingOrder(res.order);
       setPaymentMeta(res.payment);
-      setInfoMsg(`سفارش ${res.order.order_number} با مبلغ نهایی محاسبه‌شده توسط سرور ثبت شد.`);
+
+      if (res.payment.mode === 'external_redirect' && res.payment.redirectUrl) {
+        setRedirectingToBank(true);
+        setInfoMsg(`سفارش ${res.order.order_number} ثبت شد. در حال انتقال امن به درگاه ${res.payment.gatewayName}...`);
+        window.setTimeout(() => launchExternalGatewayRedirect(res.payment), 250);
+      } else {
+        setInfoMsg(`سفارش ${res.order.order_number} با مبلغ نهایی محاسبه‌شده توسط سرور ثبت شد.`);
+      }
     } catch (err: any) {
       setErrorMsg(err.message);
       if (String(err?.message || '').includes('صندلی')) {
@@ -769,27 +809,48 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                 پس از تکمیل عملیات در درگاه بانکی، نتیجه تراکنش به‌صورت مستقیم از سمت سرور تیکاما استعلام و تأیید شده و بلیت‌های رسمی دارای QR Code اختصاصی به حساب کاربری شما متصل می‌شوند.
               </div>
 
-              <div className="space-y-2.5">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleGatewayAction('approve')}
-                  className="w-full py-3.5 rounded-xl text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 transition cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
-                >
-                  {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Ticket className="w-4 h-4" />}
-                  <span>تکمیل پرداخت و استعلام صدور بلیت</span>
-                </button>
+              {paymentMeta?.mode === 'external_redirect' && paymentMeta.redirectUrl ? (
+                <div className="space-y-3">
+                  <div className="p-4 rounded-xl bg-sky-500/10 border border-sky-500/30 text-xs text-sky-900 dark:text-sky-200 flex items-center gap-2.5">
+                    <Loader2 className="w-4 h-4 animate-spin text-sky-500 shrink-0" />
+                    <span>
+                      {redirectingToBank
+                        ? `در حال انتقال به صفحه امن درگاه ${paymentMeta.gatewayName}... اگر به‌صورت خودکار منتقل نشدید، دکمه زیر را کلیک کنید.`
+                        : `آماده انتقال به درگاه بانکی ${paymentMeta.gatewayName}`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => launchExternalGatewayRedirect(paymentMeta)}
+                    className="w-full py-3.5 rounded-xl text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 transition cursor-pointer inline-flex items-center justify-center gap-2"
+                  >
+                    <CreditCard className="w-4 h-4" />
+                    <span>ورود به صفحه پرداخت بانکی ({paymentMeta.gatewayName})</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleGatewayAction('approve')}
+                    className="w-full py-3.5 rounded-xl text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 transition cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                  >
+                    {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Ticket className="w-4 h-4" />}
+                    <span>تکمیل پرداخت و استعلام صدور بلیت</span>
+                  </button>
 
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleGatewayAction('cancel')}
-                  className="w-full py-3 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 border border-rose-500/35 hover:bg-rose-500/10 transition cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
-                >
-                  <XCircle className="w-4 h-4" />
-                  <span>انصراف / پرداخت ناموفق (آزادسازی فوری صندلی‌ها)</span>
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleGatewayAction('cancel')}
+                    className="w-full py-3 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 border border-rose-500/35 hover:bg-rose-500/10 transition cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                  >
+                    <XCircle className="w-4 h-4" />
+                    <span>انصراف / پرداخت ناموفق (آزادسازی فوری صندلی‌ها)</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

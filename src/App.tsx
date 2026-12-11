@@ -6,6 +6,7 @@ import { CmsPublicPageView } from './components/CmsPublicPageView';
 import { CustomerAccountView } from './components/CustomerAccountView';
 import { EntryScannerView } from './components/EntryScannerView';
 import { EventBookingView } from './components/EventBookingView';
+import { PaymentResultView } from './components/PaymentResultView';
 import { PublicStorefront } from './components/PublicStorefront';
 import { SalesRepPanel } from './components/SalesRepPanel';
 import { SuperAdminPanel } from './components/admin/SuperAdminPanel';
@@ -18,6 +19,7 @@ type ActiveView =
   | { type: 'archive' }
   | { type: 'event'; slugOrId: string | number; initialSessionId?: number | null }
   | { type: 'customer' }
+  | { type: 'payment-result'; search?: string }
   | { type: 'admin' }
   | { type: 'rep'; subRoute?: SellerPanelSection | null }
   | { type: 'scanner' }
@@ -502,6 +504,10 @@ export default function App() {
       setView({ type: 'event', slugOrId: qEvent, initialSessionId: null });
       return;
     }
+    if (pathname === '/payment-result' || pathname === '/payment-result/') {
+      setView({ type: 'payment-result', search: window.location.search });
+      return;
+    }
     if (pathname === '/login' || pathname === '/login/') {
       setView({ type: 'login' });
       return;
@@ -521,7 +527,9 @@ export default function App() {
       return;
     }
     setView((prev) =>
-      ['event', 'cms', 'archive', 'rep', 'admin', 'login', 'customer', 'scanner'].includes(prev.type) ? { type: 'home' } : prev
+      ['event', 'cms', 'archive', 'rep', 'admin', 'login', 'customer', 'scanner', 'payment-result'].includes(prev.type)
+        ? { type: 'home' }
+        : prev
     );
   };
 
@@ -578,6 +586,8 @@ export default function App() {
         window.history.pushState({}, '', `/shows/${encodeURIComponent(String(ret.slugOrId))}`);
       } else if (ret.type === 'customer') {
         window.history.pushState({}, '', '/account');
+      } else if (ret.type === 'payment-result') {
+        window.history.pushState({}, '', `/payment-result${ret.search || ''}`);
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
@@ -1181,6 +1191,26 @@ export default function App() {
           onBack={() => {
             setView({ type: 'home' });
             window.history.pushState({}, '', '/');
+          }}
+        />
+      )}
+
+      {view.type === 'payment-result' && (
+        <PaymentResultView
+          brand={brand}
+          user={user}
+          onRequireLogin={() => {
+            setPostLoginReturnView({ type: 'payment-result', search: window.location.search });
+            setAuthModalMode('otp');
+            setAuthModalOpen(true);
+          }}
+          onBackHome={() => {
+            setView({ type: 'home' });
+            window.history.pushState({}, '', '/');
+          }}
+          onOpenAccount={() => {
+            setView({ type: 'customer' });
+            window.history.pushState({}, '', '/account');
           }}
         />
       )}

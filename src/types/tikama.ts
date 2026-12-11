@@ -844,4 +844,178 @@ export interface SupportTicketItem {
   closed_at?: string | null;
 }
 
+export interface PaymentGatewayAdminItem {
+  id: number;
+  name: string;
+  provider_code: string;
+  adapter_type: 'direct_api' | 'wp_bridge';
+  mode: 'live' | 'sandbox';
+  currency_mode: 'IRT' | 'IRR';
+  merchant_id: string;
+  terminal_id: string;
+  username: string;
+  callback_url: string;
+  resolved_callback_url: string;
+  endpoint_url: string;
+  is_default: boolean;
+  is_active: boolean;
+  is_verified_adapter: boolean;
+  sort_order: number;
+  last_status: string;
+  last_checked_at: string | null;
+  api_key_masked: string;
+  has_api_key: boolean;
+  has_password: boolean;
+  has_sign_key: boolean;
+  has_required_credentials: boolean;
+  capabilities: {
+    supportsVerify: boolean;
+    supportsInquiry: boolean;
+    supportsReverse: boolean;
+    supportsFeeCalculation: boolean;
+    supportsSandbox: boolean;
+    supportsCurrencySwitch: boolean;
+    redirectMethod: 'GET' | 'POST';
+    verifyWindowMinutes?: number;
+    notes?: string;
+  };
+}
+
+export interface SmsGatewayAdminItem {
+  id: number;
+  name: string;
+  provider_code: string;
+  adapter_type: 'direct_api' | 'wp_bridge';
+  api_variant: string;
+  username: string;
+  sender_number: string;
+  endpoint_url: string;
+  is_default: boolean;
+  is_active: boolean;
+  last_status: string;
+  last_checked_at: string | null;
+  last_credit_amount: number | null;
+  last_credit_checked_at: string | null;
+  api_key_masked: string;
+  has_api_key: boolean;
+  has_password: boolean;
+  has_required_credentials: boolean;
+  capabilities: {
+    supportsPattern: boolean;
+    supportsWebservice: boolean;
+    supportsCredit: boolean;
+    supportsNumbers: boolean;
+    supportsDeliveryStatus: boolean;
+    supportsCancel: boolean;
+    supportsPriceCalc: boolean;
+    supportsPatternCreate: boolean;
+    variants?: string[];
+    notes?: string;
+  };
+}
+
+export interface SmsProviderPatternItem {
+  id: number;
+  provider_code: string;
+  event_key: string;
+  template_code: string;
+  param_names_json: string;
+  is_active: number;
+  updated_at?: string;
+}
+
+export interface PluginInspectorReportItem {
+  id: number;
+  filename: string;
+  detected_kind: string;
+  detected_provider: string;
+  endpoints_json: string;
+  hooks_json: string;
+  warnings_json: string;
+  created_at: string;
+}
+
+export interface ContactEventDetail {
+  event_id: number | null;
+  event_title: string;
+  session_id: number | null;
+  session_title: string;
+  jalali_date: string;
+  relation_type: string;
+}
+
+export interface ContactRecord {
+  id: number;
+  first_name: string;
+  last_name: string;
+  full_name: string;
+  mobile: string;
+  email: string;
+  sms_consent: number;
+  consent_source: string;
+  consent_updated_at?: string;
+  source: string;
+  notes: string;
+  created_at: string;
+  updated_at?: string;
+  records_count: number;
+  event_id?: number | null;
+  event_title?: string;
+  session_id?: number | null;
+  session_title?: string;
+  jalali_date?: string;
+  relation_type?: string;
+  events: ContactEventDetail[];
+}
+
+export interface SmsCampaignItem {
+  id: number;
+  title: string;
+  event_id: number | null;
+  event_title?: string;
+  session_ids_json: string;
+  gateway_id: number | null;
+  gateway_name?: string;
+  gateway_provider?: string;
+  sending_type: 'webservice' | 'pattern';
+  pattern_code: string;
+  pattern_params_json: string;
+  message_body: string;
+  sender_number: string;
+  total_recipients: number;
+  queued_count: number;
+  sent_count: number;
+  delivered_count: number;
+  failed_count: number;
+  skipped_count: number;
+  status: 'draft' | 'queued' | 'running' | 'paused_rate_limit' | 'paused_credit' | 'completed' | 'failed' | 'cancelled';
+  last_error: string;
+  charge_url: string;
+  next_retry_at: string | null;
+  confirmed_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface SmsCampaignRecipientItem {
+  id: number;
+  campaign_id: number;
+  contact_id: number | null;
+  mobile: string;
+  full_name: string;
+  event_id: number | null;
+  session_id: number | null;
+  sms_log_id: number | null;
+  provider_message_id: string;
+  bulk_id: string;
+  status: 'queued' | 'sending' | 'sent' | 'delivered' | 'failed' | 'skipped_no_consent';
+  delivery_status: string;
+  error_message: string;
+  attempts: number;
+  sent_at: string | null;
+  delivered_at: string | null;
+  provider_response?: string;
+}
+
 

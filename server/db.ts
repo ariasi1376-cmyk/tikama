@@ -14,7 +14,7 @@ if (!fs.existsSync(PRIVATE_SUPPORT_UPLOADS_DIR)) {
   fs.mkdirSync(PRIVATE_SUPPORT_UPLOADS_DIR, { recursive: true });
 }
 
-export const DB_PATH = path.join(DATA_DIR, 'tikama.sqlite');
+export const DB_PATH = process.env.TIKAMA_DB_PATH ? path.resolve(process.env.TIKAMA_DB_PATH) : path.join(DATA_DIR, 'tikama.sqlite');
 export const db = new Database(DB_PATH);
 
 db.pragma('journal_mode = WAL');
@@ -1311,6 +1311,30 @@ export function initDatabase() {
       created_at TEXT DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS sms_provider_patterns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      provider_code TEXT NOT NULL,
+      gateway_id INTEGER REFERENCES sms_gateways(id) ON DELETE CASCADE,
+      event_key TEXT NOT NULL,
+      template_code TEXT NOT NULL DEFAULT '',
+      param_names_json TEXT NOT NULL DEFAULT '[]',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(provider_code, event_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS plugin_inspector_reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      detected_kind TEXT NOT NULL DEFAULT 'unknown',
+      detected_provider TEXT DEFAULT '',
+      findings_json TEXT NOT NULL DEFAULT '{}',
+      warnings_json TEXT NOT NULL DEFAULT '[]',
+      uploaded_by_user_id INTEGER,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS wp_bridge_config (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       is_enabled INTEGER NOT NULL DEFAULT 0,
@@ -2205,12 +2229,218 @@ function runNonDestructiveMigrations() {
       }
     }
   }
+
+  // =========================================================================
+  // TIKAMA CONNECT STAGE 2 NON-DESTRUCTIVE MIGRATIONS
+  // =========================================================================
+  ensureColumn('payment_gateways', 'mode', "TEXT NOT NULL DEFAULT 'live'");
+  ensureColumn('payment_gateways', 'currency_mode', "TEXT NOT NULL DEFAULT 'IRT'");
+  ensureColumn('payment_gateways', 'config_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn('payment_gateways', 'capabilities_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn('payment_gateways', 'is_verified_adapter', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('payment_gateways', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumn('sms_gateways', 'api_variant', "TEXT NOT NULL DEFAULT 'default'");
+  ensureColumn('sms_gateways', 'config_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn('sms_gateways', 'capabilities_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn('sms_gateways', 'last_credit_amount', 'REAL');
+  ensureColumn('sms_gateways', 'last_credit_checked_at', 'TEXT');
+
+  ensureColumn('sms_templates', 'provider_pattern_code', "TEXT DEFAULT ''");
+  ensureColumn('sms_templates', 'pattern_params_json', "TEXT NOT NULL DEFAULT '[]'");
+
+  ensureColumn('sms_logs', 'sending_type', "TEXT DEFAULT 'webservice'");
+  ensureColumn('sms_logs', 'pattern_code', "TEXT DEFAULT ''");
+  ensureColumn('sms_logs', 'client_ref', "TEXT DEFAULT ''");
+  ensureColumn('sms_logs', 'provider_message_id', "TEXT DEFAULT ''");
+  ensureColumn('sms_logs', 'bulk_id', "TEXT DEFAULT ''");
+  ensureColumn('sms_logs', 'delivery_status', "TEXT DEFAULT ''");
+  ensureColumn('sms_logs', 'retry_after_seconds', 'INTEGER');
+  ensureColumn('sms_logs', 'charge_url', "TEXT DEFAULT ''");
+
+  const ptMeta = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='payment_transactions'`).get() as
+    | { sql: string }
+    | undefined;
+  if (ptMeta && (!ptMeta.sql.includes("'verifying'") || !ptMeta.sql.includes("'reversed'") || !ptMeta.sql.includes('raw_verify_json'))) {
+    const existingPtCols = (db.prepare('PRAGMA table_info(payment_transactions)').all() as { name: string }[]).map((c) => c.name);
+    const ptExpr = (name: string, fallback: string) => (existingPtCols.includes(name) ? name : `${fallback} AS ${name}`);
+    db.pragma('foreign_keys = OFF');
+    const migratePt = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE payment_transactions_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+          gateway_id INTEGER REFERENCES payment_gateways(id),
+          provider_code TEXT DEFAULT '',
+          amount_toman INTEGER NOT NULL,
+          paid_amount_rial INTEGER,
+          fee_toman INTEGER DEFAULT 0,
+          authority TEXT NOT NULL,
+          res_num TEXT DEFAULT '',
+          callback_token TEXT DEFAULT '',
+          idempotency_key TEXT DEFAULT '',
+          ref_id TEXT DEFAULT '',
+          rrn TEXT DEFAULT '',
+          trace_no TEXT DEFAULT '',
+          masked_pan TEXT DEFAULT '',
+          hashed_pan TEXT DEFAULT '',
+          status TEXT NOT NULL CHECK (status IN ('initiated', 'verifying', 'verified', 'failed', 'reversed', 'refunded')),
+          gateway_state TEXT DEFAULT 'pending',
+          gateway_receipt_sig TEXT DEFAULT '',
+          error_message TEXT DEFAULT '',
+          raw_callback_json TEXT DEFAULT '{}',
+          raw_verify_json TEXT DEFAULT '{}',
+          verified_at TEXT,
+          reversed_at TEXT,
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+        INSERT INTO payment_transactions_v2 (
+          id, order_id, gateway_id, provider_code, amount_toman, paid_amount_rial, fee_toman,
+          authority, res_num, callback_token, idempotency_key, ref_id, rrn, trace_no,
+          masked_pan, hashed_pan, status, gateway_state, gateway_receipt_sig, error_message,
+          raw_callback_json, raw_verify_json, verified_at, reversed_at, created_at
+        )
+        SELECT
+          id, order_id, gateway_id, ${ptExpr('provider_code', "''")}, amount_toman,
+          ${ptExpr('paid_amount_rial', 'NULL')}, ${ptExpr('fee_toman', '0')},
+          authority, ${ptExpr('res_num', "''")}, ${ptExpr('callback_token', "''")}, ${ptExpr('idempotency_key', "''")},
+          ref_id, ${ptExpr('rrn', "''")}, ${ptExpr('trace_no', "''")},
+          ${ptExpr('masked_pan', "''")}, ${ptExpr('hashed_pan', "''")},
+          status, ${ptExpr('gateway_state', "'pending'")}, ${ptExpr('gateway_receipt_sig', "''")},
+          error_message, ${ptExpr('raw_callback_json', "'{}'")}, ${ptExpr('raw_verify_json', "'{}'")},
+          ${ptExpr('verified_at', 'NULL')}, ${ptExpr('reversed_at', 'NULL')}, created_at
+        FROM payment_transactions;
+        DROP TABLE payment_transactions;
+        ALTER TABLE payment_transactions_v2 RENAME TO payment_transactions;
+      `);
+    });
+    migratePt();
+    db.pragma('foreign_keys = ON');
+  } else {
+    ensureColumn('payment_transactions', 'provider_code', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'res_num', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'callback_token', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'rrn', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'trace_no', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'masked_pan', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'hashed_pan', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'paid_amount_rial', 'INTEGER');
+    ensureColumn('payment_transactions', 'fee_toman', 'INTEGER DEFAULT 0');
+    ensureColumn('payment_transactions', 'idempotency_key', "TEXT DEFAULT ''");
+    ensureColumn('payment_transactions', 'raw_callback_json', "TEXT DEFAULT '{}'");
+    ensureColumn('payment_transactions', 'raw_verify_json', "TEXT DEFAULT '{}'");
+    ensureColumn('payment_transactions', 'reversed_at', 'TEXT');
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_pt_authority ON payment_transactions(authority);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_pt_res_num ON payment_transactions(res_num) WHERE COALESCE(res_num, '') != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_pt_idempotency ON payment_transactions(idempotency_key) WHERE COALESCE(idempotency_key, '') != '';
+    CREATE INDEX IF NOT EXISTS idx_sms_logs_msg_id ON sms_logs(provider_message_id) WHERE COALESCE(provider_message_id, '') != '';
+    CREATE INDEX IF NOT EXISTS idx_sms_patterns_lookup ON sms_provider_patterns(provider_code, event_key);
+
+    CREATE TABLE IF NOT EXISTS contacts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      first_name TEXT NOT NULL DEFAULT '',
+      last_name TEXT NOT NULL DEFAULT '',
+      full_name TEXT NOT NULL DEFAULT '',
+      mobile TEXT UNIQUE NOT NULL,
+      email TEXT DEFAULT '',
+      sms_consent INTEGER NOT NULL DEFAULT 1,
+      consent_source TEXT NOT NULL DEFAULT 'purchase',
+      consent_updated_at TEXT DEFAULT (datetime('now')),
+      source TEXT NOT NULL DEFAULT 'purchase',
+      notes TEXT DEFAULT '',
+      deleted_at TEXT,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS contact_event_links (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+      event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+      session_id INTEGER REFERENCES event_sessions(id) ON DELETE SET NULL,
+      order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+      ticket_id INTEGER REFERENCES tickets(id) ON DELETE SET NULL,
+      relation_type TEXT NOT NULL DEFAULT 'purchase' CHECK (relation_type IN ('purchase', 'guest_ticket', 'rep_sale', 'manual')),
+      event_title_snapshot TEXT DEFAULT '',
+      session_title_snapshot TEXT DEFAULT '',
+      session_jalali_snapshot TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS sms_campaigns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL DEFAULT '',
+      event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+      session_ids_json TEXT NOT NULL DEFAULT '[]',
+      gateway_id INTEGER REFERENCES sms_gateways(id) ON DELETE SET NULL,
+      sending_type TEXT NOT NULL DEFAULT 'webservice' CHECK (sending_type IN ('webservice', 'pattern')),
+      pattern_code TEXT DEFAULT '',
+      pattern_params_json TEXT NOT NULL DEFAULT '{}',
+      message_body TEXT NOT NULL DEFAULT '',
+      sender_number TEXT DEFAULT '',
+      total_recipients INTEGER NOT NULL DEFAULT 0,
+      queued_count INTEGER NOT NULL DEFAULT 0,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      delivered_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'queued', 'running', 'paused_rate_limit', 'paused_credit', 'completed', 'failed', 'cancelled')),
+      last_error TEXT DEFAULT '',
+      charge_url TEXT DEFAULT '',
+      next_retry_at TEXT,
+      created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      confirmed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      confirmed_at TEXT,
+      started_at TEXT,
+      completed_at TEXT,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS sms_campaign_recipients (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      campaign_id INTEGER NOT NULL REFERENCES sms_campaigns(id) ON DELETE CASCADE,
+      contact_id INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
+      mobile TEXT NOT NULL,
+      full_name TEXT DEFAULT '',
+      event_id INTEGER,
+      session_id INTEGER,
+      sms_log_id INTEGER REFERENCES sms_logs(id) ON DELETE SET NULL,
+      provider_message_id TEXT DEFAULT '',
+      bulk_id TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sending', 'sent', 'delivered', 'failed', 'skipped_no_consent')),
+      delivery_status TEXT DEFAULT '',
+      error_message TEXT DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      sent_at TEXT,
+      delivered_at TEXT,
+      created_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(campaign_id, mobile)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_contacts_mobile_active ON contacts(mobile, deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(last_name, first_name);
+    CREATE INDEX IF NOT EXISTS idx_cel_contact ON contact_event_links(contact_id);
+    CREATE INDEX IF NOT EXISTS idx_cel_event_session ON contact_event_links(event_id, session_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cel_dedup ON contact_event_links(
+      contact_id,
+      COALESCE(event_id, 0),
+      COALESCE(session_id, 0),
+      COALESCE(order_id, 0),
+      COALESCE(ticket_id, 0),
+      relation_type
+    );
+    CREATE INDEX IF NOT EXISTS idx_sms_campaigns_status ON sms_campaigns(status, next_retry_at);
+    CREATE INDEX IF NOT EXISTS idx_sms_camp_rec_status ON sms_campaign_recipients(campaign_id, status);
+  `);
 }
 
 function seedInitialDefaults() {
   const setCfg = db.prepare('INSERT OR IGNORE INTO system_config (key, value) VALUES (?, ?)');
   setCfg.run('app_version', '3.0.0');
-  setCfg.run('schema_version', '2026.12.06');
+  setCfg.run('schema_version', '2026.12.11');
   setCfg.run('installation_locked', '0');
   setCfg.run('seat_color_available', '#10B981');
   setCfg.run('seat_color_sold', '#EF4444');
@@ -2363,47 +2593,91 @@ function seedInitialDefaults() {
     for (const s of sections) stmt.run(...s);
   }
 
-  // Payment & SMS Gateways
-  const pgwCount = (db.prepare('SELECT COUNT(*) as c FROM payment_gateways').get() as { c: number }).c;
-  if (pgwCount === 0) {
-    const stmt = db.prepare(`
-      INSERT INTO payment_gateways (name, provider_code, adapter_type, callback_url, endpoint_url, is_default, is_active, last_status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run('زرین‌پال (ZarinPal API)', 'zarinpal', 'direct_api', '/api/payments/callback/zarinpal', 'https://payment.zarinpal.com/pg/v4/payment/request.json', 1, 1, 'ready_for_credentials');
-    stmt.run('به‌پرداخت ملت (BehPardakht)', 'behpardakht', 'direct_api', '/api/payments/callback/behpardakht', 'https://bpm.shaparak.ir/pgwchannel/services/pgw', 0, 1, 'ready_for_credentials');
-    stmt.run('آیدی‌پی (IDPay)', 'idpay', 'direct_api', '/api/payments/callback/idpay', 'https://api.idpay.ir/v1.1/payment', 0, 0, 'ready_for_credentials');
-    stmt.run('پل پرداخت وردپرس (WP Bridge)', 'wp_payment_bridge', 'wp_bridge', '/api/payments/callback/wp-bridge', '', 0, 0, 'bridge_disabled');
-  }
+  // Payment & SMS Gateways (Non-destructive additive seeding of verified Connect adapters)
+  const ensurePaymentGw = (
+    name: string,
+    provider_code: string,
+    adapter_type: string,
+    callback_url: string,
+    endpoint_url: string,
+    is_default: number,
+    is_active: number,
+    last_status: string,
+    currency_mode: string,
+    is_verified_adapter: number,
+    sort_order: number
+  ) => {
+    const exists = db.prepare(`SELECT id FROM payment_gateways WHERE provider_code = ?`).get(provider_code) as { id: number } | undefined;
+    if (!exists) {
+      db.prepare(
+        `INSERT INTO payment_gateways (
+          name, provider_code, adapter_type, callback_url, endpoint_url, is_default, is_active,
+          last_status, mode, currency_mode, is_verified_adapter, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'live', ?, ?, ?)`
+      ).run(name, provider_code, adapter_type, callback_url, endpoint_url, is_default, is_active, last_status, currency_mode, is_verified_adapter, sort_order);
+    }
+  };
 
-  const sgwCount = (db.prepare('SELECT COUNT(*) as c FROM sms_gateways').get() as { c: number }).c;
-  if (sgwCount === 0) {
-    const stmt = db.prepare(`
-      INSERT INTO sms_gateways (name, provider_code, adapter_type, sender_number, endpoint_url, is_default, is_active, last_status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run('کاوه‌نگار (Kavenegar)', 'kavenegar', 'direct_api', '10008663', 'https://api.kavenegar.com/v1', 1, 1, 'ready_for_credentials');
-    stmt.run('ملی‌پیامک (MeliPayamak)', 'melipayamak', 'direct_api', '50004001', 'https://console.melipayamak.com/api/send/simple', 0, 0, 'ready_for_credentials');
-    stmt.run('فراز اس‌ام‌اس / IPPanel', 'ippanel', 'direct_api', '3000505', 'https://api2.ippanel.com/api/v1/sms/send/webservice/single', 0, 0, 'ready_for_credentials');
-    stmt.run('افزونه پیامکی وردپرس (WP Bridge)', 'wp_sms_bridge', 'wp_bridge', '', '', 0, 0, 'bridge_disabled');
-  }
+  const hasAnyPgDefault = Boolean(db.prepare(`SELECT 1 FROM payment_gateways WHERE is_default = 1`).get());
+  ensurePaymentGw('زرین‌پال (ZarinPal)', 'zarinpal', 'direct_api', '/api/payments/callback/zarinpal', 'https://payment.zarinpal.com/pg/v4/payment', hasAnyPgDefault ? 0 : 1, 1, 'ready_for_credentials', 'IRT', 1, 1);
+  ensurePaymentGw('پی‌پینگ (PayPing)', 'payping', 'direct_api', '/api/payments/callback/payping', 'https://api.payping.ir/v3/pay', 0, 0, 'ready_for_credentials', 'IRT', 1, 2);
+  ensurePaymentGw('سامان / سپ (SEP)', 'sep', 'direct_api', '/api/payments/callback/sep', 'https://sep.shaparak.ir/onlinepg/onlinepg', 0, 0, 'ready_for_credentials', 'IRR', 1, 3);
+  ensurePaymentGw('پی‌استار (PayStar)', 'paystar', 'direct_api', '/api/payments/callback/paystar', 'https://core.paystar.ir/api/pardakht', 0, 0, 'ready_for_credentials', 'IRR', 1, 4);
+  ensurePaymentGw('استارپی (StarPay)', 'starpay', 'direct_api', '/api/payments/callback/starpay', '', 0, 0, 'awaiting_docs', 'IRR', 0, 5);
+  ensurePaymentGw('پل پرداخت وردپرس (WP Bridge)', 'wp_payment_bridge', 'wp_bridge', '/api/payments/callback/wp-bridge', '', 0, 0, 'bridge_disabled', 'IRT', 1, 9);
 
-  const tplCount = (db.prepare('SELECT COUNT(*) as c FROM sms_templates').get() as { c: number }).c;
-  if (tplCount === 0) {
-    const tpls = [
-      ['otp_login', 'کد ورود یک‌بارمصرف', 'تیکاما: کد ورود شما {{otp_code}} است. این کد تا ۵ دقیقه معتبر می‌باشد.'],
-      ['register_welcome', 'خوش‌آمدگویی ثبت‌نام', '{{customer_name}} عزیز، عضویت شما در پلتفرم تیکاما با موفقیت انجام شد.'],
-      ['order_created', 'ثبت سفارش جدید', '{{customer_name}} عزیز، سفارش شماره {{order_number}} برای «{{event_title}}» ثبت شد.'],
-      ['payment_success', 'پرداخت موفق و صدور بلیت', 'پرداخت سفارش {{order_number}} تأیید شد. کد بلیت: {{ticket_code}} | رویداد: {{event_title}} ({{event_date}} ساعت {{event_time}})'],
-      ['payment_failed', 'پرداخت ناموفق', 'پرداخت سفارش {{order_number}} ناموفق بود. صندلی‌های انتخابی شما آزاد شدند.'],
-      ['event_reminder', 'یادآوری رویداد', 'یادآوری تیکاما: اجرای «{{event_title}}» فردا ساعت {{event_time}} برگزار می‌شود.'],
-      ['order_refunded', 'استرداد وجه', 'سفارش {{order_number}} مسترد شد و مبلغ به حساب شما بازگشت داده می‌شود.'],
-      ['rep_notification', 'اطلاع‌رسانی نماینده فروش', 'فروش جدید از کد نمایندگی شما ثبت شد. سفارش: {{order_number}} | پورسانت در پنل محاسبه گردید.'],
-      ['admin_alert', 'اطلاع‌رسانی مدیر اصلی', 'گزارش سیستم تیکاما: سفارش {{order_number}} به مبلغ {{amount}} تومان تکمیل شد.'],
-    ];
-    const stmt = db.prepare('INSERT INTO sms_templates (event_key, title, body) VALUES (?, ?, ?)');
-    for (const t of tpls) stmt.run(...t);
-  }
+  // Mark unverified legacy placeholders explicitly unless credentials/docs provided
+  db.prepare(`UPDATE payment_gateways SET is_verified_adapter = 0, last_status = CASE WHEN last_status = 'ready_for_credentials' THEN 'awaiting_docs' ELSE last_status END WHERE provider_code IN ('behpardakht', 'idpay', 'starpay')`).run();
+  db.prepare(`UPDATE payment_gateways SET currency_mode = 'IRR', endpoint_url = CASE WHEN endpoint_url = '' THEN 'https://sep.shaparak.ir/onlinepg/onlinepg' ELSE endpoint_url END WHERE provider_code IN ('sep', 'saman')`).run();
+  db.prepare(`UPDATE payment_gateways SET name = 'پی‌استار (PayStar)', currency_mode = 'IRR' WHERE provider_code = 'paystar'`).run();
+
+  const ensureSmsGw = (
+    name: string,
+    provider_code: string,
+    adapter_type: string,
+    sender_number: string,
+    endpoint_url: string,
+    is_default: number,
+    is_active: number,
+    last_status: string,
+    api_variant: string
+  ) => {
+    const exists = db.prepare(`SELECT id FROM sms_gateways WHERE provider_code = ?`).get(provider_code) as { id: number } | undefined;
+    if (!exists) {
+      db.prepare(
+        `INSERT INTO sms_gateways (
+          name, provider_code, adapter_type, sender_number, endpoint_url, is_default, is_active, last_status, api_variant
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(name, provider_code, adapter_type, sender_number, endpoint_url, is_default, is_active, last_status, api_variant);
+    }
+  };
+
+  const hasAnySmsDefault = Boolean(db.prepare(`SELECT 1 FROM sms_gateways WHERE is_default = 1`).get());
+  ensureSmsGw('کاوه‌نگار (Kavenegar)', 'kavenegar', 'direct_api', '10008663', 'https://api.kavenegar.com/v1', hasAnySmsDefault ? 0 : 1, 1, 'ready_for_credentials', 'default');
+  ensureSmsGw('پینو اس‌ام‌اس (Pino SMS)', 'pino', 'direct_api', '', 'https://sms.pinosite.com/v1/api', 0, 0, 'ready_for_credentials', 'edge');
+  ensureSmsGw('فراز اس‌ام‌اس / IPPanel', 'ippanel', 'direct_api', '3000505', 'https://edge.ippanel.com/v1/api', 0, 0, 'ready_for_credentials', 'edge');
+  ensureSmsGw('SMS.ir (اس‌ام‌اس.آی‌آر)', 'smsir', 'direct_api', '', 'https://api.sms.ir/v1', 0, 0, 'ready_for_credentials', 'v1');
+  ensureSmsGw('ملی‌پیامک (MeliPayamak)', 'melipayamak', 'direct_api', '50004001', 'https://rest.payamak-panel.com/api/SendSMS', 0, 0, 'ready_for_credentials', 'rest');
+  ensureSmsGw('فراپیامک (FaraPayamak)', 'farapayamak', 'direct_api', '', 'https://rest.payamak-panel.com/api/SendSMS', 0, 0, 'ready_for_credentials', 'rest');
+  ensureSmsGw('افزونه پیامکی وردپرس (WP Bridge)', 'wp_sms_bridge', 'wp_bridge', '', '', 0, 0, 'bridge_disabled', 'default');
+
+  const tpls = [
+    ['otp_login', 'کد ورود یک‌بارمصرف', 'تیکاما: کد ورود شما {{otp_code}} است. این کد تا ۵ دقیقه معتبر می‌باشد.'],
+    ['register_welcome', 'خوش‌آمدگویی ثبت‌نام', '{{customer_name}} عزیز، عضویت شما در پلتفرم تیکاما با موفقیت انجام شد.'],
+    ['order_created', 'ثبت سفارش جدید', '{{customer_name}} عزیز، سفارش شماره {{order_number}} برای «{{event_title}}» ثبت شد.'],
+    ['payment_success', 'پرداخت موفق و صدور بلیت', 'پرداخت سفارش {{order_number}} تأیید شد. کد بلیت: {{ticket_code}} | رویداد: {{event_title}} ({{event_date}} ساعت {{event_time}})'],
+    ['payment_failed', 'پرداخت ناموفق', 'پرداخت سفارش {{order_number}} ناموفق بود. صندلی‌های انتخابی شما آزاد شدند.'],
+    ['event_reminder', 'یادآوری رویداد', 'یادآوری تیکاما: اجرای «{{event_title}}» فردا ساعت {{event_time}} برگزار می‌شود.'],
+    ['order_refunded', 'استرداد وجه', 'سفارش {{order_number}} مسترد شد و مبلغ به حساب شما بازگشت داده می‌شود.'],
+    ['rep_notification', 'اطلاع‌رسانی نماینده فروش', 'فروش جدید از کد نمایندگی شما ثبت شد. سفارش: {{order_number}}'],
+    ['admin_alert', 'اطلاع‌رسانی مدیر اصلی', 'گزارش سیستم تیکاما: سفارش {{order_number}} به مبلغ {{amount}} تومان تکمیل شد.'],
+    ['ticket_pdf_dispatch', 'ارسال لینک دانلود بلیت PDF', 'بلیت PDF سفارش {{order_number}} برای «{{event_title}}» آماده است: {{pdf_url}}'],
+    ['support_ticket_reply', 'پاسخ پشتیبانی به تیکت', 'تیکاما: پاسخ جدیدی برای تیکت پشتیبانی {{ticket_code}} ({{subject}}) ثبت شد.'],
+    ['session_schedule_changed', 'تغییر زمان/تاریخ سانس', 'اطلاع‌رسانی مهم تیکاما: زمان اجرای «{{event_title}}» به {{new_date}} ساعت {{new_time}} تغییر یافت.'],
+  ];
+  const tplStmt = db.prepare('INSERT OR IGNORE INTO sms_templates (event_key, title, body) VALUES (?, ?, ?)');
+  for (const t of tpls) tplStmt.run(...t);
+  db.prepare(`UPDATE system_config SET value = '2026.12.11', updated_at = datetime('now') WHERE key = 'schema_version'`).run();
 
   // Ensure core CMS static pages exist (non-destructive)
   const corePages: [string, string, string, string, string, string][] = [

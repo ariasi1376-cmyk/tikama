@@ -16,6 +16,7 @@ import {
   requireSuperAdmin,
   type SellerPanelSection,
 } from './auth.ts';
+import { upsertContactAndLink } from './contactsService.ts';
 import {
   buildSeatsFromHallMapLayout,
   buildVenueSnapshot,
@@ -45,6 +46,7 @@ import {
 import { formatJalaliSessionDate, gregorianToJalali, JALALI_MONTH_NAMES_FA, toPersianDigits } from './jalali.ts';
 import { buildTicketsPdfBuffer, getEffectiveTicketTemplate, type PdfTicketPayload } from './pdfTicket.ts';
 import { sanitizeRichHtml, sanitizeTextAppearanceStyle, stripHtmlToPlainText } from './htmlSanitizer.ts';
+import { dispatchRealSmsEvent } from './connect/service.ts';
 
 // Helper: parse session date + HH:mm in Asia/Tehran (+03:30) to epoch ms
 export function parseTehranDateTimeMs(dateYmd: string, timeHHmm: string): number | null {
@@ -1755,16 +1757,18 @@ export function createExtensionsRouter(upload: multer.Multer) {
         const buyers = db
           .prepare(`SELECT DISTINCT buyer_mobile FROM tickets WHERE session_id = ? AND status IN ('valid', 'used') AND buyer_mobile != ''`)
           .all(id) as { buyer_mobile: string }[];
-        const insSms = db.prepare(
-          `INSERT INTO sms_logs (recipient_mobile, event_key, message_body, status, provider_response) VALUES (?, 'session_schedule_changed', ?, 'queued', 'Schedule change notification queued')`
-        );
         const newJDate = b.jalali_date || existing.jalali_date;
         const newTime = b.start_time || existing.start_time;
         for (const buyer of buyers) {
-          insSms.run(
-            buyer.buyer_mobile,
-            `اطلاع‌رسانی مهم تیکاما: زمان اجرای «${evRow?.title || ''}» از ${existing.jalali_date} ساعت ${existing.start_time} به ${newJDate} ساعت ${newTime} تغییر یافت. بلیت قبلی شما همچنان معتبر است.`
-          );
+          setImmediate(() => {
+            dispatchRealSmsEvent('session_schedule_changed', buyer.buyer_mobile, {
+              event_title: evRow?.title || '',
+              old_date: existing.jalali_date,
+              old_time: existing.start_time,
+              new_date: newJDate,
+              new_time: newTime,
+            }).catch(() => {});
+          });
           notifiedBuyers += 1;
         }
         writeAuditLog(
@@ -2440,6 +2444,23 @@ export function createExtensionsRouter(upload: multer.Multer) {
           { count: issued.length, repId, ticketNumber: sharedTicketNumber, buyerName: finalBuyerName },
           req.ip
         );
+
+        upsertContactAndLink({
+          firstName: firstName || undefined,
+          lastName: lastName || undefined,
+          fullName: finalBuyerName,
+          mobile: finalBuyerMobile,
+          source: requireStrictFields ? 'rep_sale' : 'guest_ticket',
+          consentSource: requireStrictFields ? 'rep_issue' : 'guest_issue',
+          eventId: Number(session.event_id),
+          sessionId: Number(session.id),
+          ticketId: issued[0]?.id ? Number(issued[0].id) : null,
+          relationType: requireStrictFields ? 'rep_sale' : 'guest_ticket',
+          eventTitleSnapshot: issued[0]?.event_title || '',
+          sessionTitleSnapshot: issued[0]?.session_title || session.title || '',
+          sessionJalaliSnapshot: issued[0]?.jalali_date || session.jalali_date || '',
+          restoreIfDeleted: true,
+        });
 
         return issued;
       });
@@ -3727,7 +3748,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
   });
 
   // Send Ticket PDF Notification to Buyer
-  router.post('/api/tickets/:id/send-pdf', requireAuth, (req, res) => {
+  router.post('/api/tickets/:id/send-pdf', requireAuth, async (req, res) => {
     const ticket = loadAuthorizedTicketRow(Number(req.params.id), req.authUser!);
     if (!ticket) {
       res.status(403).json({ error: 'دسترسی غیرمجاز به این بلیت.' });
@@ -3735,13 +3756,26 @@ export function createExtensionsRouter(upload: multer.Multer) {
     }
     const mobile = String(req.body?.mobile || ticket.buyer_mobile || '').trim();
     const displayNum = ticket.ticket_number || ticket.ticket_code;
-    const msg = `تیکاما: فایل PDF بلیت شماره ${displayNum} برای رویداد «${ticket.event_title}» آماده دریافت است. (/api/tickets/${ticket.id}/pdf)`;
-    db.prepare(`INSERT INTO sms_logs (recipient_mobile, event_key, message_body, status, provider_response) VALUES (?, 'ticket_pdf_dispatch', ?, 'queued', 'PDF link dispatched to SMS queue')`).run(
+    const smsRes = await dispatchRealSmsEvent(
+      'ticket_pdf_dispatch',
       mobile,
-      msg
+      {
+        order_number: ticket.order_number || displayNum,
+        ticket_code: displayNum,
+        event_title: ticket.event_title,
+        pdf_url: `/api/tickets/${ticket.id}/pdf`,
+      },
+      { forceActive: true }
     );
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'ticket_pdf_sent', 'ticket', ticket.id, { mobile, ticketNumber: displayNum }, req.ip);
-    res.json({ ok: true, message: `لینک دریافت فایل PDF بلیت به شماره ${mobile} ارسال شد.` });
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'ticket_pdf_sent', 'ticket', ticket.id, { mobile, ticketNumber: displayNum, smsStatus: smsRes.status }, req.ip);
+    res.json({
+      ok: smsRes.ok,
+      liveSent: smsRes.liveSent,
+      status: smsRes.status,
+      message: smsRes.liveSent
+        ? `لینک دریافت فایل PDF بلیت به شماره ${mobile} با موفقیت ارسال شد.`
+        : `پیام لینک دریافت فایل PDF برای شماره ${mobile} در صف سامانه ثبت شد.`,
+    });
   });
 
   // =========================================================================
@@ -4765,17 +4799,14 @@ export function createExtensionsRouter(upload: multer.Multer) {
   function maybeLogSupportReplySms(recipientMobile: string | null | undefined, ticketCode: string, subject: string) {
     const normalized = normalizeIranMobile(String(recipientMobile || ''));
     if (!normalized) return;
-    const gw = db
-      .prepare(`SELECT id, name, api_key_enc, adapter_type FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1`)
-      .get() as { id: number; name: string; api_key_enc: string; adapter_type: string } | undefined;
-    const hasLiveApiKey = Boolean(gw && decryptSecret(gw.api_key_enc));
-    // Strictly send/log SMS ONLY when a real live SMS gateway API key is actually configured
-    if (!hasLiveApiKey) return;
-    const body = `تیکاما: پاسخ جدیدی برای تیکت پشتیبانی ${ticketCode} (${subject}) ثبت شد. جهت مشاهده وارد حساب کاربری خود شوید.`;
-    db.prepare(
-      `INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, status, provider_response)
-       VALUES (?, ?, 'support_ticket_reply', ?, 'sent', ?)`
-    ).run(gw!.id, normalized, body, `Dispatched via ${gw!.name} (${gw!.adapter_type})`);
+    setImmediate(() => {
+      dispatchRealSmsEvent(
+        'support_ticket_reply',
+        normalized,
+        { ticket_code: ticketCode, subject },
+        { forceActive: true }
+      ).catch(() => {});
+    });
   }
 
   function loadSupportTicketDetail(ticketId: number) {
@@ -4801,7 +4832,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
     const rawAttachments = db
       .prepare(
-        `SELECT id, ticket_id, message_id, original_filename, mime_type, size_bytes, uploaded_by_user_id, created_at
+        `SELECT id, ticket_id, message_id, original_name as original_filename, mime_type, size_bytes, uploaded_by_user_id, created_at
          FROM support_attachments
          WHERE ticket_id = ?
          ORDER BY id ASC`
@@ -4822,7 +4853,13 @@ export function createExtensionsRouter(upload: multer.Multer) {
     }));
 
     const statusHistory = db
-      .prepare(`SELECT * FROM support_status_history WHERE ticket_id = ? ORDER BY created_at DESC, id DESC`)
+      .prepare(
+        `SELECT id, ticket_id, from_status as old_status, to_status as new_status,
+                changed_by_user_id, changed_by_name, note, created_at
+         FROM support_status_history
+         WHERE ticket_id = ?
+         ORDER BY created_at DESC, id DESC`
+      )
       .all(ticketId);
 
     return { ticket, messages, statusHistory };
@@ -4911,7 +4948,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
       if (req.file) {
         db.prepare(
-          `INSERT INTO support_attachments (ticket_id, message_id, original_filename, stored_filename, mime_type, size_bytes, uploaded_by_user_id)
+          `INSERT INTO support_attachments (ticket_id, message_id, original_name, stored_filename, mime_type, size_bytes, uploaded_by_user_id)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(
           ticketId,
@@ -4925,7 +4962,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
       }
 
       db.prepare(
-        `INSERT INTO support_status_history (ticket_id, old_status, new_status, changed_by_user_id, changed_by_name, note)
+        `INSERT INTO support_status_history (ticket_id, from_status, to_status, changed_by_user_id, changed_by_name, note)
          VALUES (?, '', 'new', ?, ?, 'ایجاد تیکت توسط کاربر')`
       ).run(ticketId, u.id, senderName);
 
@@ -5025,7 +5062,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
       if (req.file) {
         db.prepare(
-          `INSERT INTO support_attachments (ticket_id, message_id, original_filename, stored_filename, mime_type, size_bytes, uploaded_by_user_id)
+          `INSERT INTO support_attachments (ticket_id, message_id, original_name, stored_filename, mime_type, size_bytes, uploaded_by_user_id)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(
           ticketId,
@@ -5064,7 +5101,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
       if (ticket.status !== nextStatus) {
         db.prepare(
-          `INSERT INTO support_status_history (ticket_id, old_status, new_status, changed_by_user_id, changed_by_name, note)
+          `INSERT INTO support_status_history (ticket_id, from_status, to_status, changed_by_user_id, changed_by_name, note)
            VALUES (?, ?, ?, ?, ?, ?)`
         ).run(ticketId, ticket.status, nextStatus, u.id, senderName, isAdmin ? 'پاسخ مدیر پشتیبانی' : 'پاسخ کاربر');
       }
@@ -5108,7 +5145,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return;
     }
 
-    const safeDisplayName = String(att.original_filename || 'attachment').replace(/[\r\n"\\]/g, '_');
+    const safeDisplayName = String(att.original_name || att.original_filename || 'attachment').replace(/[\r\n"\\]/g, '_');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', att.mime_type || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeDisplayName)}`);
@@ -5222,7 +5259,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
       if (existing.status !== nextStatus) {
         db.prepare(
-          `INSERT INTO support_status_history (ticket_id, old_status, new_status, changed_by_user_id, changed_by_name, note)
+          `INSERT INTO support_status_history (ticket_id, from_status, to_status, changed_by_user_id, changed_by_name, note)
            VALUES (?, ?, ?, ?, ?, ?)`
         ).run(
           ticketId,

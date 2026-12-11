@@ -60,14 +60,49 @@ import {
 } from './server/extensions.ts';
 import { formatJalaliSessionDate } from './server/jalali.ts';
 import { getEffectiveTicketTemplate } from './server/pdfTicket.ts';
+import { getPaymentAdapter, listRegisteredPaymentAdapters } from './server/connect/paymentAdapters.ts';
+import { getSmsAdapter, listRegisteredSmsAdapters } from './server/connect/smsAdapters.ts';
+import {
+  buildGatewayCallbackUrl,
+  dispatchRealSmsEvent,
+  initiateRealPaymentForOrder,
+  processGatewayCallbackAndVerify,
+  reInquireTransactionById,
+} from './server/connect/service.ts';
+import { hydratePaymentGatewayConfig, hydrateSmsGatewayConfig, parseGatewayExtraJson } from './server/connect/types.ts';
+import { inspectUploadedZipStatic } from './server/connect/wpPluginInspector.ts';
+import {
+  backfillContactsFromDatabase,
+  createManualContact,
+  queryContacts,
+  queryContactsForExport,
+  softDeleteContact,
+  updateManualContact,
+  upsertContactAndLink,
+} from './server/contactsService.ts';
+import {
+  calculateSmsStats,
+  createAndEnqueueCampaign,
+  getCampaignDetail,
+  initSmsCampaignWorker,
+  listCampaigns,
+  previewCampaignRecipients,
+  refreshCampaignDeliveryStatuses,
+  sendCampaignTestSms,
+  updateCampaignControl,
+} from './server/smsCampaignService.ts';
+import { generateContactsXlsxBuffer } from './server/xlsxExport.ts';
 
 dotenv.config();
 initDatabase();
+backfillContactsFromDatabase();
+initSmsCampaignWorker();
 
 const app = express();
 const PORT = 3000;
 
 app.use(express.json({ limit: '4mb' }));
+app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 app.use(extractAuthMiddleware);
 
 // Secure upload storage with strict extension & MIME validation
@@ -99,32 +134,11 @@ const upload = multer({
 
 app.use(createExtensionsRouter(upload));
 
-// Helper: dispatch SMS log using active template
+// Helper: schedule real SMS dispatch after synchronous SQLite transactions commit
 function logSmsDispatch(eventKey: string, recipientMobile: string, vars: Record<string, string | number>) {
-  const tpl = db.prepare('SELECT body, is_active FROM sms_templates WHERE event_key = ?').get(eventKey) as
-    | { body: string; is_active: number }
-    | undefined;
-  if (!tpl || !tpl.is_active) return;
-
-  let body = tpl.body;
-  for (const [k, v] of Object.entries(vars)) {
-    body = body.replaceAll(`{{${k}}}`, String(v));
-  }
-
-  const gw = db.prepare('SELECT id, name, api_key_enc, adapter_type FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1').get() as
-    | { id: number; name: string; api_key_enc: string; adapter_type: string }
-    | undefined;
-
-  const hasCreds = Boolean(gw && decryptSecret(gw.api_key_enc));
-  const status = hasCreds ? 'sent' : 'queued';
-  const providerResponse = hasCreds
-    ? `Dispatched via ${gw!.name} (${gw!.adapter_type})`
-    : 'Queued in TIKAMA SMS Engine (configure gateway API key in Super Admin -> SMS Settings for live carrier delivery)';
-
-  db.prepare(`
-    INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, status, provider_response)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(gw?.id || null, recipientMobile, eventKey, body, status, providerResponse);
+  setImmediate(() => {
+    dispatchRealSmsEvent(eventKey, recipientMobile, vars).catch(() => {});
+  });
 }
 
 // Helper: load discount allowed event IDs & validate scope/limits (0 max_uses = unlimited)
@@ -373,7 +387,7 @@ app.post('/api/auth/login', (req, res) => {
 });
 
 // Customer-Only Mobile OTP Request («ورود کاربران»)
-app.post('/api/auth/otp-request', (req, res) => {
+app.post('/api/auth/otp-request', async (req, res) => {
   const mobile = normalizeIranMobile(String(req.body?.mobile || ''));
   if (!mobile) {
     res.status(400).json({ error: 'شماره موبایل معتبر ایران وارد کنید (مثال: 09123456789).' });
@@ -399,12 +413,25 @@ app.post('/api/auth/otp-request', (req, res) => {
   const codeHash = hashPassword(code);
   db.prepare(`UPDATE otp_codes SET used = 1 WHERE mobile = ? AND used = 0`).run(mobile);
   db.prepare(`INSERT INTO otp_codes (mobile, code_hash, expires_at, attempts) VALUES (?, ?, datetime('now', '+5 minutes'), 0)`).run(mobile, codeHash);
-  logSmsDispatch('otp_login', mobile, { otp_code: code });
 
-  const activeGw = db.prepare(`SELECT api_key_enc FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1`).get() as
-    | { api_key_enc: string }
-    | undefined;
-  const liveSmsConfigured = Boolean(activeGw && decryptSecret(activeGw.api_key_enc));
+  const activeGwRow = db
+    .prepare(`SELECT * FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC, id ASC LIMIT 1`)
+    .get() as Record<string, any> | undefined;
+  let liveSmsConfigured = false;
+  if (activeGwRow) {
+    const hydrated = hydrateSmsGatewayConfig(activeGwRow);
+    liveSmsConfigured = getSmsAdapter(hydrated.provider_code).hasRequiredCredentials(hydrated);
+  }
+
+  const smsRes = await dispatchRealSmsEvent('otp_login', mobile, { otp_code: code }, { forceActive: true });
+  if (liveSmsConfigured && !smsRes.ok) {
+    const retryNote = smsRes.retryAfterSeconds ? ` (لطفاً ${smsRes.retryAfterSeconds} ثانیه دیگر تلاش کنید)` : '';
+    res.status(smsRes.retryAfterSeconds ? 429 : 502).json({
+      error: `${smsRes.providerResponse || 'ارسال پیامک کد تأیید با خطا مواجه شد.'}${retryNote}`,
+      retryAfterSeconds: smsRes.retryAfterSeconds,
+    });
+    return;
+  }
 
   res.json({
     ok: true,
@@ -937,7 +964,7 @@ app.post('/api/discounts/validate', (req, res) => {
 
   // Compute authoritative subtotal on Backend whenever sessionId is supplied (NEVER trust frontend prices!)
   let resolvedEventId = eventId;
-  let authoritativeSubtotal = Math.max(0, Number(req.body?.subtotal || 0));
+  let authoritativeSubtotal = Math.max(0, Number(req.body?.subtotal ?? req.body?.subtotalToman ?? 0));
   if (sessionId > 0) {
     const sess = db.prepare(`SELECT id, event_id, price_toman, sale_type FROM event_sessions WHERE id = ?`).get(sessionId) as
       | { id: number; event_id: number; price_toman: number; sale_type: string }
@@ -978,15 +1005,20 @@ app.post('/api/discounts/validate', (req, res) => {
   });
 });
 
-// Public active gateways for checkout selection
+// Public active verified gateways for checkout selection (never returns secrets)
 app.get('/api/gateways/active', (_req, res) => {
   const gateways = db
-    .prepare(`SELECT id, name, provider_code, adapter_type, is_default FROM payment_gateways WHERE is_active = 1 ORDER BY is_default DESC`)
+    .prepare(
+      `SELECT id, name, provider_code, adapter_type, is_default, mode, currency_mode
+       FROM payment_gateways
+       WHERE is_active = 1 AND is_verified_adapter = 1
+       ORDER BY is_default DESC, sort_order ASC, id ASC`
+    )
     .all();
   res.json({ gateways });
 });
 
-app.post('/api/orders', (req, res) => {
+app.post('/api/orders', async (req, res) => {
   const {
     sessionId,
     seatIds,
@@ -1182,8 +1214,15 @@ app.post('/api/orders', (req, res) => {
       let gatewayName = 'درگاه پرداخت امن تیکاما';
       if (finalPaymentMethod === 'online_gateway') {
         const gwRow = resolvedGatewayId
-          ? (db.prepare(`SELECT id, name FROM payment_gateways WHERE id = ? AND is_active = 1`).get(resolvedGatewayId) as { id: number; name: string } | undefined)
-          : (db.prepare(`SELECT id, name FROM payment_gateways WHERE is_active = 1 ORDER BY is_default DESC LIMIT 1`).get() as { id: number; name: string } | undefined);
+          ? (db
+              .prepare(`SELECT id, name, is_active, is_verified_adapter FROM payment_gateways WHERE id = ?`)
+              .get(resolvedGatewayId) as { id: number; name: string; is_active: number; is_verified_adapter: number } | undefined)
+          : (db
+              .prepare(`SELECT id, name, is_active, is_verified_adapter FROM payment_gateways WHERE is_active = 1 AND is_verified_adapter = 1 ORDER BY is_default DESC, sort_order ASC, id ASC LIMIT 1`)
+              .get() as { id: number; name: string; is_active: number; is_verified_adapter: number } | undefined);
+        if (resolvedGatewayId && (!gwRow || !gwRow.is_active || !gwRow.is_verified_adapter)) {
+          throw new Error('درگاه پرداخت انتخاب‌شده فعال یا تاییدشده نیست.');
+        }
         if (gwRow) {
           resolvedGatewayId = gwRow.id;
           gatewayName = gwRow.name;
@@ -1270,6 +1309,22 @@ app.post('/api/orders', (req, res) => {
     });
 
     const result = createOrderTx.immediate();
+    if (finalPaymentMethod === 'online_gateway') {
+      const ordObj = result.order as Record<string, any>;
+      const gwRow = ordObj.gateway_id
+        ? (db.prepare('SELECT * FROM payment_gateways WHERE id = ?').get(ordObj.gateway_id) as Record<string, any> | undefined)
+        : undefined;
+      try {
+        const payment = await initiateRealPaymentForOrder(ordObj, gwRow, req);
+        const freshOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(ordObj.id);
+        res.json({ order: freshOrder, payment });
+        return;
+      } catch (gwErr: any) {
+        cancelConflictedOrder(Number(ordObj.id), String(ordObj.payment_authority || ''), gwErr?.message || 'خطا در اتصال به درگاه پرداخت');
+        res.status(502).json({ error: gwErr?.message || 'امکان اتصال به درگاه پرداخت بانکی فراهم نشد.' });
+        return;
+      }
+    }
     res.json(result);
   } catch (err: unknown) {
     res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در ثبت سفارش' });
@@ -1307,7 +1362,8 @@ function finalizeOrderSettlementTx(
   outcome: 'success' | 'fail',
   authority: string,
   actorUser: { id: number; full_name: string } | null,
-  reqIp: string | undefined
+  reqIp: string | undefined,
+  externalRefId?: string
 ) {
   const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as
     | {
@@ -1426,7 +1482,10 @@ function finalizeOrderSettlementTx(
     }
   }
 
-  const refId = `REF-${crypto.randomInt(10000000, 99999999)}`;
+  const refId =
+    externalRefId && String(externalRefId).trim()
+      ? String(externalRefId).trim()
+      : `REF-${crypto.randomInt(10000000, 99999999)}`;
   // Generate ONE cryptographically random, globally unique 8-digit numeric ticket number shared by all seats of this order (idempotent!)
   const sharedTicketNumber =
     order.ticket_number && /^\d{8}$/.test(String(order.ticket_number))
@@ -1577,6 +1636,25 @@ function finalizeOrderSettlementTx(
     { refId, authority, ticketNumber: sharedTicketNumber, total: order.total_toman, issuedTicketCount: issuedIds.length },
     reqIp
   );
+
+  upsertContactAndLink({
+    firstName: (order as any).buyer_first_name || '',
+    lastName: (order as any).buyer_last_name || '',
+    fullName: order.buyer_name,
+    mobile: order.buyer_mobile,
+    email: (order as any).buyer_email || '',
+    source: (order as any).channel || 'online',
+    consentSource: 'order_checkout',
+    eventId: order.event_id,
+    sessionId: order.session_id,
+    orderId,
+    ticketId: issuedIds[0] || null,
+    relationType: (order as any).is_guest ? 'guest_ticket' : order.rep_id ? 'rep_sale' : 'purchase',
+    eventTitleSnapshot: event.title,
+    sessionTitleSnapshot: (session as any).title || '',
+    sessionJalaliSnapshot: session.jalali_date,
+    restoreIfDeleted: true,
+  });
 
   return { failed: false, verified: true, refId, order: db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId), tickets: issuedTickets };
 }
@@ -1738,6 +1816,211 @@ app.post('/api/payments/verify', requireAuth, async (req, res) => {
     }
     res.status(err?.statusCode || 409).json({ error: err instanceof Error ? err.message : 'خطا در استعلام و تأیید پرداخت' });
   }
+});
+
+// Real Bank Gateway Callback Endpoint (supports GET & POST from ZarinPal, PayPing, SEP, PayStar)
+app.all(['/api/payments/callback/:provider', '/api/payments/callback'], async (req, res) => {
+  try {
+    const payload = {
+      ...(req.query || {}),
+      ...(req.body && typeof req.body === 'object' ? req.body : {}),
+    };
+    const outcome = await processGatewayCallbackAndVerify(String(req.params.provider || ''), payload, req, {
+      finalizeOrderSettlementTx,
+      cancelConflictedOrder,
+    });
+
+    const wantsJson =
+      req.query.format === 'json' ||
+      (String(req.headers.accept || '').includes('application/json') && !String(req.headers.accept || '').includes('text/html'));
+    if (wantsJson) {
+      res.json(outcome);
+      return;
+    }
+
+    const qs = new URLSearchParams({
+      status: outcome.status,
+      order: outcome.orderNumber || '',
+      ref: outcome.refId || '',
+      tx: String(outcome.txId || ''),
+      msg: outcome.message || '',
+    });
+    res.redirect(302, `/payment-result?${qs.toString()}`);
+  } catch (err: any) {
+    const qs = new URLSearchParams({
+      status: 'failed',
+      msg: err?.message || 'خطا در پردازش بازگشت از درگاه بانکی',
+    });
+    res.redirect(302, `/payment-result?${qs.toString()}`);
+  }
+});
+
+// Load authorized payment result + issued tickets with QR for PaymentResultView
+app.get('/api/payments/result/:orderNumber', requireAuth, async (req, res) => {
+  const orderNumber = String(req.params.orderNumber || '').trim();
+  const order = db
+    .prepare(
+      `SELECT o.*, e.title as event_title, e.venue_name, e.city, e.address, e.cover_image,
+              s.title as session_title, s.session_date, s.jalali_date, s.start_time
+       FROM orders o
+       JOIN events e ON e.id = o.event_id
+       JOIN event_sessions s ON s.id = o.session_id
+       WHERE o.order_number = ?`
+    )
+    .get(orderNumber) as Record<string, any> | undefined;
+
+  if (!order) {
+    res.status(404).json({ error: 'سفارش یافت نشد.' });
+    return;
+  }
+
+  const user = req.authUser!;
+  const isOwner =
+    user.role === 'super_admin' ||
+    order.user_id === user.id ||
+    (order.buyer_mobile && order.buyer_mobile === user.mobile) ||
+    (user.rep_id && order.rep_id === user.rep_id);
+  if (!isOwner) {
+    res.status(403).json({ error: 'دسترسی غیرمجاز به نتیجه این سفارش.' });
+    return;
+  }
+
+  const transaction = db
+    .prepare(
+      `SELECT pt.id, pt.gateway_id, pt.provider_code, pt.amount_toman, pt.paid_amount_rial, pt.fee_toman,
+              pt.authority, pt.res_num, pt.ref_id, pt.rrn, pt.trace_no, pt.masked_pan,
+              pt.status, pt.gateway_state, pt.error_message, pt.verified_at, pt.reversed_at, pt.created_at,
+              pg.name as gateway_name
+       FROM payment_transactions pt
+       LEFT JOIN payment_gateways pg ON pg.id = pt.gateway_id
+       WHERE pt.order_id = ?
+       ORDER BY pt.id DESC LIMIT 1`
+    )
+    .get(order.id) as Record<string, any> | undefined;
+
+  let tickets: Record<string, any>[] = [];
+  if (order.status === 'paid' || order.status === 'completed') {
+    const rawTickets = db
+      .prepare(
+        `SELECT t.*, e.title as event_title, e.poster_image, e.cover_image,
+                e.venue_name, e.complex_name, e.province, e.district, e.city, e.address, e.venue_phone,
+                e.pre_show_notice_html, e.pre_show_notice_style_json,
+                s.title as session_title, s.session_date, s.jalali_date, s.start_time, o.order_number, o.ticket_number as order_ticket_number
+         FROM tickets t
+         JOIN events e ON e.id = t.event_id
+         JOIN event_sessions s ON s.id = t.session_id
+         LEFT JOIN orders o ON o.id = t.order_id
+         WHERE t.order_id = ? AND t.deleted_at IS NULL
+         ORDER BY CASE WHEN COALESCE(t.row_label, '') = '' THEN 1 ELSE 0 END, t.row_label ASC, CAST(t.seat_number AS INTEGER) ASC, t.id ASC`
+      )
+      .all(order.id) as Record<string, any>[];
+    tickets = await Promise.all(
+      rawTickets.map(async (t) => {
+        const dp = formatJalaliSessionDate(String(t.session_date || ''), String(t.jalali_date || ''));
+        return {
+          ...t,
+          ticket_number: String(t.ticket_number || t.order_ticket_number || ''),
+          weekday_fa: dp.weekdayFa,
+          formatted_date_fa: dp.fullDateFa,
+          qrDataUrl: await QRCode.toDataURL(String(t.qr_token), { width: 260, margin: 1, errorCorrectionLevel: 'M' }),
+        };
+      })
+    );
+  }
+
+  res.json({ order, transaction: transaction || null, tickets });
+});
+
+// User/Admin transaction re-inquiry (for PayPing 202/502 verifying state or interrupted callbacks)
+app.post('/api/payments/transactions/:id/inquire', requireAuth, async (req, res) => {
+  const txId = Number(req.params.id);
+  const txRow = db
+    .prepare(`SELECT pt.id, o.user_id, o.rep_id, o.buyer_mobile, o.id as order_id FROM payment_transactions pt JOIN orders o ON o.id = pt.order_id WHERE pt.id = ?`)
+    .get(txId) as { id: number; user_id: number | null; rep_id: number | null; buyer_mobile: string; order_id: number } | undefined;
+  if (!txRow) {
+    res.status(404).json({ error: 'تراکنش یافت نشد.' });
+    return;
+  }
+  const user = req.authUser!;
+  const isAllowed =
+    user.role === 'super_admin' ||
+    txRow.user_id === user.id ||
+    txRow.buyer_mobile === user.mobile ||
+    (user.rep_id && txRow.rep_id === user.rep_id);
+  if (!isAllowed) {
+    res.status(403).json({ error: 'دسترسی غیرمجاز به استعلام این تراکنش.' });
+    return;
+  }
+  try {
+    const out = await reInquireTransactionById(txId, req, { finalizeOrderSettlementTx, cancelConflictedOrder });
+    res.json(out);
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || 'خطا در استعلام مجدد تراکنش از درگاه بانکی.' });
+  }
+});
+
+app.post('/api/admin/payments/transactions/:id/inquire', requireSuperAdmin, async (req, res) => {
+  try {
+    const out = await reInquireTransactionById(Number(req.params.id), req, { finalizeOrderSettlementTx, cancelConflictedOrder });
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'payment_tx_reinquired', 'payment_transaction', Number(req.params.id), out, req.ip);
+    res.json(out);
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || 'خطا در استعلام مجدد تراکنش.' });
+  }
+});
+
+app.post('/api/admin/payments/transactions/:id/reverse', requireSuperAdmin, async (req, res) => {
+  const txId = Number(req.params.id);
+  const txRow = db
+    .prepare(`SELECT pt.*, o.status as order_status, o.session_id, o.ticket_count, o.discount_code FROM payment_transactions pt JOIN orders o ON o.id = pt.order_id WHERE pt.id = ?`)
+    .get(txId) as Record<string, any> | undefined;
+  if (!txRow) {
+    res.status(404).json({ error: 'تراکنش یافت نشد.' });
+    return;
+  }
+  const gwRow = txRow.gateway_id
+    ? (db.prepare(`SELECT * FROM payment_gateways WHERE id = ?`).get(txRow.gateway_id) as Record<string, any> | undefined)
+    : undefined;
+  if (!gwRow) {
+    res.status(400).json({ error: 'اطلاعات درگاه این تراکنش یافت نشد.' });
+    return;
+  }
+  const gw = hydratePaymentGatewayConfig(gwRow);
+  const adapter = getPaymentAdapter(gw.provider_code);
+  const rev = await adapter.reverseTransaction(gw, String(txRow.authority || ''), String(txRow.rrn || txRow.ref_id || ''));
+  if (!rev.ok) {
+    res.status(400).json({ error: rev.message || 'برگشت تراکنش از سوی درگاه تایید نشد.' });
+    return;
+  }
+
+  const revTx = db.transaction(() => {
+    db.prepare(
+      `UPDATE payment_transactions SET status = 'reversed', reversed_at = datetime('now'), error_message = ? WHERE id = ?`
+    ).run(`برگشت توسط مدیر: ${rev.message}`, txId);
+
+    if (txRow.order_status === 'paid' || txRow.order_status === 'completed') {
+      db.prepare(`UPDATE orders SET status = 'refunded' WHERE id = ?`).run(txRow.order_id);
+      db.prepare(`UPDATE tickets SET status = 'refunded' WHERE order_id = ?`).run(txRow.order_id);
+      db.prepare(`UPDATE hall_seats SET status = 'available', order_id = NULL WHERE order_id = ?`).run(txRow.order_id);
+      db.prepare(`UPDATE event_sessions SET sold_count = MAX(0, sold_count - ?), status = 'on_sale' WHERE id = ?`).run(
+        Number(txRow.ticket_count || 0),
+        txRow.session_id
+      );
+    } else if (txRow.order_status === 'pending_payment') {
+      db.prepare(`UPDATE orders SET status = 'cancelled' WHERE id = ?`).run(txRow.order_id);
+    }
+
+    db.prepare(`INSERT INTO order_status_history (order_id, from_status, to_status, note, actor_user_id) VALUES (?, ?, 'refunded', ?, ?)`).run(
+      txRow.order_id,
+      txRow.order_status,
+      rev.message,
+      req.authUser!.id
+    );
+  });
+  revTx.immediate();
+
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'payment_tx_reversed', 'payment_transaction', txId, { ok: rev.ok, message: rev.message }, req.ip);
+  res.json({ ok: true, message: rev.message });
 });
 
 // Complete Payment -> Supports offline channels (box_office / rep) & verified online authorities
@@ -3181,7 +3464,11 @@ app.get('/api/admin/users', requireSuperAdmin, (_req, res) => {
     .prepare(
       `SELECT u.id, u.full_name, u.username, u.mobile, u.email, u.role, u.is_active, u.created_at, u.last_login_at,
               (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) as order_count
-       FROM users u ORDER BY u.id DESC`
+       FROM users u
+       WHERE NOT EXISTS (
+         SELECT 1 FROM sales_representatives sr WHERE sr.user_id = u.id AND sr.deleted_at IS NOT NULL
+       )
+       ORDER BY u.id DESC`
     )
     .all();
   res.json({ users });
@@ -3193,153 +3480,267 @@ app.put('/api/admin/users/:id/toggle', requireSuperAdmin, (req, res) => {
     res.status(400).json({ error: 'امکان غیرفعال کردن حساب مدیر اصلی فعلی وجود ندارد.' });
     return;
   }
-  const u = db.prepare('SELECT is_active FROM users WHERE id = ?').get(id) as { is_active: number } | undefined;
+  const u = db.prepare('SELECT id, role, is_active FROM users WHERE id = ?').get(id) as
+    | { id: number; role: string; is_active: number }
+    | undefined;
   if (!u) {
     res.status(404).json({ error: 'کاربر یافت نشد.' });
     return;
   }
+  if (u.role === 'sales_rep') {
+    const deletedRep = db
+      .prepare('SELECT id FROM sales_representatives WHERE user_id = ? AND deleted_at IS NOT NULL')
+      .get(id);
+    if (deletedRep) {
+      res.status(400).json({ error: 'این حساب نماینده به‌صورت دائمی حذف شده و قابل فعال‌سازی مجدد نیست.' });
+      return;
+    }
+  }
   const next = u.is_active ? 0 : 1;
   db.prepare('UPDATE users SET is_active = ? WHERE id = ?').run(next, id);
+  if (u.role === 'sales_rep') {
+    db.prepare('UPDATE sales_representatives SET is_active = ? WHERE user_id = ? AND deleted_at IS NULL').run(next, id);
+  }
   writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'user_toggle_active', 'user', id, { is_active: next }, req.ip);
   res.json({ ok: true, is_active: next });
 });
 
-// Sales Representatives & Granular RBAC Management
+// Sales Representatives & Granular RBAC Management (Zero Commissions)
 app.get('/api/admin/representatives', requireSuperAdmin, (_req, res) => {
   const reps = db
     .prepare(
-      `SELECT sr.*, u.full_name, u.username, u.mobile, u.email, u.is_active as user_active,
+      `SELECT sr.id, sr.user_id, sr.rep_code, sr.permission_group_id, sr.custom_permissions_json,
+              sr.allowed_event_ids_json, sr.original_username, sr.started_at, sr.is_active, sr.notes,
+              u.full_name, u.username, u.is_active as user_active,
               pg.name as group_name, pg.permissions_json as group_permissions_json,
               (SELECT COALESCE(SUM(total_toman), 0) FROM orders o WHERE o.rep_id = sr.id AND o.status IN ('paid','completed')) as total_sales,
-              (SELECT COALESCE(SUM(CASE WHEN status = 'calculated' THEN commission_toman ELSE 0 END), 0) FROM commissions cm WHERE cm.rep_id = sr.id) as unsettled_commission,
-              (SELECT COALESCE(SUM(CASE WHEN status = 'settled' THEN commission_toman ELSE 0 END), 0) FROM commissions cm WHERE cm.rep_id = sr.id) as settled_commission
+              (SELECT COUNT(*) FROM tickets t WHERE t.issued_by_rep_id = sr.id AND t.status IN ('valid', 'used')) as tickets_issued_count
        FROM sales_representatives sr
        JOIN users u ON u.id = sr.user_id
        LEFT JOIN permission_groups pg ON pg.id = sr.permission_group_id
+       WHERE sr.deleted_at IS NULL
        ORDER BY sr.id DESC`
     )
     .all();
 
   const groups = db.prepare('SELECT * FROM permission_groups ORDER BY id ASC').all();
-  const settlements = db
-    .prepare(
-      `SELECT cs.*, sr.rep_code, u.full_name as rep_name
-       FROM commission_settlements cs
-       JOIN sales_representatives sr ON sr.id = cs.rep_id
-       JOIN users u ON u.id = sr.user_id
-       ORDER BY cs.created_at DESC LIMIT 30`
-    )
-    .all();
-
-  res.json({ reps, groups, settlements, allPermissions: ALL_REP_PERMISSIONS });
+  res.json({ reps, groups, allPermissions: ALL_REP_PERMISSIONS });
 });
 
 app.post('/api/admin/representatives', requireSuperAdmin, (req, res) => {
   const b = req.body || {};
-  if (!b.full_name || !b.mobile || !b.username || !b.password || String(b.password).length < 6) {
-    res.status(400).json({ error: 'نام، موبایل، نام کاربری و رمز عبور (حداقل ۶ کاراکتر) نماینده الزامی است.' });
+  const cleanUsername = String(b.username || '').trim();
+  const rawPassword = String(b.password || '');
+  if (cleanUsername.length < 3 || rawPassword.length < 6) {
+    res.status(400).json({ error: 'نام کاربری (حداقل ۳ کاراکتر) و رمز عبور (حداقل ۶ کاراکتر) الزامی هستند.' });
     return;
   }
+
+  const dupUser = db.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?)').get(cleanUsername);
+  if (dupUser) {
+    res.status(409).json({ error: 'این نام کاربری قبلاً در سیستم ثبت شده است.' });
+    return;
+  }
+
+  const displayName = b.full_name ? String(b.full_name).trim() : cleanUsername;
+  const syntheticMobile = b.mobile ? String(b.mobile).trim() : `REP-${Date.now().toString().slice(-6)}-${crypto.randomInt(1000, 9999)}`;
+
   try {
     const repTx = db.transaction(() => {
-      const hash = hashPassword(String(b.password));
+      const hash = hashPassword(rawPassword);
       const uInfo = db
-        .prepare(`INSERT INTO users (full_name, username, mobile, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, 'sales_rep', 1)`)
-        .run(String(b.full_name).trim(), String(b.username).trim(), String(b.mobile).trim(), b.email ? String(b.email).trim() : null, hash);
+        .prepare(
+          `INSERT INTO users (full_name, username, mobile, email, password_hash, role, is_active)
+           VALUES (?, ?, ?, ?, ?, 'sales_rep', 1)`
+        )
+        .run(displayName, cleanUsername, syntheticMobile, b.email ? String(b.email).trim() : null, hash);
       const userId = Number(uInfo.lastInsertRowid);
-      const repCode = b.rep_code ? String(b.rep_code).trim().toUpperCase() : `REP-${crypto.randomInt(1000, 9999)}`;
+
+      let repCode = b.rep_code ? String(b.rep_code).trim().toUpperCase() : `REP-${crypto.randomInt(1000, 9999)}`;
+      while (db.prepare('SELECT 1 FROM sales_representatives WHERE rep_code = ?').get(repCode)) {
+        repCode = `REP-${crypto.randomInt(10000, 99999)}`;
+      }
+
+      const groupId = b.permission_group_id ? Number(b.permission_group_id) : null;
+      const customPerms = Array.isArray(b.custom_permissions) ? b.custom_permissions.map(String) : [];
+      const allowedEventIds = Array.isArray(b.allowed_event_ids)
+        ? b.allowed_event_ids.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)
+        : [];
 
       const rInfo = db
         .prepare(
           `INSERT INTO sales_representatives (
             user_id, rep_code, permission_group_id, custom_permissions_json, allowed_event_ids_json,
-            commission_type, commission_rate, fixed_amount_toman, settlement_iban, settlement_bank, notes
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            original_username, is_active, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
         )
         .run(
           userId,
           repCode,
-          b.permission_group_id ? Number(b.permission_group_id) : 1,
-          JSON.stringify(Array.isArray(b.custom_permissions) ? b.custom_permissions : []),
-          JSON.stringify(Array.isArray(b.allowed_event_ids) ? b.allowed_event_ids.map(Number) : []),
-          b.commission_type || 'percent',
-          Number(b.commission_rate ?? 8),
-          Number(b.fixed_amount_toman ?? 0),
-          b.settlement_iban || '',
-          b.settlement_bank || '',
-          b.notes || ''
+          groupId,
+          JSON.stringify(customPerms),
+          JSON.stringify(allowedEventIds),
+          cleanUsername,
+          String(b.notes || '')
         );
 
-      writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'rep_created', 'representative', Number(rInfo.lastInsertRowid), { repCode, mobile: b.mobile }, req.ip);
-      return Number(rInfo.lastInsertRowid);
+      const repId = Number(rInfo.lastInsertRowid);
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.full_name,
+        'rep_created',
+        'representative',
+        repId,
+        { repCode, username: cleanUsername, permission_group_id: groupId, allowed_event_ids: allowedEventIds },
+        req.ip
+      );
+      return repId;
     });
     const id = repTx.immediate();
-    res.json({ ok: true, id });
+    res.status(201).json({ ok: true, id });
   } catch {
-    res.status(409).json({ error: 'نام کاربری، شماره موبایل یا کد نمایندگی تکراری است.' });
+    res.status(409).json({ error: 'نام کاربری یا کد نمایندگی تکراری است.' });
   }
 });
 
 app.put('/api/admin/representatives/:id', requireSuperAdmin, (req, res) => {
   const id = Number(req.params.id);
   const b = req.body || {};
-  db.prepare(
-    `UPDATE sales_representatives SET
-      permission_group_id = COALESCE(?, permission_group_id),
-      custom_permissions_json = COALESCE(?, custom_permissions_json),
-      allowed_event_ids_json = COALESCE(?, allowed_event_ids_json),
-      commission_type = COALESCE(?, commission_type),
-      commission_rate = COALESCE(?, commission_rate),
-      fixed_amount_toman = COALESCE(?, fixed_amount_toman),
-      settlement_iban = COALESCE(?, settlement_iban),
-      is_active = COALESCE(?, is_active),
-      notes = COALESCE(?, notes)
-     WHERE id = ?`
-  ).run(
-    b.permission_group_id ?? null,
-    Array.isArray(b.custom_permissions) ? JSON.stringify(b.custom_permissions) : null,
-    Array.isArray(b.allowed_event_ids) ? JSON.stringify(b.allowed_event_ids.map(Number)) : null,
-    b.commission_type ?? null,
-    b.commission_rate ?? null,
-    b.fixed_amount_toman ?? null,
-    b.settlement_iban ?? null,
-    b.is_active !== undefined ? (b.is_active ? 1 : 0) : null,
-    b.notes ?? null,
-    id
-  );
-  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'rep_permissions_updated', 'representative', id, b, req.ip);
-  res.json({ ok: true });
-});
 
-app.post('/api/admin/representatives/:id/settle', requireSuperAdmin, (req, res) => {
-  const repId = Number(req.params.id);
-  const referenceNumber = String(req.body?.reference_number || `STL-${Date.now().toString().slice(-6)}`);
-  const note = String(req.body?.note || 'تسویه پورسانت نماینده');
+  const existing = db
+    .prepare(
+      `SELECT sr.id, sr.user_id, sr.is_active, sr.deleted_at, u.username
+       FROM sales_representatives sr
+       JOIN users u ON u.id = sr.user_id
+       WHERE sr.id = ? AND sr.deleted_at IS NULL`
+    )
+    .get(id) as { id: number; user_id: number; is_active: number; deleted_at: string | null; username: string | null } | undefined;
 
-  const settleTx = db.transaction(() => {
-    const unpaid = db.prepare(`SELECT id, commission_toman FROM commissions WHERE rep_id = ? AND status = 'calculated'`).all(repId) as {
-      id: number;
-      commission_toman: number;
-    }[];
-    const total = unpaid.reduce((acc, r) => acc + r.commission_toman, 0);
-    if (total <= 0) throw new Error('پورسانت تسویه‌نشده‌ای برای این نماینده وجود ندارد.');
+  if (!existing) {
+    res.status(404).json({ error: 'نماینده فروش یافت نشد.' });
+    return;
+  }
 
-    const info = db
-      .prepare(`INSERT INTO commission_settlements (rep_id, amount_toman, reference_number, note, settled_by_user_id) VALUES (?, ?, ?, ?, ?)`)
-      .run(repId, total, referenceNumber, note, req.authUser!.id);
-    const settleId = Number(info.lastInsertRowid);
+  if (b.username !== undefined) {
+    const cleanUsername = String(b.username).trim();
+    if (cleanUsername.length < 3) {
+      res.status(400).json({ error: 'نام کاربری باید حداقل ۳ کاراکتر باشد.' });
+      return;
+    }
+    const conflict = db
+      .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?')
+      .get(cleanUsername, existing.user_id);
+    if (conflict) {
+      res.status(409).json({ error: 'این نام کاربری قبلاً برای حساب دیگری ثبت شده است.' });
+      return;
+    }
+  }
 
-    db.prepare(`UPDATE commissions SET status = 'settled', settlement_id = ? WHERE rep_id = ? AND status = 'calculated'`).run(settleId, repId);
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'commission_settled', 'representative', repId, { total, referenceNumber }, req.ip);
-    return { total, settleId };
-  });
+  if (b.password !== undefined && String(b.password).length > 0 && String(b.password).length < 6) {
+    res.status(400).json({ error: 'رمز عبور جدید باید حداقل ۶ کاراکتر باشد.' });
+    return;
+  }
 
   try {
-    const result = settleTx.immediate();
-    res.json({ ok: true, ...result });
-  } catch (err: unknown) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'خطا در تسویه' });
+    const updateTx = db.transaction(() => {
+      if (b.username !== undefined) {
+        const cleanUsername = String(b.username).trim();
+        // Update active display/login name while keeping historical original_username & rep_username_snapshot untouched
+        db.prepare('UPDATE users SET username = ?, full_name = ? WHERE id = ?').run(cleanUsername, cleanUsername, existing.user_id);
+      }
+
+      if (b.password !== undefined && String(b.password).length >= 6) {
+        const hash = hashPassword(String(b.password));
+        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, existing.user_id);
+      }
+
+      if (b.is_active !== undefined) {
+        const nextActive = b.is_active ? 1 : 0;
+        db.prepare('UPDATE users SET is_active = ? WHERE id = ?').run(nextActive, existing.user_id);
+      }
+
+      const hasGroupField = Object.prototype.hasOwnProperty.call(b, 'permission_group_id');
+      const nextGroupId = hasGroupField ? (b.permission_group_id ? Number(b.permission_group_id) : null) : undefined;
+      const customPermsJson = Array.isArray(b.custom_permissions) ? JSON.stringify(b.custom_permissions.map(String)) : null;
+      const allowedEventsJson = Array.isArray(b.allowed_event_ids)
+        ? JSON.stringify(b.allowed_event_ids.map(Number).filter((n: number) => Number.isFinite(n) && n > 0))
+        : null;
+      const nextActiveVal = b.is_active !== undefined ? (b.is_active ? 1 : 0) : null;
+
+      if (hasGroupField) {
+        db.prepare(
+          `UPDATE sales_representatives SET
+            permission_group_id = ?,
+            custom_permissions_json = COALESCE(?, custom_permissions_json),
+            allowed_event_ids_json = COALESCE(?, allowed_event_ids_json),
+            is_active = COALESCE(?, is_active),
+            notes = COALESCE(?, notes)
+           WHERE id = ?`
+        ).run(nextGroupId, customPermsJson, allowedEventsJson, nextActiveVal, b.notes ?? null, id);
+      } else {
+        db.prepare(
+          `UPDATE sales_representatives SET
+            custom_permissions_json = COALESCE(?, custom_permissions_json),
+            allowed_event_ids_json = COALESCE(?, allowed_event_ids_json),
+            is_active = COALESCE(?, is_active),
+            notes = COALESCE(?, notes)
+           WHERE id = ?`
+        ).run(customPermsJson, allowedEventsJson, nextActiveVal, b.notes ?? null, id);
+      }
+
+      const safeLogDetails = { ...b };
+      if ('password' in safeLogDetails) safeLogDetails.password = '[REDACTED]';
+      writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'rep_updated', 'representative', id, safeLogDetails, req.ip);
+    });
+
+    updateTx.immediate();
+    res.json({ ok: true });
+  } catch {
+    res.status(409).json({ error: 'خطا در به‌روزرسانی اطلاعات نماینده فروش.' });
   }
+});
+
+app.delete('/api/admin/representatives/:id', requireSuperAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db
+    .prepare(
+      `SELECT sr.id, sr.user_id, sr.rep_code, u.username
+       FROM sales_representatives sr
+       JOIN users u ON u.id = sr.user_id
+       WHERE sr.id = ? AND sr.deleted_at IS NULL`
+    )
+    .get(id) as { id: number; user_id: number; rep_code: string; username: string | null } | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'نماینده فروش یافت نشد یا قبلاً حذف شده است.' });
+    return;
+  }
+
+  const deleteTx = db.transaction(() => {
+    db.prepare(
+      `UPDATE sales_representatives
+       SET is_active = 0, deleted_at = datetime('now'), deleted_by_user_id = ?
+       WHERE id = ?`
+    ).run(req.authUser!.id, id);
+
+    db.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(existing.user_id);
+
+    writeAuditLog(
+      req.authUser!.id,
+      req.authUser!.full_name,
+      'rep_soft_deleted',
+      'representative',
+      id,
+      { user_id: existing.user_id, rep_code: existing.rep_code, username: existing.username },
+      req.ip
+    );
+  });
+
+  deleteTx.immediate();
+  res.json({
+    ok: true,
+    message: 'حساب نماینده حذف و دسترسی ورود آن فوراً قطع شد (تمام سوابق فروش، بلیت‌ها و صندلی‌ها دست‌نخورده باقی ماندند).',
+  });
 });
 
 app.post('/api/admin/permission-groups', requireSuperAdmin, (req, res) => {
@@ -3358,9 +3759,18 @@ app.post('/api/admin/permission-groups', requireSuperAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-// Discounts Management
+// Discounts Management (Multi-Event Scope, Random Generator, Unlimited 0, Edit & Delete)
+app.get('/api/admin/discounts/generate-code', requireSuperAdmin, (_req, res) => {
+  try {
+    const code = generateUniqueDiscountCode('TKM', 8);
+    res.json({ code });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'خطا در تولید کد تخفیف' });
+  }
+});
+
 app.get('/api/admin/discounts', requireSuperAdmin, (_req, res) => {
-  const discounts = db
+  const rows = db
     .prepare(
       `SELECT d.*, e.title as event_title, sr.rep_code
        FROM discounts d
@@ -3368,85 +3778,387 @@ app.get('/api/admin/discounts', requireSuperAdmin, (_req, res) => {
        LEFT JOIN sales_representatives sr ON sr.id = d.rep_id
        ORDER BY d.id DESC`
     )
-    .all();
+    .all() as any[];
+
+  const deRows = db
+    .prepare(
+      `SELECT de.discount_id, de.event_id, ev.title as event_title
+       FROM discount_events de
+       JOIN events ev ON ev.id = de.event_id
+       ORDER BY ev.id ASC`
+    )
+    .all() as { discount_id: number; event_id: number; event_title: string }[];
+
+  const byDiscount = new Map<number, { ids: number[]; titles: string[] }>();
+  for (const row of deRows) {
+    const entry = byDiscount.get(row.discount_id) || { ids: [], titles: [] };
+    entry.ids.push(Number(row.event_id));
+    entry.titles.push(row.event_title);
+    byDiscount.set(row.discount_id, entry);
+  }
+
+  const discounts = rows.map((d) => {
+    const mapped = byDiscount.get(d.id);
+    const eventIds =
+      mapped && mapped.ids.length > 0
+        ? mapped.ids
+        : d.event_id && !Number(d.applies_to_all_events)
+          ? [Number(d.event_id)]
+          : [];
+    const eventTitles =
+      mapped && mapped.titles.length > 0
+        ? mapped.titles
+        : d.event_title && !Number(d.applies_to_all_events)
+          ? [d.event_title]
+          : [];
+    const appliesAll =
+      d.applies_to_all_events !== null && d.applies_to_all_events !== undefined
+        ? Number(d.applies_to_all_events) === 1
+        : eventIds.length === 0;
+
+    return {
+      ...d,
+      applies_to_all_events: appliesAll ? 1 : 0,
+      event_ids: appliesAll ? [] : eventIds,
+      event_titles: appliesAll ? [] : eventTitles,
+    };
+  });
+
   res.json({ discounts });
 });
 
 app.post('/api/admin/discounts', requireSuperAdmin, (req, res) => {
-  const { code, type, value, event_id, rep_id, max_uses, per_customer_limit, starts_at, ends_at } = req.body || {};
-  if (!code || !value) {
-    res.status(400).json({ error: 'کد و مقدار تخفیف الزامی است.' });
+  const b = req.body || {};
+  const cleanCode = String(b.code || '').trim().toUpperCase();
+  const discType = b.type === 'fixed' ? 'fixed' : 'percent';
+  const discValue = Number(b.value || 0);
+
+  if (cleanCode.length < 2 || !Number.isFinite(discValue) || discValue <= 0) {
+    res.status(400).json({ error: 'کد تخفیف معتبر و مقدار مثبت الزامی است.' });
     return;
   }
+  if (discType === 'percent' && discValue > 100) {
+    res.status(400).json({ error: 'درصد تخفیف نمی‌تواند بیشتر از ۱۰۰ باشد.' });
+    return;
+  }
+
+  const rawEventIds = Array.isArray(b.event_ids)
+    ? Array.from(new Set(b.event_ids.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)))
+    : b.event_id
+      ? [Number(b.event_id)]
+      : [];
+
+  const appliesAll =
+    b.applies_to_all_events !== undefined ? Boolean(b.applies_to_all_events) : rawEventIds.length === 0;
+
+  if (!appliesAll && rawEventIds.length === 0) {
+    res.status(400).json({ error: 'حداقل یک رویداد انتخاب کنید یا گزینه «همه رویدادها» را فعال نمایید.' });
+    return;
+  }
+
+  const maxUses = Math.max(0, Number(b.max_uses ?? 0));
+  const perCustomerLimit = Math.max(0, Number(b.per_customer_limit ?? 0));
+  const isActive = b.is_active === false || b.is_active === 0 ? 0 : 1;
+
   try {
-    db.prepare(
-      `INSERT INTO discounts (code, type, value, event_id, rep_id, max_uses, per_customer_limit, starts_at, ends_at, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-    ).run(
-      String(code).trim().toUpperCase(),
-      type === 'fixed' ? 'fixed' : 'percent',
-      Number(value),
-      event_id ? Number(event_id) : null,
-      rep_id ? Number(rep_id) : null,
-      Number(max_uses || 100),
-      Number(per_customer_limit || 1),
-      starts_at || null,
-      ends_at || null
-    );
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'discount_created', 'discount', String(code).toUpperCase(), { type, value }, req.ip);
-    res.json({ ok: true });
+    const createDiscTx = db.transaction(() => {
+      const info = db
+        .prepare(
+          `INSERT INTO discounts (
+            code, type, value, event_id, applies_to_all_events, rep_id,
+            max_uses, per_customer_limit, starts_at, ends_at, is_active
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          cleanCode,
+          discType,
+          Math.round(discValue),
+          !appliesAll && rawEventIds.length === 1 ? rawEventIds[0] : null,
+          appliesAll ? 1 : 0,
+          b.rep_id ? Number(b.rep_id) : null,
+          maxUses,
+          perCustomerLimit,
+          b.starts_at || null,
+          b.ends_at || null,
+          isActive
+        );
+      const discId = Number(info.lastInsertRowid);
+
+      if (!appliesAll && rawEventIds.length > 0) {
+        const insDe = db.prepare('INSERT OR IGNORE INTO discount_events (discount_id, event_id) VALUES (?, ?)');
+        for (const eid of rawEventIds) {
+          insDe.run(discId, eid);
+        }
+      }
+
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.full_name,
+        'discount_created',
+        'discount',
+        discId,
+        { code: cleanCode, type: discType, value: discValue, max_uses: maxUses, applies_to_all_events: appliesAll, event_ids: rawEventIds },
+        req.ip
+      );
+      return discId;
+    });
+
+    const id = createDiscTx.immediate();
+    res.status(201).json({ ok: true, id });
   } catch {
     res.status(409).json({ error: 'این کد تخفیف قبلاً ثبت شده است.' });
   }
 });
 
-// Payment Gateways, SMS Gateways & WordPress Integration Bridge (Integrations Center)
-app.get('/api/admin/integrations', requireSuperAdmin, (_req, res) => {
-  const paymentRaw = db.prepare('SELECT * FROM payment_gateways ORDER BY is_default DESC, id ASC').all() as Record<string, unknown>[];
-  const paymentGateways = paymentRaw.map((g) => ({
-    ...g,
-    api_key_masked: maskSecret(decryptSecret(String(g.api_key_enc || ''))),
-    has_api_key: Boolean(g.api_key_enc),
-    api_key_enc: undefined,
-    password_enc: undefined,
-  }));
+app.put('/api/admin/discounts/:id', requireSuperAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const b = req.body || {};
+  const existing = db.prepare('SELECT * FROM discounts WHERE id = ?').get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'کد تخفیف یافت نشد.' });
+    return;
+  }
 
-  const smsRaw = db.prepare('SELECT * FROM sms_gateways ORDER BY is_default DESC, id ASC').all() as Record<string, unknown>[];
-  const smsGateways = smsRaw.map((g) => ({
-    ...g,
-    api_key_masked: maskSecret(decryptSecret(String(g.api_key_enc || ''))),
-    has_api_key: Boolean(g.api_key_enc),
-    api_key_enc: undefined,
-    password_enc: undefined,
-  }));
+  // Support quick active-status toggle
+  const keys = Object.keys(b);
+  if (keys.length === 1 && b.is_active !== undefined) {
+    const nextActive = b.is_active ? 1 : 0;
+    db.prepare('UPDATE discounts SET is_active = ? WHERE id = ?').run(nextActive, id);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'discount_toggle', 'discount', id, { is_active: nextActive }, req.ip);
+    res.json({ ok: true, is_active: nextActive });
+    return;
+  }
+
+  const cleanCode = b.code !== undefined ? String(b.code).trim().toUpperCase() : existing.code;
+  const discType = b.type !== undefined ? (b.type === 'fixed' ? 'fixed' : 'percent') : existing.type;
+  const discValue = b.value !== undefined ? Number(b.value) : Number(existing.value);
+
+  if (cleanCode.length < 2 || !Number.isFinite(discValue) || discValue <= 0) {
+    res.status(400).json({ error: 'کد تخفیف معتبر و مقدار مثبت الزامی است.' });
+    return;
+  }
+  if (discType === 'percent' && discValue > 100) {
+    res.status(400).json({ error: 'درصد تخفیف نمی‌تواند بیشتر از ۱۰۰ باشد.' });
+    return;
+  }
+
+  const rawEventIds = Array.isArray(b.event_ids)
+    ? Array.from(new Set(b.event_ids.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)))
+    : getDiscountEventIds(id, existing.event_id);
+
+  const appliesAll =
+    b.applies_to_all_events !== undefined
+      ? Boolean(b.applies_to_all_events)
+      : Boolean(existing.applies_to_all_events);
+
+  if (!appliesAll && rawEventIds.length === 0) {
+    res.status(400).json({ error: 'حداقل یک رویداد انتخاب کنید یا گزینه «همه رویدادها» را فعال نمایید.' });
+    return;
+  }
+
+  const maxUses = b.max_uses !== undefined ? Math.max(0, Number(b.max_uses)) : Number(existing.max_uses ?? 0);
+  const perCustomerLimit =
+    b.per_customer_limit !== undefined ? Math.max(0, Number(b.per_customer_limit)) : Number(existing.per_customer_limit ?? 0);
+  const startsAt = b.starts_at !== undefined ? b.starts_at || null : existing.starts_at;
+  const endsAt = b.ends_at !== undefined ? b.ends_at || null : existing.ends_at;
+  const isActive = b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active;
+
+  try {
+    const updTx = db.transaction(() => {
+      db.prepare(
+        `UPDATE discounts SET
+          code = ?, type = ?, value = ?,
+          event_id = ?, applies_to_all_events = ?,
+          max_uses = ?, per_customer_limit = ?,
+          starts_at = ?, ends_at = ?, is_active = ?
+         WHERE id = ?`
+      ).run(
+        cleanCode,
+        discType,
+        Math.round(discValue),
+        !appliesAll && rawEventIds.length === 1 ? rawEventIds[0] : null,
+        appliesAll ? 1 : 0,
+        maxUses,
+        perCustomerLimit,
+        startsAt,
+        endsAt,
+        isActive,
+        id
+      );
+
+      if (b.applies_to_all_events !== undefined || Array.isArray(b.event_ids)) {
+        db.prepare('DELETE FROM discount_events WHERE discount_id = ?').run(id);
+        if (!appliesAll && rawEventIds.length > 0) {
+          const insDe = db.prepare('INSERT OR IGNORE INTO discount_events (discount_id, event_id) VALUES (?, ?)');
+          for (const eid of rawEventIds) {
+            insDe.run(id, eid);
+          }
+        }
+      }
+
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.full_name,
+        'discount_updated',
+        'discount',
+        id,
+        { code: cleanCode, type: discType, value: discValue, max_uses: maxUses, applies_to_all_events: appliesAll, event_ids: rawEventIds, is_active: isActive },
+        req.ip
+      );
+    });
+    updTx.immediate();
+    res.json({ ok: true });
+  } catch {
+    res.status(409).json({ error: 'کد تخفیف تکراری است.' });
+  }
+});
+
+app.delete('/api/admin/discounts/:id', requireSuperAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT id, code FROM discounts WHERE id = ?').get(id) as { id: number; code: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'کد تخفیف یافت نشد.' });
+    return;
+  }
+
+  const delTx = db.transaction(() => {
+    db.prepare('DELETE FROM discount_events WHERE discount_id = ?').run(id);
+    db.prepare('DELETE FROM discounts WHERE id = ?').run(id);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'discount_deleted', 'discount', id, { code: existing.code }, req.ip);
+  });
+  delTx.immediate();
+  res.json({ ok: true });
+});
+
+const wpZipUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const okMime =
+      file.mimetype === 'application/zip' ||
+      file.mimetype === 'application/x-zip-compressed' ||
+      file.mimetype === 'application/octet-stream' ||
+      file.originalname.toLowerCase().endsWith('.zip');
+    if (okMime) cb(null, true);
+    else cb(new Error('فقط آپلود فایل با فرمت استاندارد ZIP مجاز است.'));
+  },
+});
+
+// Payment Gateways, SMS Gateways & WordPress Integration Bridge (Tikama Connect Center)
+app.get('/api/admin/integrations', requireSuperAdmin, (req, res) => {
+  const paymentRaw = db.prepare('SELECT * FROM payment_gateways ORDER BY sort_order ASC, is_default DESC, id ASC').all() as Record<string, any>[];
+  const paymentGateways = paymentRaw.map((g) => {
+    const extra = parseGatewayExtraJson(g.config_json);
+    const hydrated = hydratePaymentGatewayConfig(g);
+    const adapter = getPaymentAdapter(hydrated.provider_code);
+    return {
+      id: g.id,
+      name: g.name,
+      provider_code: g.provider_code,
+      adapter_type: g.adapter_type,
+      mode: hydrated.mode,
+      currency_mode: hydrated.currency_mode,
+      merchant_id: g.merchant_id || '',
+      terminal_id: g.terminal_id || '',
+      username: g.username || '',
+      callback_url: g.callback_url || '',
+      resolved_callback_url: buildGatewayCallbackUrl(req, hydrated),
+      endpoint_url: g.endpoint_url || '',
+      is_default: Boolean(g.is_default),
+      is_active: Boolean(g.is_active),
+      is_verified_adapter: adapter.isVerifiedAdapter,
+      sort_order: g.sort_order ?? 10,
+      last_status: g.last_status || '',
+      last_checked_at: g.last_checked_at || null,
+      api_key_masked: maskSecret(hydrated.api_key),
+      has_api_key: Boolean(hydrated.api_key),
+      has_password: Boolean(hydrated.password),
+      has_sign_key: Boolean(extra.sign_key_enc || hydrated.password),
+      has_required_credentials: adapter.hasRequiredCredentials(hydrated),
+      capabilities: adapter.capabilities,
+    };
+  });
+
+  const smsRaw = db.prepare('SELECT * FROM sms_gateways ORDER BY is_default DESC, id ASC').all() as Record<string, any>[];
+  const smsGateways = smsRaw.map((g) => {
+    const hydrated = hydrateSmsGatewayConfig(g);
+    const adapter = getSmsAdapter(hydrated.provider_code);
+    return {
+      id: g.id,
+      name: g.name,
+      provider_code: g.provider_code,
+      adapter_type: g.adapter_type,
+      api_variant: hydrated.api_variant,
+      username: g.username || '',
+      sender_number: g.sender_number || '',
+      endpoint_url: g.endpoint_url || '',
+      is_default: Boolean(g.is_default),
+      is_active: Boolean(g.is_active),
+      last_status: g.last_status || '',
+      last_checked_at: g.last_checked_at || null,
+      last_credit_amount: g.last_credit_amount ?? null,
+      last_credit_checked_at: g.last_credit_checked_at || null,
+      api_key_masked: maskSecret(hydrated.api_key),
+      has_api_key: Boolean(hydrated.api_key),
+      has_password: Boolean(hydrated.password),
+      has_required_credentials: adapter.hasRequiredCredentials(hydrated),
+      capabilities: adapter.capabilities,
+    };
+  });
 
   const smsTemplates = db.prepare('SELECT * FROM sms_templates ORDER BY id ASC').all();
-  const smsLogs = db.prepare('SELECT * FROM sms_logs ORDER BY id DESC LIMIT 40').all();
-  const paymentTx = db
+  const smsPatterns = db.prepare('SELECT * FROM sms_provider_patterns ORDER BY provider_code ASC, event_key ASC').all();
+  const smsLogs = db
     .prepare(
-      `SELECT pt.*, o.order_number, pg.name as gateway_name
-       FROM payment_transactions pt
-       JOIN orders o ON o.id = pt.order_id
-       LEFT JOIN payment_gateways pg ON pg.id = pt.gateway_id
-       ORDER BY pt.id DESC LIMIT 40`
+      `SELECT sl.*, sg.name as gateway_name, sg.provider_code as gateway_provider
+       FROM sms_logs sl
+       LEFT JOIN sms_gateways sg ON sg.id = sl.gateway_id
+       ORDER BY sl.id DESC LIMIT 60`
     )
     .all();
 
-  const wpRaw = db.prepare('SELECT * FROM wp_bridge_config WHERE id = 1').get() as Record<string, unknown>;
+  const paymentTx = db
+    .prepare(
+      `SELECT pt.id, pt.order_id, pt.gateway_id, pt.provider_code, pt.amount_toman, pt.paid_amount_rial, pt.fee_toman,
+              pt.authority, pt.res_num, pt.ref_id, pt.rrn, pt.trace_no, pt.masked_pan, pt.status, pt.gateway_state,
+              pt.error_message, pt.verified_at, pt.reversed_at, pt.created_at,
+              o.order_number, pg.name as gateway_name
+       FROM payment_transactions pt
+       JOIN orders o ON o.id = pt.order_id
+       LEFT JOIN payment_gateways pg ON pg.id = pt.gateway_id
+       ORDER BY pt.id DESC LIMIT 60`
+    )
+    .all();
+
+  const wpRaw = db.prepare('SELECT * FROM wp_bridge_config WHERE id = 1').get() as Record<string, any> | undefined;
   const wpBridge = {
-    ...wpRaw,
+    ...(wpRaw || {}),
     has_api_key: Boolean(wpRaw?.api_key_enc),
     has_signing_secret: Boolean(wpRaw?.signing_secret_enc),
     api_key_enc: undefined,
     signing_secret_enc: undefined,
   };
 
-  res.json({ paymentGateways, smsGateways, smsTemplates, smsLogs, paymentTx, wpBridge });
+  const pluginReports = db.prepare('SELECT * FROM plugin_inspector_reports ORDER BY id DESC LIMIT 15').all();
+
+  res.json({
+    paymentGateways,
+    smsGateways,
+    smsTemplates,
+    smsPatterns,
+    smsLogs,
+    paymentTx,
+    wpBridge,
+    pluginReports,
+    paymentAdaptersCatalog: listRegisteredPaymentAdapters(),
+    smsAdaptersCatalog: listRegisteredSmsAdapters(),
+  });
 });
 
 app.post('/api/admin/gateways/payment', requireSuperAdmin, (req, res) => {
   const b = req.body || {};
-  if (!b.name || !b.provider_code) {
+  const providerCode = String(b.provider_code || '').trim().toLowerCase();
+  if (!b.name || !providerCode) {
     res.status(400).json({ error: 'نام و شناسه ارائه‌دهنده درگاه الزامی است.' });
     return;
   }
@@ -3457,75 +4169,105 @@ app.post('/api/admin/gateways/payment', requireSuperAdmin, (req, res) => {
       return;
     }
   }
+
+  const adapter = getPaymentAdapter(providerCode);
+  const wantActive = Boolean(b.is_active);
+  if (wantActive && !adapter.isVerifiedAdapter) {
+    res.status(400).json({
+      error: `درگاه «${b.name}» در انتظار مستندات یا اطلاعات اتصال تاییدشده است و امکان فعال‌سازی آن در فروش واقعی وجود ندارد.`,
+    });
+    return;
+  }
+
+  const mode = b.mode === 'sandbox' ? 'sandbox' : 'live';
+  const currencyMode = b.currency_mode === 'IRR' ? 'IRR' : providerCode === 'sep' || providerCode === 'paystar' ? 'IRR' : 'IRT';
+
+  const existingExtra = b.id
+    ? parseGatewayExtraJson(
+        (db.prepare('SELECT config_json FROM payment_gateways WHERE id = ?').get(Number(b.id)) as { config_json?: string } | undefined)
+          ?.config_json
+      )
+    : {};
+  const nextExtra: Record<string, any> = { ...existingExtra };
+  if (b.sign_key && String(b.sign_key).trim()) {
+    nextExtra.sign_key_enc = encryptSecret(String(b.sign_key).trim());
+  }
+
   if (b.is_default) db.prepare('UPDATE payment_gateways SET is_default = 0').run();
 
   if (b.id) {
     db.prepare(
       `UPDATE payment_gateways SET
-        name = ?, provider_code = ?, adapter_type = ?, merchant_id = ?, terminal_id = ?, username = ?,
-        callback_url = ?, endpoint_url = ?, is_default = ?, is_active = ?,
+        name = ?, provider_code = ?, adapter_type = ?, mode = ?, currency_mode = ?,
+        merchant_id = ?, terminal_id = ?, username = ?, callback_url = ?, endpoint_url = ?,
+        config_json = ?, is_verified_adapter = ?, is_default = ?, is_active = ?,
         api_key_enc = CASE WHEN ? != '' THEN ? ELSE api_key_enc END,
         password_enc = CASE WHEN ? != '' THEN ? ELSE password_enc END
        WHERE id = ?`
     ).run(
       b.name,
-      b.provider_code,
+      providerCode,
       b.adapter_type || 'direct_api',
+      mode,
+      currencyMode,
       b.merchant_id || '',
       b.terminal_id || '',
       b.username || '',
       b.callback_url || '',
       b.endpoint_url || '',
+      JSON.stringify(nextExtra),
+      adapter.isVerifiedAdapter ? 1 : 0,
       b.is_default ? 1 : 0,
-      b.is_active ? 1 : 0,
+      wantActive ? 1 : 0,
       b.api_key || '',
-      b.api_key ? encryptSecret(String(b.api_key)) : '',
+      b.api_key ? encryptSecret(String(b.api_key).trim()) : '',
       b.password || '',
-      b.password ? encryptSecret(String(b.password)) : '',
+      b.password ? encryptSecret(String(b.password).trim()) : '',
       Number(b.id)
     );
   } else {
     db.prepare(
-      `INSERT INTO payment_gateways (name, provider_code, adapter_type, merchant_id, api_key_enc, terminal_id, username, password_enc, callback_url, endpoint_url, is_default, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO payment_gateways (
+        name, provider_code, adapter_type, mode, currency_mode, merchant_id, api_key_enc, terminal_id, username,
+        password_enc, callback_url, endpoint_url, config_json, is_verified_adapter, is_default, is_active, last_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       b.name,
-      b.provider_code,
+      providerCode,
       b.adapter_type || 'direct_api',
+      mode,
+      currencyMode,
       b.merchant_id || '',
-      b.api_key ? encryptSecret(String(b.api_key)) : '',
+      b.api_key ? encryptSecret(String(b.api_key).trim()) : '',
       b.terminal_id || '',
       b.username || '',
-      b.password ? encryptSecret(String(b.password)) : '',
+      b.password ? encryptSecret(String(b.password).trim()) : '',
       b.callback_url || '',
       b.endpoint_url || '',
+      JSON.stringify(nextExtra),
+      adapter.isVerifiedAdapter ? 1 : 0,
       b.is_default ? 1 : 0,
-      b.is_active ? 1 : 0
+      wantActive ? 1 : 0,
+      adapter.isVerifiedAdapter ? 'ready_for_credentials' : 'awaiting_docs'
     );
   }
-  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'payment_gateway_saved', 'payment_gateway', b.id || b.provider_code, { name: b.name }, req.ip);
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'payment_gateway_saved', 'payment_gateway', b.id || providerCode, { name: b.name, providerCode, mode, currencyMode }, req.ip);
   res.json({ ok: true });
 });
 
-app.post('/api/admin/gateways/payment/:id/test', requireSuperAdmin, (req, res) => {
+app.post('/api/admin/gateways/payment/:id/test', requireSuperAdmin, async (req, res) => {
   const id = Number(req.params.id);
-  const gw = db.prepare('SELECT * FROM payment_gateways WHERE id = ?').get(id) as
-    | { id: number; name: string; merchant_id: string; api_key_enc: string; adapter_type: string; endpoint_url: string }
-    | undefined;
-  if (!gw) {
+  const row = db.prepare('SELECT * FROM payment_gateways WHERE id = ?').get(id) as Record<string, any> | undefined;
+  if (!row) {
     res.status(404).json({ error: 'درگاه یافت نشد.' });
     return;
   }
-  const hasCreds = Boolean(gw.merchant_id || decryptSecret(gw.api_key_enc));
-  const status = hasCreds ? 'connected_verified' : 'missing_credentials';
-  db.prepare(`UPDATE payment_gateways SET last_status = ?, last_checked_at = datetime('now') WHERE id = ?`).run(status, id);
-  res.json({
-    ok: hasCreds,
-    status,
-    message: hasCreds
-      ? `پیکربندی آداپتور ${gw.name} و اعتبارنامه رمزنگاری‌شده با موفقیت بررسی شد.`
-      : `Merchant ID یا API Key برای ${gw.name} هنوز وارد نشده است.`,
-  });
+  const gw = hydratePaymentGatewayConfig(row);
+  const adapter = getPaymentAdapter(gw.provider_code);
+  const result = await adapter.testConnection(gw);
+  db.prepare(`UPDATE payment_gateways SET last_status = ?, last_checked_at = datetime('now') WHERE id = ?`).run(result.status, id);
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'payment_gateway_tested', 'payment_gateway', id, { status: result.status, ok: result.ok }, req.ip);
+  res.json(result);
 });
 
 app.delete('/api/admin/gateways/payment/:id', requireSuperAdmin, (req, res) => {
@@ -3535,7 +4277,8 @@ app.delete('/api/admin/gateways/payment/:id', requireSuperAdmin, (req, res) => {
 
 app.post('/api/admin/gateways/sms', requireSuperAdmin, (req, res) => {
   const b = req.body || {};
-  if (!b.name || !b.provider_code) {
+  const providerCode = String(b.provider_code || '').trim().toLowerCase();
+  if (!b.name || !providerCode) {
     res.status(400).json({ error: 'نام و شناسه سرویس پیامک الزامی است.' });
     return;
   }
@@ -3546,63 +4289,433 @@ app.post('/api/admin/gateways/sms', requireSuperAdmin, (req, res) => {
       return;
     }
   }
+  const apiVariant = String(b.api_variant || 'default').trim();
   if (b.is_default) db.prepare('UPDATE sms_gateways SET is_default = 0').run();
   if (b.id) {
     db.prepare(
       `UPDATE sms_gateways SET
-        name = ?, provider_code = ?, adapter_type = ?, username = ?, sender_number = ?, endpoint_url = ?, is_default = ?, is_active = ?,
+        name = ?, provider_code = ?, adapter_type = ?, api_variant = ?, username = ?, sender_number = ?, endpoint_url = ?, is_default = ?, is_active = ?,
         api_key_enc = CASE WHEN ? != '' THEN ? ELSE api_key_enc END,
         password_enc = CASE WHEN ? != '' THEN ? ELSE password_enc END
        WHERE id = ?`
     ).run(
       b.name,
-      b.provider_code,
+      providerCode,
       b.adapter_type || 'direct_api',
+      apiVariant,
       b.username || '',
       b.sender_number || '',
       b.endpoint_url || '',
       b.is_default ? 1 : 0,
       b.is_active ? 1 : 0,
       b.api_key || '',
-      b.api_key ? encryptSecret(String(b.api_key)) : '',
+      b.api_key ? encryptSecret(String(b.api_key).trim()) : '',
       b.password || '',
-      b.password ? encryptSecret(String(b.password)) : '',
+      b.password ? encryptSecret(String(b.password).trim()) : '',
       Number(b.id)
     );
   } else {
     db.prepare(
-      `INSERT INTO sms_gateways (name, provider_code, adapter_type, api_key_enc, username, password_enc, sender_number, endpoint_url, is_default, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO sms_gateways (name, provider_code, adapter_type, api_variant, api_key_enc, username, password_enc, sender_number, endpoint_url, is_default, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       b.name,
-      b.provider_code,
+      providerCode,
       b.adapter_type || 'direct_api',
-      b.api_key ? encryptSecret(String(b.api_key)) : '',
+      apiVariant,
+      b.api_key ? encryptSecret(String(b.api_key).trim()) : '',
       b.username || '',
-      b.password ? encryptSecret(String(b.password)) : '',
+      b.password ? encryptSecret(String(b.password).trim()) : '',
       b.sender_number || '',
       b.endpoint_url || '',
       b.is_default ? 1 : 0,
       b.is_active ? 1 : 0
     );
   }
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'sms_gateway_saved', 'sms_gateway', b.id || providerCode, { name: b.name, providerCode, apiVariant }, req.ip);
   res.json({ ok: true });
 });
 
-app.post('/api/admin/gateways/sms/test', requireSuperAdmin, (req, res) => {
-  const mobile = String(req.body?.mobile || req.authUser!.mobile);
-  logSmsDispatch('admin_alert', mobile, { order_number: 'TEST-1001', amount: '500,000' });
-  res.json({ ok: true, message: `پیامک آزمایشی برای شماره ${mobile} ثبت و در گزارش پیامک‌ها درج شد.` });
+app.post('/api/admin/gateways/sms/:id/test-connection', requireSuperAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM sms_gateways WHERE id = ?').get(id) as Record<string, any> | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'پنل پیامکی یافت نشد.' });
+    return;
+  }
+  const gw = hydrateSmsGatewayConfig(row);
+  const adapter = getSmsAdapter(gw.provider_code);
+  const result = await adapter.testConnection(gw);
+  db.prepare(
+    `UPDATE sms_gateways SET
+      last_status = ?,
+      last_checked_at = datetime('now'),
+      last_credit_amount = COALESCE(?, last_credit_amount),
+      last_credit_checked_at = CASE WHEN ? IS NOT NULL THEN datetime('now') ELSE last_credit_checked_at END
+     WHERE id = ?`
+  ).run(result.status, result.credit ?? null, result.credit ?? null, id);
+  res.json(result);
+});
+
+app.get('/api/admin/gateways/sms/:id/credit', requireSuperAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM sms_gateways WHERE id = ?').get(id) as Record<string, any> | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'پنل پیامکی یافت نشد.' });
+    return;
+  }
+  const gw = hydrateSmsGatewayConfig(row);
+  const result = await getSmsAdapter(gw.provider_code).getCredit(gw);
+  if (result.ok && result.credit !== undefined) {
+    db.prepare(`UPDATE sms_gateways SET last_credit_amount = ?, last_credit_checked_at = datetime('now') WHERE id = ?`).run(
+      result.credit,
+      id
+    );
+  }
+  res.json(result);
+});
+
+app.get('/api/admin/gateways/sms/:id/numbers', requireSuperAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare('SELECT * FROM sms_gateways WHERE id = ?').get(id) as Record<string, any> | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'پنل پیامکی یافت نشد.' });
+    return;
+  }
+  const gw = hydrateSmsGatewayConfig(row);
+  const result = await getSmsAdapter(gw.provider_code).getNumbers(gw);
+  res.json(result);
+});
+
+app.post('/api/admin/gateways/sms/test', requireSuperAdmin, async (req, res) => {
+  const mobile = normalizeIranMobile(String(req.body?.mobile || req.authUser!.mobile || '')) || String(req.body?.mobile || req.authUser!.mobile);
+  const gatewayId = req.body?.gatewayId ? Number(req.body.gatewayId) : undefined;
+  const sendingType = req.body?.sendingType === 'pattern' ? 'pattern' : req.body?.sendingType === 'webservice' ? 'webservice' : undefined;
+  const patternCodeOverride = req.body?.patternCode ? String(req.body.patternCode).trim() : undefined;
+  const customMessage = req.body?.message ? String(req.body.message).trim() : undefined;
+  const testCode = String(req.body?.testCode || '123456').trim();
+
+  const smsRes = await dispatchRealSmsEvent(
+    sendingType === 'pattern' ? 'otp_login' : 'admin_alert',
+    mobile,
+    {
+      otp_code: testCode,
+      code: testCode,
+      order_number: 'TEST-1001',
+      amount: '500,000',
+    },
+    {
+      gatewayId,
+      forceActive: true,
+      sendingType,
+      patternCodeOverride,
+      customMessage,
+    }
+  );
+  res.json({
+    ...smsRes,
+    message: smsRes.liveSent
+      ? `پیامک آزمایشی برای شماره ${mobile} با موفقیت ارسال شد.`
+      : smsRes.providerResponse || `پیامک آزمایشی برای شماره ${mobile} در گزارش پیامک‌ها ثبت شد.`,
+  });
+});
+
+app.post('/api/admin/sms/logs/:id/refresh-status', requireSuperAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const log = db.prepare('SELECT * FROM sms_logs WHERE id = ?').get(id) as Record<string, any> | undefined;
+  if (!log) {
+    res.status(404).json({ error: 'رکورد پیامک یافت نشد.' });
+    return;
+  }
+  if (!log.gateway_id) {
+    res.status(400).json({ error: 'این پیامک از طریق پنل زنده ارسال نشده است.' });
+    return;
+  }
+  const gwRow = db.prepare('SELECT * FROM sms_gateways WHERE id = ?').get(log.gateway_id) as Record<string, any> | undefined;
+  if (!gwRow) {
+    res.status(404).json({ error: 'پنل پیامکی مرتبط یافت نشد.' });
+    return;
+  }
+  const gw = hydrateSmsGatewayConfig(gwRow);
+  const statusRes = await getSmsAdapter(gw.provider_code).getDeliveryStatus(
+    gw,
+    String(log.provider_message_id || ''),
+    String(log.bulk_id || '')
+  );
+  if (statusRes.ok) {
+    db.prepare(`UPDATE sms_logs SET delivery_status = ? WHERE id = ?`).run(statusRes.deliveryStatus, id);
+  }
+  res.json(statusRes);
 });
 
 app.put('/api/admin/sms-templates/:id', requireSuperAdmin, (req, res) => {
-  const { body, is_active } = req.body || {};
-  db.prepare(`UPDATE sms_templates SET body = ?, is_active = ? WHERE id = ?`).run(
+  const { body, is_active, provider_pattern_code, pattern_params_json } = req.body || {};
+  db.prepare(
+    `UPDATE sms_templates SET
+      body = ?,
+      is_active = ?,
+      provider_pattern_code = COALESCE(?, provider_pattern_code),
+      pattern_params_json = COALESCE(?, pattern_params_json)
+     WHERE id = ?`
+  ).run(
     String(body || ''),
     is_active ? 1 : 0,
+    provider_pattern_code !== undefined ? String(provider_pattern_code || '') : null,
+    pattern_params_json !== undefined ? (typeof pattern_params_json === 'string' ? pattern_params_json : JSON.stringify(pattern_params_json)) : null,
     Number(req.params.id)
   );
   res.json({ ok: true });
+});
+
+app.put('/api/admin/sms-patterns', requireSuperAdmin, (req, res) => {
+  const { provider_code, event_key, template_code, param_names_json, is_active } = req.body || {};
+  const prov = String(provider_code || '').trim().toLowerCase();
+  const ev = String(event_key || '').trim();
+  if (!prov || !ev) {
+    res.status(400).json({ error: 'شناسه سرویس‌دهنده و کلید رویداد الزامی است.' });
+    return;
+  }
+  const paramStr = Array.isArray(param_names_json)
+    ? JSON.stringify(param_names_json.map(String))
+    : String(param_names_json || '[]');
+  db.prepare(
+    `INSERT INTO sms_provider_patterns (provider_code, event_key, template_code, param_names_json, is_active, updated_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(provider_code, event_key) DO UPDATE SET
+       template_code = excluded.template_code,
+       param_names_json = excluded.param_names_json,
+       is_active = excluded.is_active,
+       updated_at = datetime('now')`
+  ).run(prov, ev, String(template_code || '').trim(), paramStr, is_active !== undefined ? (is_active ? 1 : 0) : 1);
+  res.json({ ok: true });
+});
+
+// =========================================================================
+// CONTACTS BANK (بانک مخاطبان) + REAL XLSX EXPORT (Strictly RBAC Protected)
+// =========================================================================
+
+function parseIdListParam(raw: unknown): number[] {
+  if (Array.isArray(raw)) {
+    return Array.from(new Set(raw.flatMap((x) => String(x).split(',')).map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)));
+  }
+  if (!raw) return [];
+  return Array.from(new Set(String(raw).split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)));
+}
+
+app.get('/api/admin/contacts', requirePermission('manage_contacts'), (req, res) => {
+  const eventId = req.query.eventId ? Number(req.query.eventId) : null;
+  const eventIds = parseIdListParam(req.query.eventIds);
+  const sessionIds = parseIdListParam(req.query.sessionIds);
+  const search = String(req.query.search || '').trim();
+  const deduplicate = req.query.deduplicate !== 'false' && req.query.deduplicate !== '0';
+  const consentOnly = req.query.consentOnly === 'true' || req.query.consentOnly === '1';
+  const limit = req.query.limit ? Number(req.query.limit) : 250;
+  const offset = req.query.offset ? Number(req.query.offset) : 0;
+
+  const data = queryContacts({
+    eventId,
+    eventIds,
+    sessionIds,
+    search,
+    deduplicate,
+    consentOnly,
+    limit,
+    offset,
+  });
+  res.json(data);
+});
+
+app.get('/api/admin/contacts/export.xlsx', requirePermission('export_contacts'), (req, res) => {
+  const eventId = req.query.eventId ? Number(req.query.eventId) : null;
+  const eventIds = parseIdListParam(req.query.eventIds);
+  const sessionIds = parseIdListParam(req.query.sessionIds);
+  const search = String(req.query.search || '').trim();
+  const consentOnly = req.query.consentOnly === 'true' || req.query.consentOnly === '1';
+  const mode = req.query.mode === 'with_records' ? 'with_records' : 'unique_numbers';
+
+  const rows = queryContactsForExport(
+    {
+      eventId,
+      eventIds,
+      sessionIds,
+      search,
+      consentOnly,
+    },
+    mode
+  );
+
+  const xlsxBuf = generateContactsXlsxBuffer(rows, mode === 'unique_numbers' ? 'شماره‌های یکتا' : 'سوابق مخاطبان');
+  const stamp = new Date().toISOString().slice(0, 10);
+  const filename = `tikama-contacts-${mode === 'unique_numbers' ? 'unique' : 'records'}-${stamp}.xlsx`;
+
+  writeAuditLog(
+    req.authUser!.id,
+    req.authUser!.full_name,
+    'contacts_exported_xlsx',
+    'contacts',
+    mode,
+    { rowCount: rows.length, eventId, eventIds, sessionIds, mode },
+    req.ip
+  );
+
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(xlsxBuf);
+});
+
+app.post('/api/admin/contacts', requirePermission('manage_contacts'), (req, res) => {
+  try {
+    const contact = createManualContact(req.body || {}, req.authUser!, req.ip);
+    res.json({ ok: true, contact });
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در افزودن مخاطب' });
+  }
+});
+
+app.put('/api/admin/contacts/:id', requirePermission('manage_contacts'), (req, res) => {
+  try {
+    const contact = updateManualContact(Number(req.params.id), req.body || {}, req.authUser!, req.ip);
+    res.json({ ok: true, contact });
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در ویرایش مخاطب' });
+  }
+});
+
+app.delete('/api/admin/contacts/:id', requirePermission('manage_contacts'), (req, res) => {
+  try {
+    const out = softDeleteContact(Number(req.params.id), req.authUser!, req.ip);
+    res.json(out);
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در حذف مخاطب' });
+  }
+});
+
+app.post('/api/admin/contacts/sync', requirePermission('manage_contacts'), (req, res) => {
+  const synced = backfillContactsFromDatabase();
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'contacts_backfill_sync', 'contacts', 'all', synced, req.ip);
+  res.json({ ok: true, ...synced });
+});
+
+// =========================================================================
+// BULK EVENT/SESSION SMS CAMPAIGNS (ارسال پیامک گروهی به مخاطبان رویداد و سانس)
+// =========================================================================
+
+app.post('/api/admin/sms-campaigns/preview', requirePermission('send_bulk_sms'), (req, res) => {
+  try {
+    const { eventId, sessionIds, respectConsent, messageBody } = req.body || {};
+    const preview = previewCampaignRecipients({
+      eventId: Number(eventId || 0),
+      sessionIds: parseIdListParam(sessionIds),
+      respectConsent: respectConsent !== false,
+    });
+    const smsStats = calculateSmsStats(String(messageBody || ''));
+    res.json({ ...preview, smsStats });
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در محاسبه پیش‌نمایش مخاطبان' });
+  }
+});
+
+app.post('/api/admin/sms-campaigns/test-send', requirePermission('send_bulk_sms'), async (req, res) => {
+  try {
+    const result = await sendCampaignTestSms(req.body || {}, req.authUser!, req.ip);
+    res.json({
+      ...result,
+      message: result.liveSent
+        ? 'پیامک تست با موفقیت به شماره شما ارسال شد.'
+        : result.providerResponse || 'پیامک تست در صف / گزارش پنل ثبت شد.',
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در ارسال پیامک تست' });
+  }
+});
+
+app.get('/api/admin/sms-campaigns', requirePermission('send_bulk_sms'), (_req, res) => {
+  res.json({ campaigns: listCampaigns(60) });
+});
+
+app.post('/api/admin/sms-campaigns', requirePermission('send_bulk_sms'), (req, res) => {
+  try {
+    const detail = createAndEnqueueCampaign(
+      {
+        ...req.body,
+        eventId: Number(req.body?.eventId || 0),
+        sessionIds: parseIdListParam(req.body?.sessionIds),
+      },
+      req.authUser!,
+      req.ip
+    );
+    res.json({ ok: true, ...detail });
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در ثبت کمپین ارسال پیامک' });
+  }
+});
+
+app.get('/api/admin/sms-campaigns/:id', requirePermission('send_bulk_sms'), (req, res) => {
+  const detail = getCampaignDetail(Number(req.params.id));
+  if (!detail) {
+    res.status(404).json({ error: 'کمپین پیامکی یافت نشد.' });
+    return;
+  }
+  res.json(detail);
+});
+
+app.post('/api/admin/sms-campaigns/:id/control', requirePermission('send_bulk_sms'), (req, res) => {
+  try {
+    const action = req.body?.action === 'cancel' ? 'cancel' : 'resume';
+    const detail = updateCampaignControl(Number(req.params.id), action, req.authUser!, req.ip);
+    res.json({ ok: true, ...detail });
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در تغییر وضعیت کمپین' });
+  }
+});
+
+app.post('/api/admin/sms-campaigns/:id/refresh-delivery', requirePermission('send_bulk_sms'), async (req, res) => {
+  try {
+    const result = await refreshCampaignDeliveryStatuses(Number(req.params.id));
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    res.status(err?.statusCode || 400).json({ error: err?.message || 'خطا در استعلام وضعیت تحویل' });
+  }
+});
+
+app.post('/api/admin/wp-bridge/inspect-zip', requireSuperAdmin, (req, res) => {
+  wpZipUpload.single('plugin_zip')(req, res, (err: any) => {
+    if (err) {
+      res.status(400).json({ error: err?.message || 'خطا در آپلود فایل ZIP افزونه.' });
+      return;
+    }
+    if (!req.file?.buffer) {
+      res.status(400).json({ error: 'فایل ZIP انتخاب نشده است.' });
+      return;
+    }
+    try {
+      const report = inspectUploadedZipStatic(req.file.buffer);
+      db.prepare(
+        `INSERT INTO plugin_inspector_reports (filename, detected_kind, detected_provider, endpoints_json, hooks_json, warnings_json, uploaded_by_user_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        req.file.originalname || 'plugin.zip',
+        report.detectedKind,
+        report.detectedProvider,
+        JSON.stringify(report.endpointsFound),
+        JSON.stringify(report.hooksFound),
+        JSON.stringify(report.warnings),
+        req.authUser!.id
+      );
+      writeAuditLog(
+        req.authUser!.id,
+        req.authUser!.full_name,
+        'wp_plugin_zip_inspected',
+        'plugin_inspector',
+        req.file.originalname,
+        { detectedKind: report.detectedKind, detectedProvider: report.detectedProvider, warningCount: report.warnings.length },
+        req.ip
+      );
+      res.json({ ok: true, report });
+    } catch (inspectErr: any) {
+      res.status(400).json({ error: inspectErr?.message || 'خطا در تحلیل استاتیک فایل ZIP.' });
+    }
+  });
 });
 
 app.put('/api/admin/wp-bridge', requireSuperAdmin, (req, res) => {
