@@ -366,6 +366,8 @@ function getFontPaths(): { regular: string; bold: string } {
 function getReferenceTemplatePath(): string {
   const projectRoot = process.cwd();
   const candidates = [
+    path.join(projectRoot, 'public', 'assets', 'aistudio', 'TIKAMA_ticket_template_T_logo_40e674a9.png'),
+    path.join(projectRoot, 'dist', 'assets', 'aistudio', 'TIKAMA_ticket_template_T_logo_40e674a9.png'),
     path.join(projectRoot, 'public', 'assets', 'aistudio', 'be241964-d152-4b04-8205-a0c594c18112_8d78dbf9.png'),
     path.join(projectRoot, 'dist', 'assets', 'aistudio', 'be241964-d152-4b04-8205-a0c594c18112_8d78dbf9.png'),
   ];
@@ -495,7 +497,20 @@ function isTicketFreeSeating(ticket: PdfTicketPayload): boolean {
   if (ticket.sale_type === 'capacity') return true;
   if (ticket.sale_type === 'seated') return false;
   if (typeof ticket.event_has_seat_map === 'number') {
-    return ticket.event_has_seat_map === 0;
+    if (ticket.event_has_seat_map === 0) return true;
+  }
+  const seatLbl = String(ticket.seat_label || '').trim();
+  const rowLbl = String(ticket.row_label || '').trim();
+  if (
+    !seatLbl ||
+    seatLbl === '—' ||
+    seatLbl === '-' ||
+    seatLbl.includes('آزاد') ||
+    seatLbl.includes('ظرفیت')
+  ) {
+    if (!rowLbl || rowLbl === '—' || rowLbl === '-' || rowLbl.includes('آزاد') || rowLbl.includes('ظرفیت')) {
+      return true;
+    }
   }
   return false;
 }
@@ -660,9 +675,13 @@ export async function buildTicketsPdfBuffer(tickets: PdfTicketPayload[]): Promis
             '—'
         ).trim();
 
-    // Format row/seat digits in Persian when numeric (preserve Latin row letters like "B" or "VIP"!)
-    const displayRow = freeSeating ? '—' : toPersianDigits(derivedRow);
-    const displaySeat = freeSeating ? '—' : toPersianDigits(derivedSeat);
+    const isRowFree = !derivedRow || derivedRow === '—' || derivedRow === '-' || derivedRow.includes('آزاد') || derivedRow.includes('ظرفیت');
+    const isSeatFree = !derivedSeat || derivedSeat === '—' || derivedSeat === '-' || derivedSeat.includes('آزاد') || derivedSeat.includes('ظرفیت');
+
+    // Rule: "برای پذیرش آزاد، ردیف و صندلی هر دو «—» باشند."
+    const isEffectivelyFree = freeSeating || (isRowFree && isSeatFree);
+    const displayRow = isEffectivelyFree ? '—' : toPersianDigits(derivedRow);
+    const displaySeat = isEffectivelyFree ? '—' : toPersianDigits(derivedSeat);
 
     // Conditional Venue Full Address & Pre-Show Notice
     const fullAddress = resolveFullVenueAddress(ticket);
@@ -871,7 +890,7 @@ export async function buildTicketsPdfBuffer(tickets: PdfTicketPayload[]): Promis
     const rowBoxW = (730 - 600) * SCALE;
 
     const drawBoxValue = (val: string, bx: number, bw: number) => {
-      let fSize = val === '—' ? 21 : 20;
+      let fSize = val === '—' ? 24 : 20;
       setFont(true, fSize);
       while (fSize > 11 && measureVisualLine(doc, val) > bw - 4) {
         fSize -= 1.5;
@@ -879,7 +898,7 @@ export async function buildTicketsPdfBuffer(tickets: PdfTicketPayload[]): Promis
       }
       doc.fillColor('#FFFFFF');
       // Vertically align beneath «صندلی»/«ردیف» (which ends at y=640px = 240pt; box bottom = 733px = 274.9pt)
-      const valY = 640 * SCALE + (fSize >= 18 ? 1.5 : 5);
+      const valY = 640 * SCALE + (val === '—' ? 0.5 : fSize >= 18 ? 1.5 : 5);
       drawVisualBidiLine(doc, val, bx, valY, bw, { align: 'center' });
     };
 

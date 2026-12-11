@@ -45,6 +45,7 @@ import {
 } from './db.ts';
 import { formatJalaliSessionDate, gregorianToJalali, JALALI_MONTH_NAMES_FA, toPersianDigits } from './jalali.ts';
 import { buildTicketsPdfBuffer, getEffectiveTicketTemplate, type PdfTicketPayload } from './pdfTicket.ts';
+import { buildCpanelInstallerZip, INSTALLER_ZIP_PATH } from './cpanelBuilder.ts';
 import { sanitizeRichHtml, sanitizeTextAppearanceStyle, stripHtmlToPlainText } from './htmlSanitizer.ts';
 import { dispatchRealSmsEvent } from './connect/service.ts';
 
@@ -3794,6 +3795,20 @@ export function createExtensionsRouter(upload: multer.Multer) {
       res.json({ ok: true, backupFile, report });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'خطا در پاک‌سازی داده‌های آزمایشی.' });
+    }
+  });
+
+  router.get('/api/admin/system/download-cpanel-zip', requireSuperAdmin, async (req, res) => {
+    try {
+      const fsMod = await import('fs');
+      if (!fsMod.existsSync(INSTALLER_ZIP_PATH)) {
+        await buildCpanelInstallerZip();
+      }
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="TIKAMA-INSTALLER.zip"');
+      res.sendFile(INSTALLER_ZIP_PATH);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در دانلود بسته نصاب.' });
     }
   });
 
