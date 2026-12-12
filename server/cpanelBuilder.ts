@@ -946,16 +946,36 @@ CREATE TABLE IF NOT EXISTS site_terms_versions (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  email VARCHAR(190) NOT NULL UNIQUE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
   ('app_version', '4.0.0'),
-  ('schema_version', '2026.12.11'),
+  ('schema_version', '2026.12.12'),
   ('timezone', 'Asia/Tehran'),
   ('default_site_fee_percent', '5');
 
 INSERT IGNORE INTO brand_settings (id) VALUES (1);
 INSERT IGNORE INTO wp_bridge_config (id) VALUES (1);
 INSERT IGNORE INTO homepage_intro_settings (id) VALUES (1);
+
+INSERT INTO header_menus (label, target_type, target_value, sort_order)
+SELECT 'رویدادها', 'view', 'events', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
+UNION ALL SELECT 'تئاتر', 'category', 'theater', 2 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
+UNION ALL SELECT 'کنسرت', 'category', 'concert', 3 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
+UNION ALL SELECT 'نمایشگاه', 'category', 'exhibition', 4 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
+UNION ALL SELECT 'جشنواره', 'category', 'festival', 5 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus);
+
+INSERT IGNORE INTO homepage_sections (section_key, title, subtitle, sort_order) VALUES
+  ('hero', 'ویترین ویژه تیکاما', 'تجربه‌های برگزیده فرهنگی و هنری', 1),
+  ('bestsellers', 'رویدادهای پرفروش', 'محبوب‌ترین اجراهای این هفته در سراسر ایران', 2),
+  ('categories', 'کاوش بر اساس دسته‌بندی', 'از صحنه تئاتر تا سالن‌های کنسرت و گالری‌های معاصر', 3),
+  ('featured_cities', 'رویدادهای شهرها و جدیدترین‌ها', 'تازه‌ترین برنامه‌های تهران، اصفهان، شیراز و مشهد', 4),
+  ('organizers_newsletter', 'برگزارکنندگان منتخب و خبرنامه', 'همراه با معتبرترین مؤسسات فرهنگی و هنری', 5);
 
 INSERT IGNORE INTO categories (name, slug, icon, sort_order) VALUES
   ('تئاتر', 'theater', 'Drama', 1),
@@ -1001,58 +1021,160 @@ SET FOREIGN_KEY_CHECKS = 1;
 
 const PHP_INSTALLER_INDEX = `<?php
 /**
- * TIKAMA | تیکاما — Hardened 5-Stage cPanel Self-Installer (PHP 8.2+ / MariaDB & MySQL)
- * Zero Node.js, npm, Composer, or SSH dependency. Locks automatically after Stage 5 health check.
+ * TIKAMA | تیکاما — Hardened 6-Stage cPanel Self-Installer (PHP 8.2+ / MariaDB & MySQL)
+ * Zero Node.js, npm, Composer, or SSH dependency.
+ * - Immune to /tmp PHP session lock hangs & redirect loops
+ * - Global Error, Exception & Fatal Shutdown JSON boundaries
+ * - Explicit PDO & cURL/AJAX timeouts + double-submit lock + Retry UI
+ * - Idempotent non-destructive migrations & automatic installation lock
  */
 declare(strict_types=1);
-error_reporting(E_ALL);
-ini_set('display_errors', '0');
-ini_set('log_errors', '1');
 
-if (session_status() === PHP_SESSION_NONE) {
-    @session_start();
+error_reporting(E_ALL);
+@ini_set('display_errors', '0');
+@ini_set('log_errors', '1');
+@ini_set('mysql.connect_timeout', '6');
+@ini_set('default_socket_timeout', '10');
+if (function_exists('set_time_limit')) {
+    @set_time_limit(90);
 }
 
-// Multi-root detection: supports standard cPanel (public_html) and public/ DocumentRoot
 $rootDir = dirname(__DIR__);
 if (basename($rootDir) === 'public' && is_dir(dirname($rootDir) . '/database')) {
     $rootDir = dirname($rootDir);
 }
-$lockFile = $rootDir . '/storage/installed.lock';
+$storageDir = $rootDir . '/storage';
+if (!is_dir($storageDir)) {
+    @mkdir($storageDir, 0755, true);
+}
+$logFile = $storageDir . '/installer.log';
+$lockFile = $storageDir . '/installed.lock';
+$isAjax = (isset($_GET['ajax']) && $_GET['ajax'] === '1')
+    || (isset($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower((string)$_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest');
 
+function tikama_log(string $msg, string $logFile): void
+{
+    $sanitized = preg_replace('/(password|pass|pwd|secret|app_key)\\s*[:=]\\s*[^\\s,;]+/i', '$1=[REDACTED]', $msg) ?? $msg;
+    $line = '[' . date('Y-m-d H:i:s') . '] ' . $sanitized . PHP_EOL;
+    @file_put_contents($logFile, $line, FILE_APPEND | LOCK_EX);
+}
+
+function tikama_json(int $status, array $payload): never
+{
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    if (!headers_sent()) {
+        http_response_code($status);
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+        header('X-Content-Type-Options: nosniff');
+    }
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function tikama_render_fatal_html(string $title, string $detail): never
+{
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    if (!headers_sent()) {
+        http_response_code(500);
+        header('Content-Type: text/html; charset=utf-8');
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    }
+    $t = htmlspecialchars($title, ENT_QUOTES, 'UTF-8');
+    $d = htmlspecialchars($detail, ENT_QUOTES, 'UTF-8');
+    echo "<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{$t}</title><style>body{font-family:tahoma,sans-serif;background:#090B10;color:#F4F6FA;margin:0;padding:32px 16px;display:flex;align-items:center;justify-content:center;min-height:100vh}.box{max-width:560px;background:#121620;border:1px solid #ef4444;border-radius:14px;padding:28px;line-height:1.8}h2{margin-top:0;color:#f87171;font-size:19px}p{color:#cbd5e1;font-size:14px}.btn{display:inline-block;margin-top:14px;padding:10px 20px;border-radius:8px;background:#3B6BFF;color:#fff;text-decoration:none;font-size:14px}</style></head><body><div class='box'><h2>{$t}</h2><p>{$d}</p><a class='btn' href='?reload=1'>تلاش مجدد</a></div></body></html>";
+    exit;
+}
+
+set_error_handler(static function (int $severity, string $message, string $file, int $line) use ($logFile): bool {
+    if (!(error_reporting() & $severity)) {
+        return false;
+    }
+    tikama_log("PHP Error [{$severity}] {$message} in {$file}:{$line}", $logFile);
+    if (in_array($severity, [E_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR], true)) {
+        throw new ErrorException($message, 0, $severity, $file, $line);
+    }
+    return true;
+});
+
+set_exception_handler(static function (Throwable $e) use ($logFile, $isAjax): never {
+    tikama_log('Uncaught Exception: ' . $e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine(), $logFile);
+    $safeMsg = 'خطای داخلی سرور هنگام اجرای عملیات نصب رخ داد. جزئیات فنی در فایل storage/installer.log ثبت شد.';
+    if ($isAjax) {
+        tikama_json(500, ['ok' => false, 'status' => 500, 'error' => $safeMsg]);
+    }
+    tikama_render_fatal_html('خطای سیستمی در راه‌اندازی', $safeMsg);
+});
+
+register_shutdown_function(static function () use ($logFile, $isAjax): void {
+    $err = error_get_last();
+    if ($err && in_array($err['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true)) {
+        tikama_log('Fatal Shutdown: ' . $err['message'] . ' @ ' . basename($err['file']) . ':' . $err['line'], $logFile);
+        $safeMsg = 'اسکریپت نصب با خطای بحرانی متوقف شد. لطفاً پیش‌نیازهای PHP 8.2 یا گزارش storage/installer.log را بررسی کنید.';
+        if ($isAjax) {
+            tikama_json(500, ['ok' => false, 'status' => 500, 'error' => $safeMsg]);
+        }
+        tikama_render_fatal_html('توقف غیرمنتظره نصاب', $safeMsg);
+    }
+});
+
+ob_start();
+
+// Ensure storage/.htaccess denies direct web access to logs/state/lock
+$storageHtaccess = $storageDir . '/.htaccess';
+if (!is_file($storageHtaccess) && is_writable($storageDir)) {
+    @file_put_contents($storageHtaccess, "<IfModule mod_authz_core.c>\\n    Require all denied\\n</IfModule>\\n<IfModule !mod_authz_core.c>\\n    Order allow,deny\\n    Deny from all\\n</IfModule>\\n");
+}
+
+// Check installation lock BEFORE doing anything else
 if (is_file($lockFile)) {
+    if ($isAjax) {
+        tikama_json(403, [
+            'ok' => false,
+            'locked' => true,
+            'status' => 403,
+            'error' => 'نصب تیکاما قبلاً انجام و قفل شده است. برای باز کردن مجدد، فایل storage/installed.lock را از File Manager تغییر نام دهید.',
+        ]);
+    }
     http_response_code(403);
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     ?>
     <!doctype html>
     <html lang="fa" dir="rtl">
     <head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>نصب تیکاما قبلاً انجام شده و قفل است</title>
+      <title>نصب تیکاما قفل شده است</title>
       <style>
         body{font-family:tahoma,sans-serif;background:#090B10;color:#f4f6fa;margin:0;padding:32px 16px;line-height:1.8;display:flex;align-items:center;justify-content:center;min-height:100vh}
-        .box{max-width:580px;background:#121620;border:1px solid #22293d;border-radius:14px;padding:32px;box-sizing:border-box}
+        .box{max-width:600px;background:#121620;border:1px solid #22293d;border-radius:16px;padding:32px;box-sizing:border-box}
         h2{color:#34d399;margin-top:0;font-size:20px}
         p{color:#cbd5e1;font-size:14px}
-        .badge{display:inline-block;padding:4px 10px;border-radius:6px;font-size:12px;margin-bottom:12px;background:#064e3b;color:#a7f3d0}
-        .warn{background:#261805;border:1px solid #78350f;color:#fde68a;padding:14px;border-radius:8px;font-size:13px;margin:16px 0;line-height:1.7}
+        .badge{display:inline-block;padding:4px 12px;border-radius:8px;font-size:12px;margin-bottom:14px;background:#064e3b;color:#a7f3d0;font-weight:bold}
+        .warn{background:#261805;border:1px solid #78350f;color:#fde68a;padding:14px;border-radius:10px;font-size:13px;margin:18px 0;line-height:1.8}
         .btn{display:inline-block;padding:10px 20px;border-radius:8px;background:#3B6BFF;color:#fff;text-decoration:none;font-size:14px;font-weight:bold;margin-top:8px}
         .btn-sec{display:inline-block;padding:10px 18px;border-radius:8px;background:#1e293b;color:#cbd5e1;text-decoration:none;font-size:13px;margin-right:8px;margin-top:8px}
+        code{background:#090B10;padding:2px 6px;border-radius:4px;color:#93c5fd;font-family:monospace}
       </style>
     </head>
     <body>
       <div class="box">
-        <span class="badge">وضعیت: نصب‌شده و قفل امنیتی فعال</span>
-        <h2>نصب تیکاما قبلاً با موفقیت انجام شده است</h2>
-        <p>به دلایل امنیتی و جهت محافظت از دیتابیس، حساب‌های کاربری و سفارش‌های ثبت‌شده، دسترسی آزاد به ویزارد نصب پس از راه‌اندازی اولیه مسدود شده است.</p>
+        <span class="badge">وضعیت: نصب کامل و قفل امنیتی فعال</span>
+        <h2>نصب پلتفرم تیکاما قبلاً با موفقیت انجام شده است</h2>
+        <p>به دلایل امنیتی و برای محافظت از دیتابیس، حساب‌های کاربری، بلیت‌ها و سفارش‌ها، دسترسی عمومی به صفحه نصب مسدود گردیده است.</p>
         <div class="warn">
-          <strong>راهنمای مدیر هاست:</strong><br>
-          چنانچه قصد راه‌اندازی مجدد، بازپیکربندی دیتابیس یا اجرای مرحله‌ای را دارید، وارد File Manager هاست cPanel شوید و فایل <code>storage/installed.lock</code> را موقتاً تغییر نام دهید (مثلاً به <code>installed.lock.bak</code>) و سپس همین صفحه را بازخوانی (Refresh) کنید. اطلاعات موجود در دیتابیس در صورت تأیید شما کاملاً حفظ خواهند شد.
+          <strong>راهنمای بازپیکربندی ایمن برای مدیر هاست:</strong><br>
+          چنانچه قصد نصب مجدد یا تغییر اتصال دیتابیس را دارید، وارد File Manager در cPanel شوید و فایل <code>storage/installed.lock</code> را موقتاً تغییر نام دهید (مثلاً به <code>installed.lock.bak</code>) و سپس همین صفحه را بازخوانی کنید. نصب مجدد به‌صورت غیرمخرب عمل کرده و اطلاعات قبلی بدون تأیید شما حذف نخواهند شد.
         </div>
-        <div style="margin-top:20px">
+        <div>
           <a class="btn" href="/">ورود به صفحه اصلی سایت</a>
           <a class="btn-sec" href="/login">ورود به پنل مدیریت</a>
-          <a class="btn-sec" href="?reload=1">بررسی مجدد وضعیت قفل</a>
+          <a class="btn-sec" href="?check=1">بررسی مجدد قفل</a>
         </div>
       </div>
     </body>
@@ -1061,46 +1183,121 @@ if (is_file($lockFile)) {
     exit;
 }
 
-function h(string $s): string {
+// ============================================================================
+// SERVER-SIDE RESUMABLE STATE ENGINE (No fragile /tmp PHP sessions!)
+// ============================================================================
+function tikama_get_state_id(): string
+{
+    $raw = (string)($_COOKIE['tikama_inst_sid'] ?? $_POST['state_token'] ?? $_GET['token'] ?? '');
+    if (preg_match('/^[a-f0-9]{32}$/', $raw)) {
+        return $raw;
+    }
+    $sid = bin2hex(random_bytes(16));
+    $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    if (!headers_sent()) {
+        @setcookie('tikama_inst_sid', $sid, [
+            'expires' => time() + 7200,
+            'path' => '/',
+            'secure' => $isHttps,
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+    return $sid;
+}
+
+$stateId = tikama_get_state_id();
+$stateFile = $storageDir . "/install_state_{$stateId}.json";
+
+function tikama_load_state(string $stateFile): array
+{
+    $default = [
+        'max_completed_step' => 0,
+        'current_step' => 1,
+        'db' => null,
+        'schema' => null,
+        'admin' => null,
+        'settings' => null,
+        'updated_at' => date('c'),
+    ];
+    if (!is_file($stateFile)) {
+        return $default;
+    }
+    $raw = @file_get_contents($stateFile);
+    if (!is_string($raw) || $raw === '') {
+        return $default;
+    }
+    $parsed = json_decode($raw, true);
+    return is_array($parsed) ? array_merge($default, $parsed) : $default;
+}
+
+function tikama_save_state(string $stateFile, array $state): void
+{
+    $state['updated_at'] = date('c');
+    @file_put_contents($stateFile, json_encode($state, JSON_UNESCAPED_UNICODE), LOCK_EX);
+    @chmod($stateFile, 0600);
+}
+
+function h(string $s): string
+{
     return htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
 }
 
-function env_quote(string $val): string {
-    $escaped = str_replace(['\\', '"', '$', "\r", "\n"], ['\\\\', '\\"', '\\$', '', ''], $val);
+function env_quote(string $val): string
+{
+    $bs = chr(92);
+    $escaped = str_replace([$bs, '"', '$', "\\r", "\\n"], [$bs . $bs, $bs . '"', $bs . '$', '', ''], $val);
     return '"' . $escaped . '"';
 }
 
-function normalize_iran_mobile(string $raw): string {
+function normalize_iran_mobile(string $raw): string
+{
     $fa = ['۰','۱','۲','۳','۴','۵','۶','۷','۸','۹','٠','١','٢','٣','٤','٥','٦','٧','٨','٩'];
     $en = ['0','1','2','3','4','5','6','7','8','9','0','1','2','3','4','5','6','7','8','9'];
-    $d = preg_replace('/[\s\-()]/', '', str_replace($fa, $en, trim($raw))) ?? '';
+    $d = preg_replace('/[\\s\\-()]/', '', str_replace($fa, $en, trim($raw))) ?? '';
     if (str_starts_with($d, '+98')) $d = '0' . substr($d, 3);
     elseif (str_starts_with($d, '0098')) $d = '0' . substr($d, 4);
     elseif (str_starts_with($d, '98') && strlen($d) === 12) $d = '0' . substr($d, 2);
     elseif (str_starts_with($d, '9') && strlen($d) === 10) $d = '0' . $d;
-    return preg_match('/^09\d{9}$/', $d) ? $d : '';
+    return preg_match('/^09\\d{9}$/', $d) ? $d : '';
 }
 
-function split_sql_statements(string $sql): array {
-    $lines = preg_split('/\R/', $sql) ?: [];
+function parse_ini_bytes(string $val): int
+{
+    $val = trim($val);
+    if ($val === '' || $val === '-1') return PHP_INT_MAX;
+    $unit = strtolower(substr($val, -1));
+    $num = (int)$val;
+    return match ($unit) {
+        'g' => $num * 1024 * 1024 * 1024,
+        'm' => $num * 1024 * 1024,
+        'k' => $num * 1024,
+        default => $num,
+    };
+}
+
+function split_sql_statements(string $sql): array
+{
+    $lines = preg_split('/\\R/', $sql) ?: [];
     $clean = [];
     foreach ($lines as $ln) {
         $t = ltrim($ln);
         if (str_starts_with($t, '--') || str_starts_with($t, '#')) continue;
         $clean[] = $ln;
     }
-    $joined = implode("\n", $clean);
+    $joined = implode("\\n", $clean);
     $stmts = [];
     $buf = '';
     $inSingle = false;
     $inDouble = false;
+    $bs = chr(92);
     $len = strlen($joined);
     for ($i = 0; $i < $len; $i++) {
         $ch = $joined[$i];
         $prev = $i > 0 ? $joined[$i - 1] : '';
-        if ($ch === "'" && !$inDouble && $prev !== '\\') {
+        if ($ch === "'" && !$inDouble && $prev !== $bs) {
             $inSingle = !$inSingle;
-        } elseif ($ch === '"' && !$inSingle && $prev !== '\\') {
+        } elseif ($ch === '"' && !$inSingle && $prev !== $bs) {
             $inDouble = !$inDouble;
         } elseif ($ch === ';' && !$inSingle && !$inDouble) {
             $trimmed = trim($buf);
@@ -1115,25 +1312,64 @@ function split_sql_statements(string $sql): array {
     return $stmts;
 }
 
-function checkServerRequirements(string $rootDir): array {
+function tikama_connect_pdo(string $host, string $port, string $db, string $user, string $pass): PDO
+{
+    $dsn = "mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4";
+    return new PDO($dsn, $user, $pass, [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES => false,
+        PDO::ATTR_TIMEOUT => 6,
+    ]);
+}
+
+function tikama_friendly_pdo_error(Throwable $e): string
+{
+    $msg = $e->getMessage();
+    if (stripos($msg, 'Access denied') !== false || stripos($msg, '1045') !== false) {
+        return 'نام کاربری یا رمز عبور دیتابیس نادرست است یا کاربر دسترسی کافی ندارد (کد 1045).';
+    }
+    if (stripos($msg, 'Unknown database') !== false || stripos($msg, '1049') !== false) {
+        return 'دیتابیس با این نام در سرور یافت نشد. ابتدا در بخش MySQL Databases هاست cPanel دیتابیس را بسازید (کد 1049).';
+    }
+    if (stripos($msg, 'Connection refused') !== false || stripos($msg, 'timed out') !== false || stripos($msg, 'No such file') !== false || stripos($msg, 'getaddrinfo') !== false) {
+        return 'امکان برقراری اتصال شبکه با سرور دیتابیس وجود ندارد. آدرس Host (معمولاً localhost) و پورت (3306) را بررسی کنید.';
+    }
+    return 'خطا در اتصال به پایگاه داده MariaDB/MySQL. لطفاً مشخصات اتصال و دسترسی کاربر به دیتابیس را بررسی کنید.';
+}
+
+function checkServerRequirements(string $rootDir): array
+{
     @mkdir($rootDir . '/storage', 0755, true);
     @mkdir($rootDir . '/storage/pdfs', 0755, true);
     @mkdir($rootDir . '/uploads', 0755, true);
+
     $freeBytes = @disk_free_space($rootDir);
     $freeMb = ($freeBytes !== false) ? round($freeBytes / 1048576) : 0;
     $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    $memLimit = (string)@ini_get('memory_limit');
+    $memBytes = parse_ini_bytes($memLimit);
+    $maxExec = (int)@ini_get('max_execution_time');
+
+    $schemaPresent = is_file($rootDir . '/database/migrations/001_tikama_schema.sql');
+    $frontendPresent = is_file($rootDir . '/public/index.html');
+    $apiPresent = is_file($rootDir . '/api/index.php');
 
     $items = [
-        ['label' => 'نسخه PHP 8.2 یا بالاتر', 'ok' => version_compare(PHP_VERSION, '8.2.0', '>='), 'value' => PHP_VERSION, 'required' => true],
-        ['label' => 'افزونه PDO MySQL / MariaDB', 'ok' => extension_loaded('pdo_mysql'), 'value' => extension_loaded('pdo_mysql') ? 'فعال' : 'غیرفعال', 'required' => true],
-        ['label' => 'افزونه OpenSSL', 'ok' => extension_loaded('openssl'), 'value' => extension_loaded('openssl') ? 'فعال' : 'غیرفعال', 'required' => true],
-        ['label' => 'افزونه Mbstring', 'ok' => extension_loaded('mbstring'), 'value' => extension_loaded('mbstring') ? 'فعال' : 'غیرفعال', 'required' => true],
-        ['label' => 'افزونه‌های JSON و cURL', 'ok' => extension_loaded('json') && extension_loaded('curl'), 'value' => (extension_loaded('json') && extension_loaded('curl')) ? 'فعال' : 'ناقص', 'required' => true],
-        ['label' => 'افزونه Zip (تولید فایل اکسل XLSX)', 'ok' => class_exists('ZipArchive'), 'value' => class_exists('ZipArchive') ? 'فعال' : 'غیرفعال', 'required' => true],
-        ['label' => 'دسترسی نوشتن پوشه اصلی و storage/', 'ok' => is_writable($rootDir) && is_writable($rootDir . '/storage'), 'value' => is_writable($rootDir . '/storage') ? 'قابل نوشتن' : 'نیاز به دسترسی 750/755', 'required' => true],
+        ['label' => 'نسخه PHP (حداقل ۸.۲)', 'ok' => version_compare(PHP_VERSION, '8.2.0', '>='), 'value' => 'PHP ' . PHP_VERSION, 'required' => true],
+        ['label' => 'افزونه PDO و PDO_MySQL', 'ok' => extension_loaded('pdo') && extension_loaded('pdo_mysql'), 'value' => (extension_loaded('pdo') && extension_loaded('pdo_mysql')) ? 'فعال' : 'غیرفعال', 'required' => true],
+        ['label' => 'افزونه‌های JSON و OpenSSL', 'ok' => extension_loaded('json') && extension_loaded('openssl'), 'value' => (extension_loaded('json') && extension_loaded('openssl')) ? 'فعال' : 'ناقص', 'required' => true],
+        ['label' => 'افزونه‌های Mbstring و cURL', 'ok' => extension_loaded('mbstring') && extension_loaded('curl'), 'value' => (extension_loaded('mbstring') && extension_loaded('curl')) ? 'فعال' : 'ناقص', 'required' => true],
+        ['label' => 'افزونه‌های Fileinfo و GD', 'ok' => extension_loaded('fileinfo') && extension_loaded('gd'), 'value' => (extension_loaded('fileinfo') && extension_loaded('gd')) ? 'فعال' : 'توصیه به فعال‌سازی', 'required' => false],
+        ['label' => 'افزونه Zip (خروجی اکسل XLSX)', 'ok' => class_exists('ZipArchive'), 'value' => class_exists('ZipArchive') ? 'فعال' : 'توصیه به فعال‌سازی', 'required' => false],
+        ['label' => 'دسترسی نوشتن پوشه‌های اصلی و storage/ و uploads/', 'ok' => is_writable($rootDir) && is_writable($rootDir . '/storage') && is_writable($rootDir . '/uploads'), 'value' => (is_writable($rootDir) && is_writable($rootDir . '/storage')) ? 'قابل نوشتن (OK)' : 'نیاز به دسترسی 755', 'required' => true],
+        ['label' => 'حافظه PHP (memory_limit >= 128M)', 'ok' => $memBytes >= 128 * 1024 * 1024, 'value' => $memLimit ?: 'نامشخص', 'required' => false],
+        ['label' => 'زمان اجرا (max_execution_time)', 'ok' => $maxExec === 0 || $maxExec >= 30, 'value' => $maxExec === 0 ? 'نامحدود' : "{$maxExec} ثانیه", 'required' => false],
         ['label' => 'فضای آزاد دیسک (حداقل ۵۰ مگابایت)', 'ok' => $freeMb >= 50 || $freeBytes === false, 'value' => $freeBytes === false ? 'نامشخص' : "{$freeMb} MB", 'required' => true],
-        ['label' => 'گواهی امنیتی SSL (HTTPS)', 'ok' => $isHttps, 'value' => $isHttps ? 'HTTPS فعال' : 'توصیه به فعال‌سازی SSL', 'required' => false],
+        ['label' => 'گواهی امنیتی SSL (HTTPS)', 'ok' => $isHttps, 'value' => $isHttps ? 'HTTPS فعال' : 'HTTP (توصیه به فعال‌سازی SSL)', 'required' => false],
+        ['label' => 'فایل‌های هسته بسته (Schema / Public / API)', 'ok' => $schemaPresent && $frontendPresent && $apiPresent, 'value' => ($schemaPresent && $frontendPresent && $apiPresent) ? 'کامل (' . h(basename($rootDir)) . ')' : 'ناقص', 'required' => true],
     ];
+
     $allRequiredOk = true;
     foreach ($items as $it) {
         if ($it['required'] && !$it['ok']) {
@@ -1141,187 +1377,354 @@ function checkServerRequirements(string $rootDir): array {
             break;
         }
     }
-    return ['items' => $items, 'canProceed' => $allRequiredOk];
+    return [
+        'items' => $items,
+        'canProceed' => $allRequiredOk,
+        'documentRoot' => (string)($_SERVER['DOCUMENT_ROOT'] ?? $rootDir),
+        'appRoot' => $rootDir,
+    ];
 }
 
-$step = max(1, min(5, (int)($_GET['step'] ?? 1)));
-$error = '';
-$warning = '';
-$nonEmptyTablesCount = 0;
-$reqsCheck = checkServerRequirements($rootDir);
+// ============================================================================
+// HANDLE AJAX INSTALLER API ACTIONS (STRICT JSON WITH ZERO HANGS)
+// ============================================================================
+if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $raw = file_get_contents('php://input');
+    $input = (is_string($raw) && $raw !== '') ? (json_decode($raw, true) ?: $_POST) : $_POST;
+    $action = (string)($input['action'] ?? '');
+    $state = tikama_load_state($stateFile);
 
-if ($step > 1 && !$reqsCheck['canProceed']) {
-    $step = 1;
-    $error = 'لطفاً پیش از ادامه، پیش‌نیازهای الزامی سرور را برطرف کنید.';
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if ($step === 2) {
-        $host = trim((string)($_POST['db_host'] ?? 'localhost'));
-        $port = trim((string)($_POST['db_port'] ?? '3306'));
-        $name = trim((string)($_POST['db_name'] ?? ''));
-        $user = trim((string)($_POST['db_user'] ?? ''));
-        $pass = (string)($_POST['db_pass'] ?? '');
-        $confirmNonEmpty = !empty($_POST['confirm_non_empty']);
-
-        if ($name === '' || $user === '' || !ctype_digit($port)) {
-            $error = 'نام دیتابیس، نام کاربری و پورت معتبر الزامی است.';
-        } else {
-            try {
-                $pdo = new PDO("mysql:host={$host};port={$port};dbname={$name};charset=utf8mb4", $user, $pass, [
-                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                    PDO::ATTR_EMULATE_PREPARES => false,
-                ]);
-                $dbVersion = (string)$pdo->query('SELECT VERSION()')->fetchColumn();
-                $tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
-                $nonEmptyTablesCount = count($tables);
-
-                if ($nonEmptyTablesCount > 0 && !$confirmNonEmpty) {
-                    $warning = "هشدار ایمنی: در دیتابیس انتخاب‌شده {$nonEmptyTablesCount} جدول از قبل وجود دارد (نسخه سرور: {$dbVersion}). برای جلوگیری از هرگونه ریسک، گزینه تأیید اجرای غیرمخرب را تیک بزنید تا فقط جداول جدید ایجاد و داده‌های قبلی حفظ شوند.";
-                } else {
-                    $_SESSION['tikama_db'] = [
-                        'host' => $host,
-                        'port' => $port,
-                        'name' => $name,
-                        'user' => $user,
-                        'pass' => $pass,
-                        'version' => $dbVersion,
-                    ];
-                    header('Location: ?step=3');
-                    exit;
-                }
-            } catch (Throwable) {
-                $error = 'امکان برقراری ارتباط با دیتابیس MariaDB/MySQL وجود ندارد. لطفاً آدرس هاست، نام دیتابیس، نام کاربری و رمز عبور را بررسی کنید.';
-            }
+    if ($action === 'check_server') {
+        $reqs = checkServerRequirements($rootDir);
+        if ($reqs['canProceed']) {
+            $state['max_completed_step'] = max((int)$state['max_completed_step'], 1);
+            $state['current_step'] = max((int)$state['current_step'], 2);
+            tikama_save_state($stateFile, $state);
         }
-    } elseif ($step === 3 && !empty($_SESSION['tikama_db'])) {
+        tikama_json(200, ['ok' => true, 'reqs' => $reqs, 'state' => ['current_step' => $state['current_step'], 'max_completed_step' => $state['max_completed_step']]]);
+    }
+
+    if ($action === 'test_db' || $action === 'save_db') {
+        $host = trim((string)($input['db_host'] ?? 'localhost'));
+        $port = trim((string)($input['db_port'] ?? '3306'));
+        $name = trim((string)($input['db_name'] ?? ''));
+        $user = trim((string)($input['db_user'] ?? ''));
+        $pass = (string)($input['db_pass'] ?? '');
+        $confirmNonEmpty = !empty($input['confirm_non_empty']);
+
+        if ($host === '' || $name === '' || $user === '' || !ctype_digit($port)) {
+            tikama_json(400, ['ok' => false, 'error' => 'لطفاً آدرس سرور، پورت معتبر (مثلاً ۳۳۰۶)، نام دیتابیس و نام کاربری را وارد کنید.']);
+        }
+
         try {
-            $c = $_SESSION['tikama_db'];
-            $pdo = new PDO("mysql:host={$c['host']};port={$c['port']};dbname={$c['name']};charset=utf8mb4", $c['user'], $c['pass'], [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_EMULATE_PREPARES => false,
+            $pdo = tikama_connect_pdo($host, $port, $name, $user, $pass);
+            $dbVersion = (string)$pdo->query('SELECT VERSION()')->fetchColumn();
+            $tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+            $existingCount = count($tables);
+
+            if ($action === 'test_db') {
+                tikama_json(200, [
+                    'ok' => true,
+                    'db_version' => $dbVersion,
+                    'existing_tables_count' => $existingCount,
+                    'message' => $existingCount > 0
+                        ? "اتصال موفق به {$dbVersion} برقرار شد. توجه: {$existingCount} جدول از قبل در این دیتابیس موجود است."
+                        : "اتصال موفق به {$dbVersion} برقرار شد. دیتابیس آماده نصب است.",
+                ]);
+            }
+
+            if ($existingCount > 0 && !$confirmNonEmpty) {
+                tikama_json(409, [
+                    'ok' => false,
+                    'needs_confirm' => true,
+                    'db_version' => $dbVersion,
+                    'existing_tables_count' => $existingCount,
+                    'error' => "در این دیتابیس {$existingCount} جدول از قبل وجود دارد. برای حفظ داده‌های قبلی و اجرای غیرمخرب (بدون Drop)، تیک تأیید را فعال کنید.",
+                ]);
+            }
+
+            $state['db'] = [
+                'host' => $host,
+                'port' => $port,
+                'name' => $name,
+                'user' => $user,
+                'pass' => $pass,
+                'version' => $dbVersion,
+            ];
+            $state['max_completed_step'] = max((int)$state['max_completed_step'], 2);
+            $state['current_step'] = 3;
+            tikama_save_state($stateFile, $state);
+
+            tikama_json(200, [
+                'ok' => true,
+                'db_version' => $dbVersion,
+                'existing_tables_count' => $existingCount,
+                'next_step' => 3,
             ]);
+        } catch (Throwable $e) {
+            tikama_log("DB connection error for host={$host} db={$name}: " . $e->getMessage(), $logFile);
+            tikama_json(400, ['ok' => false, 'error' => tikama_friendly_pdo_error($e)]);
+        }
+    }
+
+    if ($action === 'run_migrations') {
+        $c = $state['db'] ?? null;
+        if (!is_array($c) || empty($c['name'])) {
+            tikama_json(400, ['ok' => false, 'error' => 'اطلاعات اتصال دیتابیس در وضعیت فعلی یافت نشد. لطفاً به مرحله ۲ بازگردید.']);
+        }
+        try {
+            $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
             $sqlPath = $rootDir . '/database/migrations/001_tikama_schema.sql';
             if (!is_file($sqlPath)) {
-                throw new RuntimeException('فایل اسکیمای دیتابیس یافت نشد.');
+                tikama_json(500, ['ok' => false, 'error' => 'فایل اسکیمای دیتابیس (001_tikama_schema.sql) در بسته یافت نشد.']);
             }
             $sqlRaw = (string)file_get_contents($sqlPath);
             $stmts = split_sql_statements($sqlRaw);
+            $executedCount = 0;
             foreach ($stmts as $st) {
                 $pdo->exec($st);
+                $executedCount++;
             }
-            $requiredTables = ['users', 'events', 'event_sessions', 'orders', 'tickets', 'contacts', 'contact_event_links', 'sms_campaigns', 'sms_campaign_recipients'];
+
+            $requiredTables = [
+                'system_config', 'brand_settings', 'users', 'permission_groups', 'sales_representatives',
+                'categories', 'hall_maps', 'events', 'event_sessions', 'hall_seats', 'orders', 'tickets',
+                'ticket_number_registry', 'ticket_checkins', 'payment_gateways', 'payment_transactions',
+                'sms_gateways', 'sms_templates', 'contacts', 'contact_event_links',
+                'sms_campaigns', 'sms_campaign_recipients',
+            ];
             $existingTables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
-            $missing = array_diff($requiredTables, $existingTables);
+            $missing = array_values(array_diff($requiredTables, $existingTables));
             if (!empty($missing)) {
-                throw new RuntimeException('برخی جداول کلیدی ایجاد نشدند: ' . implode(', ', $missing));
+                tikama_json(500, ['ok' => false, 'error' => 'برخی جداول کلیدی ایجاد نشدند: ' . implode(', ', $missing)]);
             }
-            $_SESSION['tikama_schema_ok'] = count($existingTables);
-            header('Location: ?step=4');
-            exit;
+
+            // Verify indexes exist on critical tables
+            $idxStmt = $pdo->prepare('SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ?');
+            $idxStmt->execute([(string)$c['name']]);
+            $indexCount = (int)$idxStmt->fetchColumn();
+
+            $state['schema'] = [
+                'tables_count' => count($existingTables),
+                'executed_statements' => $executedCount,
+                'index_count' => $indexCount,
+            ];
+            $state['max_completed_step'] = max((int)$state['max_completed_step'], 3);
+            $state['current_step'] = 4;
+            tikama_save_state($stateFile, $state);
+
+            tikama_json(200, [
+                'ok' => true,
+                'tables_count' => count($existingTables),
+                'executed_statements' => $executedCount,
+                'index_count' => $indexCount,
+                'next_step' => 4,
+            ]);
         } catch (Throwable $e) {
-            $error = 'خطا در اجرای ساختار دیتابیس: ' . h($e->getMessage());
-        }
-    } elseif ($step === 4 && !empty($_SESSION['tikama_db']) && !empty($_SESSION['tikama_schema_ok'])) {
-        $fullName = trim((string)($_POST['full_name'] ?? ''));
-        $username = trim((string)($_POST['username'] ?? ''));
-        $mobileRaw = trim((string)($_POST['mobile'] ?? ''));
-        $email = trim((string)($_POST['email'] ?? ''));
-        $pass = (string)($_POST['password'] ?? '');
-        $pass2 = (string)($_POST['password_confirm'] ?? '');
-        $siteName = trim((string)($_POST['site_name'] ?? 'TIKAMA | تیکاما'));
-        $domain = trim((string)($_POST['domain'] ?? ($_SERVER['HTTP_HOST'] ?? '')));
-        $contactPhone = trim((string)($_POST['contact_phone'] ?? ''));
-        $mobile = normalize_iran_mobile($mobileRaw);
-
-        if ($fullName === '' || $username === '' || $mobile === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($pass) < 8 || $pass !== $pass2) {
-            $error = 'لطفاً تمام فیلدها را با دقت تکمیل کنید (موبایل معتبر ۰۹xxxxxxxxx، ایمیل معتبر و رمز عبور حداقل ۸ کاراکتر یکسان با تکرار آن).';
-        } else {
-            try {
-                $c = $_SESSION['tikama_db'];
-                $pdo = new PDO("mysql:host={$c['host']};port={$c['port']};dbname={$c['name']};charset=utf8mb4", $c['user'], $c['pass'], [
-                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                    PDO::ATTR_EMULATE_PREPARES => false,
-                ]);
-                $algo = defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT;
-                $hash = password_hash($pass, $algo);
-
-                $chkStmt = $pdo->prepare('SELECT id FROM users WHERE username = ? OR mobile = ? OR email = ? LIMIT 1');
-                $chkStmt->execute([$username, $mobile, $email]);
-                $existingUser = $chkStmt->fetch(PDO::FETCH_ASSOC);
-
-                if ($existingUser) {
-                    $upd = $pdo->prepare('UPDATE users SET full_name = ?, username = ?, mobile = ?, email = ?, password_hash = ?, role = "super_admin", is_active = 1 WHERE id = ?');
-                    $upd->execute([$fullName, $username, $mobile, $email, $hash, (int)$existingUser['id']]);
-                } else {
-                    $ins = $pdo->prepare('INSERT INTO users (full_name, username, mobile, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, "super_admin", 1)');
-                    $ins->execute([$fullName, $username, $mobile, $email, $hash]);
-                }
-
-                $pdo->prepare('UPDATE brand_settings SET brand_name = ?, domain = ?, contact_phone = ? WHERE id = 1')
-                    ->execute([$siteName, $domain, $contactPhone]);
-
-                $appKey = bin2hex(random_bytes(32));
-                $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-                $envLines = [
-                    'APP_NAME=' . env_quote($siteName),
-                    'APP_ENV="production"',
-                    'APP_URL=' . env_quote("{$scheme}://{$domain}"),
-                    'APP_KEY=' . env_quote($appKey),
-                    'DB_CONNECTION="mysql"',
-                    'DB_HOST=' . env_quote($c['host']),
-                    'DB_PORT=' . env_quote($c['port']),
-                    'DB_DATABASE=' . env_quote($c['name']),
-                    'DB_USERNAME=' . env_quote($c['user']),
-                    'DB_PASSWORD=' . env_quote($c['pass']),
-                    'TZ="Asia/Tehran"',
-                ];
-                file_put_contents($rootDir . '/.env', implode("\n", $envLines) . "\n");
-                @chmod($rootDir . '/.env', 0600);
-
-                // Verify written .env & run Stage 5 final health check before locking
-                $checkPdo = new PDO("mysql:host={$c['host']};port={$c['port']};dbname={$c['name']};charset=utf8mb4", $c['user'], $c['pass'], [
-                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                ]);
-                $tablesCount = count($checkPdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN));
-                $adminCount = (int)$checkPdo->query('SELECT COUNT(*) FROM users WHERE role = "super_admin" AND is_active = 1')->fetchColumn();
-                $frontendReady = is_file($rootDir . '/public/index.html');
-                $apiReady = is_file($rootDir . '/api/index.php');
-
-                if ($tablesCount < 20 || $adminCount < 1 || !$frontendReady || !$apiReady) {
-                    throw new RuntimeException('بررسی سلامت نهایی تکمیل نشد (فایل‌های فرانت‌اند یا حساب مدیر تأیید نشدند).');
-                }
-
-                $checkPdo->prepare('INSERT INTO system_config (config_key, config_value) VALUES ("installation_locked", "1") ON DUPLICATE KEY UPDATE config_value = "1"')->execute();
-
-                $_SESSION['tikama_health'] = [
-                    'tables_count' => $tablesCount,
-                    'admin_count' => $adminCount,
-                    'frontend_ready' => $frontendReady,
-                    'api_ready' => $apiReady,
-                    'admin_username' => $username,
-                    'db_version' => $c['version'] ?? 'MariaDB/MySQL',
-                ];
-
-                @mkdir($rootDir . '/storage', 0750, true);
-                file_put_contents($lockFile, json_encode([
-                    'installed_at' => date('c'),
-                    'version' => '4.0.0',
-                    'php_version' => PHP_VERSION,
-                ], JSON_UNESCAPED_UNICODE));
-                @chmod($lockFile, 0640);
-                unset($_SESSION['tikama_db'], $_SESSION['tikama_schema_ok']);
-
-                header('Location: ?step=5');
-                exit;
-            } catch (Throwable $e) {
-                $error = 'خطا در ثبت مدیر اصلی یا پیکربندی سیستم: ' . h($e->getMessage());
-            }
+            tikama_log('Migration failed: ' . $e->getMessage(), $logFile);
+            tikama_json(500, ['ok' => false, 'error' => 'خطا در ساخت جداول دیتابیس: ' . $e->getMessage()]);
         }
     }
+
+    if ($action === 'create_admin') {
+        $c = $state['db'] ?? null;
+        if (!is_array($c) || empty($c['name']) || empty($state['schema'])) {
+            tikama_json(400, ['ok' => false, 'error' => 'ابتدا مراحل اتصال و ساخت دیتابیس را تکمیل کنید.']);
+        }
+        $fullName = trim((string)($input['full_name'] ?? ''));
+        $username = trim((string)($input['username'] ?? ''));
+        $mobileRaw = trim((string)($input['mobile'] ?? ''));
+        $email = trim((string)($input['email'] ?? ''));
+        $pass = (string)($input['password'] ?? '');
+        $pass2 = (string)($input['password_confirm'] ?? '');
+        $mobile = normalize_iran_mobile($mobileRaw);
+
+        if ($username === '' && $mobile !== '') {
+            $username = 'admin_' . substr($mobile, -4);
+        }
+        if ($email === '' && $mobile !== '') {
+            $hostDomain = preg_replace('/^www\\./', '', (string)($_SERVER['HTTP_HOST'] ?? 'tikama.ir'));
+            $email = "admin@{$hostDomain}";
+        }
+
+        if ($fullName === '' || $mobile === '' || strlen($pass) < 8 || $pass !== $pass2) {
+            tikama_json(400, ['ok' => false, 'error' => 'نام مدیر، شماره موبایل معتبر ایران (۰۹xxxxxxxxx) و رمز عبور حداقل ۸ کاراکتر یکسان با تکرار آن الزامی است.']);
+        }
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            tikama_json(400, ['ok' => false, 'error' => 'فرمت ایمیل واردشده معتبر نیست.']);
+        }
+
+        try {
+            $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
+            $algo = defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT;
+            $hash = password_hash($pass, $algo);
+
+            $chkStmt = $pdo->prepare('SELECT id FROM users WHERE username = ? OR mobile = ? OR email = ? LIMIT 1');
+            $chkStmt->execute([$username, $mobile, $email]);
+            $existingUser = $chkStmt->fetch();
+
+            if ($existingUser) {
+                $upd = $pdo->prepare('UPDATE users SET full_name = ?, username = ?, mobile = ?, email = ?, password_hash = ?, role = "super_admin", is_active = 1 WHERE id = ?');
+                $upd->execute([$fullName, $username, $mobile, $email, $hash, (int)$existingUser['id']]);
+            } else {
+                $ins = $pdo->prepare('INSERT INTO users (full_name, username, mobile, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, "super_admin", 1)');
+                $ins->execute([$fullName, $username, $mobile, $email, $hash]);
+            }
+
+            $state['admin'] = [
+                'full_name' => $fullName,
+                'username' => $username,
+                'mobile' => $mobile,
+                'email' => $email,
+            ];
+            $state['max_completed_step'] = max((int)$state['max_completed_step'], 4);
+            $state['current_step'] = 5;
+            tikama_save_state($stateFile, $state);
+
+            tikama_json(200, ['ok' => true, 'admin_username' => $username, 'next_step' => 5]);
+        } catch (Throwable $e) {
+            tikama_log('Admin creation failed: ' . $e->getMessage(), $logFile);
+            tikama_json(500, ['ok' => false, 'error' => 'خطا در ثبت حساب مدیر اصلی در دیتابیس.']);
+        }
+    }
+
+    if ($action === 'save_settings') {
+        $c = $state['db'] ?? null;
+        if (!is_array($c) || empty($c['name']) || empty($state['admin'])) {
+            tikama_json(400, ['ok' => false, 'error' => 'ابتدا مراحل قبلی نصب را تکمیل کنید.']);
+        }
+        $siteUrl = trim((string)($input['site_url'] ?? ''));
+        $siteName = trim((string)($input['site_name'] ?? 'TIKAMA | تیکاما'));
+        $timezone = trim((string)($input['timezone'] ?? 'Asia/Tehran'));
+        $language = trim((string)($input['language'] ?? 'fa'));
+        $calendar = trim((string)($input['calendar'] ?? 'jalali'));
+        $currency = trim((string)($input['currency'] ?? 'IRT'));
+        $contactPhone = trim((string)($input['contact_phone'] ?? ''));
+
+        if ($siteUrl === '' || !preg_match('#^https?://#i', $siteUrl)) {
+            tikama_json(400, ['ok' => false, 'error' => 'لطفاً آدرس اصلی سایت را با پیشوند https:// یا http:// به‌درستی وارد کنید.']);
+        }
+        $parsedDomain = (string)(parse_url($siteUrl, PHP_URL_HOST) ?: ($_SERVER['HTTP_HOST'] ?? 'tikama.ir'));
+
+        try {
+            $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
+            $pdo->prepare('UPDATE brand_settings SET brand_name = ?, domain = ?, contact_phone = ? WHERE id = 1')
+                ->execute([$siteName ?: 'TIKAMA | تیکاما', $parsedDomain, $contactPhone]);
+
+            $cfgPairs = [
+                'site_url' => $siteUrl,
+                'timezone' => $timezone ?: 'Asia/Tehran',
+                'language' => $language ?: 'fa',
+                'calendar' => $calendar ?: 'jalali',
+                'currency' => $currency ?: 'IRT',
+                'currency_label' => 'تومان',
+            ];
+            $cfgStmt = $pdo->prepare('INSERT INTO system_config (config_key, config_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)');
+            foreach ($cfgPairs as $k => $v) {
+                $cfgStmt->execute([$k, $v]);
+            }
+
+            $appKey = bin2hex(random_bytes(32));
+            $envLines = [
+                'APP_NAME=' . env_quote($siteName ?: 'TIKAMA | تیکاما'),
+                'APP_ENV="production"',
+                'APP_URL=' . env_quote(rtrim($siteUrl, '/')),
+                'APP_KEY=' . env_quote($appKey),
+                'APP_LOCALE=' . env_quote($language ?: 'fa'),
+                'APP_CALENDAR=' . env_quote($calendar ?: 'jalali'),
+                'APP_CURRENCY=' . env_quote($currency ?: 'IRT'),
+                'DB_CONNECTION="mysql"',
+                'DB_HOST=' . env_quote((string)$c['host']),
+                'DB_PORT=' . env_quote((string)$c['port']),
+                'DB_DATABASE=' . env_quote((string)$c['name']),
+                'DB_USERNAME=' . env_quote((string)$c['user']),
+                'DB_PASSWORD=' . env_quote((string)$c['pass']),
+                'TZ=' . env_quote($timezone ?: 'Asia/Tehran'),
+            ];
+            if (@file_put_contents($rootDir . '/.env', implode("\\n", $envLines) . "\\n") === false) {
+                tikama_json(500, ['ok' => false, 'error' => 'امکان نوشتن فایل پیکربندی .env وجود ندارد. دسترسی پوشه اصلی هاست را بررسی کنید.']);
+            }
+            @chmod($rootDir . '/.env', 0600);
+
+            $state['settings'] = $cfgPairs + ['site_name' => $siteName, 'domain' => $parsedDomain];
+            $state['max_completed_step'] = max((int)$state['max_completed_step'], 5);
+            $state['current_step'] = 6;
+            tikama_save_state($stateFile, $state);
+
+            tikama_json(200, ['ok' => true, 'next_step' => 6]);
+        } catch (Throwable $e) {
+            tikama_log('Initial settings save failed: ' . $e->getMessage(), $logFile);
+            tikama_json(500, ['ok' => false, 'error' => 'خطا در ذخیره تنظیمات اولیه یا فایل .env.']);
+        }
+    }
+
+    if ($action === 'finalize') {
+        $c = $state['db'] ?? null;
+        if (!is_array($c) || empty($c['name']) || empty($state['settings']) || !is_file($rootDir . '/.env')) {
+            tikama_json(400, ['ok' => false, 'error' => 'مراحل قبلی هنوز کامل نشده‌اند.']);
+        }
+        try {
+            $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
+            $tablesCount = count($pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN));
+            $adminRow = $pdo->query('SELECT id, username, full_name FROM users WHERE role = "super_admin" AND is_active = 1 LIMIT 1')->fetch();
+            $frontendReady = is_file($rootDir . '/public/index.html');
+            $apiReady = is_file($rootDir . '/api/index.php');
+
+            if ($tablesCount < 20 || !$adminRow || !$frontendReady || !$apiReady) {
+                tikama_json(500, ['ok' => false, 'error' => 'بررسی سلامت نهایی ناموفق بود (جداول، مدیر اصلی یا فایل‌های خروجی کامل نیستند).']);
+            }
+
+            $pdo->prepare('INSERT INTO system_config (config_key, config_value) VALUES ("installation_locked", "1") ON DUPLICATE KEY UPDATE config_value = "1"')->execute();
+
+            @mkdir($storageDir, 0755, true);
+            $lockData = json_encode([
+                'installed_at' => date('c'),
+                'version' => '4.0.0',
+                'php_version' => PHP_VERSION,
+                'tables_count' => $tablesCount,
+            ], JSON_UNESCAPED_UNICODE);
+
+            if (@file_put_contents($lockFile, $lockData) === false) {
+                tikama_json(500, ['ok' => false, 'error' => 'امکان ساخت فایل قفل storage/installed.lock وجود ندارد.']);
+            }
+            @chmod($lockFile, 0640);
+
+            // Clean up sensitive temporary state file containing DB password
+            @unlink($stateFile);
+
+            tikama_json(200, [
+                'ok' => true,
+                'health' => [
+                    'db_version' => (string)($c['version'] ?? 'MariaDB/MySQL'),
+                    'tables_count' => $tablesCount,
+                    'admin_username' => (string)$adminRow['username'],
+                    'admin_name' => (string)$adminRow['full_name'],
+                    'frontend_ready' => $frontendReady,
+                    'api_ready' => $apiReady,
+                    'locked' => true,
+                ],
+            ]);
+        } catch (Throwable $e) {
+            tikama_log('Finalize failed: ' . $e->getMessage(), $logFile);
+            tikama_json(500, ['ok' => false, 'error' => 'خطا در بررسی نهایی سلامت و قفل‌گذاری نصب.']);
+        }
+    }
+
+    tikama_json(400, ['ok' => false, 'error' => 'عملیات درخواستی معتبر نیست.']);
 }
 
-$health = $_SESSION['tikama_health'] ?? null;
+// Initial GET load: prepare current resumable state and server check
+$reqsCheck = checkServerRequirements($rootDir);
+$state = tikama_load_state($stateFile);
+$initialStep = max(1, min(6, (int)($state['current_step'] ?: 1)));
+if (!$reqsCheck['canProceed']) {
+    $initialStep = 1;
+}
+$scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') ? 'https' : 'http';
+$defaultSiteUrl = $scheme . '://' . ((string)($_SERVER['HTTP_HOST'] ?? 'tikama.ir'));
+
+header('Content-Type: text/html; charset=utf-8');
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 ?>
 <!doctype html>
 <html lang="fa" dir="rtl">
@@ -1330,115 +1733,479 @@ $health = $_SESSION['tikama_health'] ?? null;
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>نصب پلتفرم تیکاما | TIKAMA Self-Installer</title>
   <style>
-    body{font-family:tahoma,sans-serif;background:#090B10;color:#F4F6FA;margin:0;padding:32px 16px;line-height:1.7}
-    .card{max-width:720px;margin:0 auto;background:#121620;border:1px solid #22293d;border-radius:14px;padding:28px}
-    .steps{display:flex;gap:8px;margin-bottom:24px;flex-wrap:wrap}
-    .step-item{flex:1;min-width:110px;padding:8px 10px;border-radius:8px;font-size:12px;text-align:center;border:1px solid #22293d;color:#94a3b8;background:#0b0e16}
-    .step-item.active{border-color:#3B6BFF;color:#fff;background:#172554;font-weight:bold}
-    .step-item.done{border-color:#10b981;color:#6ee7b7;background:#052e16}
-    h1{margin:0 0 6px;font-size:20px}
-    .sub{color:#94a3b8;font-size:13px;margin-bottom:20px}
-    .row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #1e2438;font-size:13px}
-    .ok{color:#34d399}.bad{color:#f87171}.warn-txt{color:#fbbf24}
-    label{display:block;font-size:13px;color:#cbd5e1;margin:12px 0 6px}
-    input[type=text],input[type=password],input[type=email],input:not([type=checkbox]){width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #2b344d;background:#090B10;color:#fff;font-size:14px}
+    :root{--bg:#090B10;--card:#121620;--surface:#0D1119;--border:#22293D;--text:#F4F6FA;--muted:#94A3B8;--primary:#3B6BFF;--primaryHover:#2754E6;--ok:#34D399;--bad:#F87171;--warn:#FBBF24}
+    *{box-sizing:border-box}
+    body{font-family:Tahoma,'Vazirmatn',system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:24px 14px;line-height:1.7;min-height:100vh}
+    .wrap{max-width:780px;margin:0 auto}
+    .header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px}
+    .brand{font-size:20px;font-weight:bold;letter-spacing:-.2px}
+    .brand span{color:var(--primary)}
+    .badge{font-size:12px;padding:4px 10px;border-radius:8px;background:#172554;color:#93C5FD;border:1px solid #1E3A8A}
+    .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+    .progress-track{height:6px;background:#1E293B;border-radius:99px;overflow:hidden;margin-bottom:18px}
+    .progress-fill{height:100%;background:linear-gradient(90deg,var(--primary),#38BDF8);transition:width .35s ease}
+    .steps{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:22px}
+    @media(max-width:680px){.steps{grid-template-columns:repeat(3,1fr)}}
+    .step-item{padding:8px 6px;border-radius:10px;font-size:11px;text-align:center;border:1px solid var(--border);color:var(--muted);background:var(--surface);transition:all .2s}
+    .step-item.active{border-color:var(--primary);color:#fff;background:#172554;font-weight:bold}
+    .step-item.done{border-color:#059669;color:#6EE7B7;background:#052E16;cursor:pointer}
+    h2{margin:0 0 6px;font-size:17px}
+    .desc{color:var(--muted);font-size:13px;margin:0 0 18px}
+    .row{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid #1E2438;font-size:13px;gap:12px}
+    .row:last-child{border-bottom:none}
+    .ok{color:var(--ok);font-weight:bold}.bad{color:var(--bad);font-weight:bold}.warn-txt{color:var(--warn);font-weight:bold}
+    label{display:block;font-size:12.5px;color:#CBD5E1;margin:12px 0 6px;font-weight:bold}
+    input[type=text],input[type=password],input[type=email],input[type=url],select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #2B344D;background:#090B10;color:#fff;font-size:13.5px;font-family:inherit;outline:none}
+    input:focus,select:focus{border-color:var(--primary)}
     .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
     @media(max-width:600px){.grid2{grid-template-columns:1fr}}
-    button,.btn{display:inline-block;margin-top:20px;padding:11px 22px;border:none;border-radius:8px;background:#3B6BFF;color:#fff;font-size:14px;cursor:pointer;text-decoration:none;font-family:inherit}
-    .btn.disabled{background:#334155;pointer-events:none;opacity:.6}
-    .err{background:#450a0a;border:1px solid #ef4444;color:#fecaca;padding:12px;border-radius:8px;margin-bottom:16px;font-size:13px}
-    .warn{background:#422006;border:1px solid #f59e0b;color:#fde68a;padding:12px;border-radius:8px;margin-bottom:16px;font-size:13px}
-    .check-box{display:flex;align-items:flex-start;gap:8px;margin-top:14px;background:#1e1b10;border:1px solid #f59e0b;padding:10px 12px;border-radius:8px;font-size:13px;cursor:pointer}
+    .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px;align-items:center}
+    .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 20px;border:none;border-radius:10px;background:var(--primary);color:#fff;font-size:13.5px;font-weight:bold;cursor:pointer;text-decoration:none;font-family:inherit;transition:background .2s}
+    .btn:hover:not(:disabled){background:var(--primaryHover)}
+    .btn:disabled{opacity:.55;cursor:not-allowed}
+    .btn-sec{background:#1E293B;color:#E2E8F0}
+    .btn-sec:hover:not(:disabled){background:#334155}
+    .btn-ok{background:#059669}
+    .alert{padding:12px 14px;border-radius:10px;font-size:13px;margin-bottom:16px;line-height:1.7;display:none}
+    .alert.show{display:block}
+    .alert-err{background:#450A0A;border:1px solid #EF4444;color:#FECACA}
+    .alert-warn{background:#422006;border:1px solid #F59E0B;color:#FDE68A}
+    .alert-ok{background:#052E16;border:1px solid #10B981;color:#A7F3D0}
+    .check-box{display:none;align-items:flex-start;gap:10px;margin-top:14px;background:#1E1B10;border:1px solid #F59E0B;padding:12px;border-radius:10px;font-size:13px;cursor:pointer}
+    .check-box.show{display:flex}
     .check-box input{width:auto;margin-top:4px}
+    .pane{display:none}.pane.active{display:block}
+    .spinner{width:15px;height:15px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite;display:inline-block}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    .status-list{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:4px 0}
+    .ltr{direction:ltr;text-align:left}
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>راه‌اندازی خودکار پلتفرم تیکاما | TIKAMA</h1>
-    <div class="sub">نصب‌کننده مستقل PHP 8.2 + MariaDB/MySQL (بدون نیاز به Node.js، npm یا ترمینال)</div>
+<div class="wrap">
+  <div class="header">
+    <div class="brand">نصب‌کننده رسمی پلتفرم <span>تیکاما | TIKAMA</span></div>
+    <div class="badge">PHP <?= h(PHP_VERSION) ?> + MariaDB/MySQL</div>
+  </div>
 
-    <div class="steps">
-      <div class="step-item <?= $step === 1 ? 'active' : 'done' ?>">۱. بررسی سرور</div>
-      <div class="step-item <?= $step === 2 ? 'active' : ($step > 2 ? 'done' : '') ?>">۲. اتصال دیتابیس</div>
-      <div class="step-item <?= $step === 3 ? 'active' : ($step > 3 ? 'done' : '') ?>">۳. نصب جداول</div>
-      <div class="step-item <?= $step === 4 ? 'active' : ($step > 4 ? 'done' : '') ?>">۴. مدیر اصلی</div>
-      <div class="step-item <?= $step === 5 ? 'active' : '' ?>">۵. سلامت و قفل</div>
+  <div class="card">
+    <div class="progress-track"><div id="progressFill" class="progress-fill" style="width:16%"></div></div>
+
+    <div class="steps" id="stepsNav">
+      <div class="step-item" data-step="1">۱. بررسی سرور</div>
+      <div class="step-item" data-step="2">۲. اتصال دیتابیس</div>
+      <div class="step-item" data-step="3">۳. ساخت دیتابیس</div>
+      <div class="step-item" data-step="4">۴. مدیر اصلی</div>
+      <div class="step-item" data-step="5">۵. تنظیمات اولیه</div>
+      <div class="step-item" data-step="6">۶. پایان نصب</div>
     </div>
 
-    <?php if ($error): ?><div class="err"><?= $error ?></div><?php endif; ?>
-    <?php if ($warning): ?><div class="warn"><?= h($warning) ?></div><?php endif; ?>
+    <div id="alertErr" class="alert alert-err"></div>
+    <div id="alertWarn" class="alert alert-warn"></div>
+    <div id="alertOk" class="alert alert-ok"></div>
 
-    <?php if ($step === 1): ?>
-      <?php foreach ($reqsCheck['items'] as $r): ?>
-        <div class="row">
-          <span><?= h($r['label']) ?></span>
-          <strong class="<?= $r['ok'] ? 'ok' : ($r['required'] ? 'bad' : 'warn-txt') ?>"><?= h($r['value']) ?></strong>
-        </div>
-      <?php endforeach; ?>
-      <?php if ($reqsCheck['canProceed']): ?>
-        <a class="btn" href="?step=2">ادامه به مرحله اتصال دیتابیس</a>
-      <?php else: ?>
-        <div class="err" style="margin-top:16px">برخی پیش‌نیازهای الزامی سرور برقرار نیستند. لطفاً از بخش Select PHP Version در cPanel موارد قرمز را فعال کنید.</div>
-      <?php endif; ?>
+    <!-- STAGE 1: SERVER CHECK -->
+    <div id="pane-1" class="pane">
+      <h2>مرحله اول: بررسی پیش‌نیازهای سرور و هاست</h2>
+      <p class="desc">سازگاری نسخه PHP، افزونه‌های ضروری، دسترسی پوشه‌ها و فایل‌های بسته نصاب بررسی می‌شوند.</p>
+      <div class="status-list" id="serverChecksList">
+        <?php foreach ($reqsCheck['items'] as $r): ?>
+          <div class="row">
+            <span><?= h($r['label']) ?></span>
+            <strong class="<?= $r['ok'] ? 'ok' : ($r['required'] ? 'bad' : 'warn-txt') ?>"><?= h($r['value']) ?></strong>
+          </div>
+        <?php endforeach; ?>
+      </div>
+      <div class="actions">
+        <button id="btnStep1Next" class="btn" <?= $reqsCheck['canProceed'] ? '' : 'disabled' ?>>ادامه به اتصال دیتابیس</button>
+        <button id="btnRecheckServer" class="btn btn-sec" type="button">بررسی مجدد سرور</button>
+      </div>
+    </div>
 
-    <?php elseif ($step === 2): ?>
-      <form method="post">
-        <div class="grid2">
-          <div><label>آدرس سرور دیتابیس (Host)</label><input name="db_host" value="<?= h((string)($_POST['db_host'] ?? 'localhost')) ?>" required></div>
-          <div><label>پورت (Port)</label><input name="db_port" value="<?= h((string)($_POST['db_port'] ?? '3306')) ?>" required></div>
-        </div>
-        <label>نام دیتابیس (Database Name)</label><input name="db_name" value="<?= h((string)($_POST['db_name'] ?? '')) ?>" required>
-        <label>نام کاربری دیتابیس (Database Username)</label><input name="db_user" value="<?= h((string)($_POST['db_user'] ?? '')) ?>" required>
-        <label>رمز عبور دیتابیس (Database Password)</label><input name="db_pass" type="password">
-        <?php if ($nonEmptyTablesCount > 0): ?>
-          <label class="check-box">
-            <input type="checkbox" name="confirm_non_empty" value="1">
-            <span>تأیید می‌کنم جداول جدید به‌صورت غیرمخرب (CREATE TABLE IF NOT EXISTS) روی این دیتابیس اجرا شوند و اطلاعات قبلی حفظ گردند.</span>
-          </label>
-        <?php endif; ?>
-        <button type="submit">تست اتصال دیتابیس و ادامه</button>
-      </form>
+    <!-- STAGE 2: DATABASE CONNECTION -->
+    <div id="pane-2" class="pane">
+      <h2>مرحله دوم: اتصال به پایگاه داده MariaDB / MySQL</h2>
+      <p class="desc">مشخصات دیتابیس ساخته‌شده در بخش MySQL Databases هاست cPanel را وارد و ابتدا اتصال را تست کنید.</p>
+      <div class="grid2">
+        <div><label>آدرس سرور دیتابیس (Host)</label><input id="dbHost" type="text" class="ltr" value="<?= h((string)($state['db']['host'] ?? 'localhost')) ?>"></div>
+        <div><label>پورت (Port)</label><input id="dbPort" type="text" class="ltr" value="<?= h((string)($state['db']['port'] ?? '3306')) ?>"></div>
+      </div>
+      <div class="grid2">
+        <div><label>نام دیتابیس (Database Name)</label><input id="dbName" type="text" class="ltr" value="<?= h((string)($state['db']['name'] ?? '')) ?>" placeholder="cpuser_tikama"></div>
+        <div><label>نام کاربری دیتابیس (DB User)</label><input id="dbUser" type="text" class="ltr" value="<?= h((string)($state['db']['user'] ?? '')) ?>" placeholder="cpuser_admin"></div>
+      </div>
+      <div><label>رمز عبور دیتابیس (DB Password)</label><input id="dbPass" type="password" class="ltr" placeholder="••••••••"></div>
+      <label id="nonEmptyBox" class="check-box">
+        <input id="confirmNonEmpty" type="checkbox">
+        <span>تأیید می‌کنم در این دیتابیس جداول قبلی وجود دارند و ساختار تیکاما به‌صورت غیرمخرب (بدون حذف اطلاعات قبلی) اجرا شود.</span>
+      </label>
+      <div class="actions">
+        <button id="btnTestDb" class="btn btn-sec" type="button">تست اتصال دیتابیس</button>
+        <button id="btnSaveDb" class="btn" type="button">ذخیره اتصال و ادامه</button>
+      </div>
+    </div>
 
-    <?php elseif ($step === 3): ?>
-      <p style="font-size:14px;color:#cbd5e1">اتصال به دیتابیس با موفقیت برقرار شد. در این مرحله تمام جداول اصلی، بانک مخاطبان، کمپین‌های پیامکی و تنظیمات پایه سیستم ایجاد می‌شوند.</p>
-      <form method="post"><button type="submit">اجرای خودکار Migrationها و تنظیمات اولیه</button></form>
+    <!-- STAGE 3: DATABASE BUILD -->
+    <div id="pane-3" class="pane">
+      <h2>مرحله سوم: ساخت جداول و Migrationهای پایگاه داده</h2>
+      <p class="desc">ساخت جداول هسته، کلیدهای خارجی، Indexها و داده‌های پایه به‌صورت ایمن و بدون تکرار (Idempotent) اجرا می‌شود.</p>
+      <div class="status-list" id="migrationSummary">
+        <div class="row"><span>آماده اجرای اسکیمای تیکاما (UTF8MB4 / InnoDB)</span><strong class="warn-txt" id="migStatusText">در انتظار اجرا</strong></div>
+      </div>
+      <div class="actions">
+        <button id="btnRunMigrations" class="btn" type="button">اجرای ساخت جداول و ادامه</button>
+        <button class="btn btn-sec" type="button" onclick="goStep(2)">بازگشت به تنظیمات دیتابیس</button>
+      </div>
+    </div>
 
-    <?php elseif ($step === 4): ?>
-      <form method="post">
-        <div class="grid2">
-          <div><label>نام و نام خانوادگی مدیر اصلی (Super Admin)</label><input name="full_name" value="<?= h((string)($_POST['full_name'] ?? '')) ?>" required></div>
-          <div><label>نام کاربری ورود به پنل</label><input name="username" value="<?= h((string)($_POST['username'] ?? '')) ?>" required></div>
-        </div>
-        <div class="grid2">
-          <div><label>شماره موبایل مدیر (۰۹xxxxxxxxx)</label><input name="mobile" value="<?= h((string)($_POST['mobile'] ?? '')) ?>" placeholder="09123456789" required></div>
-          <div><label>ایمیل مدیر</label><input name="email" type="email" value="<?= h((string)($_POST['email'] ?? '')) ?>" required></div>
-        </div>
-        <div class="grid2">
-          <div><label>رمز عبور (حداقل ۸ کاراکتر)</label><input name="password" type="password" minlength="8" required></div>
-          <div><label>تکرار رمز عبور</label><input name="password_confirm" type="password" minlength="8" required></div>
-        </div>
-        <div class="grid2">
-          <div><label>عنوان سایت / برند</label><input name="site_name" value="<?= h((string)($_POST['site_name'] ?? 'TIKAMA | تیکاما')) ?>" required></div>
-          <div><label>دامنه سایت</label><input name="domain" value="<?= h((string)($_POST['domain'] ?? ($_SERVER['HTTP_HOST'] ?? ''))) ?>" required></div>
-        </div>
-        <label>شماره پشتیبانی سایت (اختیاری)</label><input name="contact_phone" value="<?= h((string)($_POST['contact_phone'] ?? '')) ?>" placeholder="021-...">
-        <button type="submit">ساخت مدیر اصلی، ذخیره پیکربندی و قفل نصب</button>
-      </form>
+    <!-- STAGE 4: CREATE SUPER ADMIN -->
+    <div id="pane-4" class="pane">
+      <h2>مرحله چهارم: ایجاد حساب مدیر اصلی (Super Admin)</h2>
+      <p class="desc">حساب مدیر کل سامانه را با شماره موبایل معتبر ایران و رمز عبور قوی ایجاد کنید.</p>
+      <div class="grid2">
+        <div><label>نام و نام خانوادگی مدیر</label><input id="admName" type="text" value="<?= h((string)($state['admin']['full_name'] ?? '')) ?>" placeholder="نام مدیر اصلی"></div>
+        <div><label>نام کاربری ورود</label><input id="admUser" type="text" class="ltr" value="<?= h((string)($state['admin']['username'] ?? '')) ?>" placeholder="superadmin"></div>
+      </div>
+      <div class="grid2">
+        <div><label>شماره موبایل مدیر (۰۹xxxxxxxxx)</label><input id="admMobile" type="text" class="ltr" value="<?= h((string)($state['admin']['mobile'] ?? '')) ?>" placeholder="09123456789"></div>
+        <div><label>ایمیل مدیر</label><input id="admEmail" type="email" class="ltr" value="<?= h((string)($state['admin']['email'] ?? '')) ?>" placeholder="admin@tikama.ir"></div>
+      </div>
+      <div class="grid2">
+        <div><label>رمز عبور (حداقل ۸ کاراکتر)</label><input id="admPass" type="password" class="ltr"></div>
+        <div><label>تکرار رمز عبور</label><input id="admPass2" type="password" class="ltr"></div>
+      </div>
+      <div class="actions">
+        <button id="btnCreateAdmin" class="btn" type="button">ثبت مدیر اصلی و ادامه</button>
+      </div>
+    </div>
 
-    <?php else: ?>
-      <h2 class="ok" style="margin-top:0">نصب تیکاما با موفقیت تکمیل و قفل شد!</h2>
-      <?php if (is_array($health)): ?>
-        <div class="row"><span>نسخه موتور دیتابیس</span><strong class="ok"><?= h((string)$health['db_version']) ?></strong></div>
-        <div class="row"><span>تعداد جداول ایجاد/تأییدشده</span><strong class="ok"><?= (int)$health['tables_count'] ?> جدول</strong></div>
-        <div class="row"><span>حساب مدیر اصلی فعال</span><strong class="ok"><?= h((string)$health['admin_username']) ?></strong></div>
-        <div class="row"><span>وضعیت فرانت‌اند Buildشده</span><strong class="<?= $health['frontend_ready'] ? 'ok' : 'bad' ?>"><?= $health['frontend_ready'] ? 'آماده' : 'ناقص' ?></strong></div>
-        <div class="row"><span>وضعیت هسته PHP API</span><strong class="<?= $health['api_ready'] ? 'ok' : 'bad' ?>"><?= $health['api_ready'] ? 'آماده' : 'ناقص' ?></strong></div>
-      <?php endif; ?>
-      <div class="row"><span>وضعیت قفل امنیتی نصب</span><strong class="ok">storage/installed.lock فعال است</strong></div>
-      <p style="font-size:13px;color:#cbd5e1;margin-top:16px">دسترسی مجدد به مسیر نصب مسدود گردید. اکنون می‌توانید وارد سایت اصلی یا پنل مدیریت شوید.</p>
-      <a class="btn" href="/">ورود به سایت تیکاما</a>
-    <?php endif; ?>
+    <!-- STAGE 5: INITIAL SETTINGS -->
+    <div id="pane-5" class="pane">
+      <h2>مرحله پنجم: تنظیمات اولیه سامانه و نوشتن فایل .env</h2>
+      <p class="desc">آدرس اصلی سایت، منطقه زمانی، زبان فارسی، تقویم شمسی و واحد پول تومان پیکربندی می‌شوند.</p>
+      <div class="grid2">
+        <div><label>آدرس اصلی سایت (URL)</label><input id="cfgUrl" type="url" class="ltr" value="<?= h((string)($state['settings']['site_url'] ?? $defaultSiteUrl)) ?>"></div>
+        <div><label>عنوان سایت / برند</label><input id="cfgName" type="text" value="<?= h((string)($state['settings']['site_name'] ?? 'TIKAMA | تیکاما')) ?>"></div>
+      </div>
+      <div class="grid2">
+        <div>
+          <label>منطقه زمانی</label>
+          <select id="cfgTz" class="ltr">
+            <option value="Asia/Tehran" selected>Asia/Tehran (تهران +۰۳:۳۰)</option>
+          </select>
+        </div>
+        <div>
+          <label>زبان سیستم</label>
+          <select id="cfgLang">
+            <option value="fa" selected>فارسی (راست‌به‌چپ - RTL)</option>
+          </select>
+        </div>
+      </div>
+      <div class="grid2">
+        <div>
+          <label>تقویم رسمی</label>
+          <select id="cfgCal">
+            <option value="jalali" selected>شمسی (جلالی)</option>
+          </select>
+        </div>
+        <div>
+          <label>واحد پول</label>
+          <select id="cfgCur">
+            <option value="IRT" selected>تومان (IRT)</option>
+          </select>
+        </div>
+      </div>
+      <div><label>شماره تماس پشتیبانی (اختیاری)</label><input id="cfgPhone" type="text" class="ltr" value="<?= h((string)($state['settings']['contact_phone'] ?? '')) ?>" placeholder="021-..."></div>
+      <div class="actions">
+        <button id="btnSaveSettings" class="btn" type="button">ذخیره تنظیمات و بررسی نهایی</button>
+      </div>
+    </div>
+
+    <!-- STAGE 6: FINISH & HEALTH CHECK -->
+    <div id="pane-6" class="pane">
+      <h2>مرحله ششم: بررسی نهایی سلامت، قفل‌گذاری امنیتی و پایان نصب</h2>
+      <p class="desc">در این مرحله اتصال دیتابیس، جداول، حساب مدیر اصلی و فایل‌های سایت بررسی شده و مسیر نصب قفل می‌شود.</p>
+      <div class="status-list" id="healthBox">
+        <div class="row"><span>وضعیت بررسی نهایی</span><strong class="warn-txt" id="healthInitTxt">آماده تأیید نهایی و قفل‌گذاری</strong></div>
+      </div>
+      <div class="actions" id="stage6Actions">
+        <button id="btnFinalize" class="btn btn-ok" type="button">تکمیل نهایی نصب و قفل‌گذاری امنیتی</button>
+      </div>
+    </div>
   </div>
+</div>
+
+<script>
+(function(){
+  var stateToken = <?= json_encode($stateId) ?>;
+  var currentStep = <?= (int)$initialStep ?>;
+  var maxCompleted = <?= (int)$state['max_completed_step'] ?>;
+  var inFlight = false;
+
+  var errEl = document.getElementById('alertErr');
+  var warnEl = document.getElementById('alertWarn');
+  var okEl = document.getElementById('alertOk');
+
+  function clearAlerts(){
+    errEl.classList.remove('show');
+    warnEl.classList.remove('show');
+    okEl.classList.remove('show');
+  }
+  function showErr(msg){
+    clearAlerts();
+    errEl.textContent = msg;
+    errEl.classList.add('show');
+  }
+  function showWarn(msg){
+    warnEl.textContent = msg;
+    warnEl.classList.add('show');
+  }
+  function showOk(msg){
+    clearAlerts();
+    okEl.textContent = msg;
+    okEl.classList.add('show');
+  }
+
+  window.goStep = function(step){
+    currentStep = Math.max(1, Math.min(6, step));
+    for (var i = 1; i <= 6; i++) {
+      var p = document.getElementById('pane-' + i);
+      if (p) p.classList.toggle('active', i === currentStep);
+      var nav = document.querySelector('.step-item[data-step="' + i + '"]');
+      if (nav) {
+        nav.classList.remove('active', 'done');
+        if (i === currentStep) nav.classList.add('active');
+        else if (i <= maxCompleted) nav.classList.add('done');
+      }
+    }
+    var fill = document.getElementById('progressFill');
+    if (fill) fill.style.width = Math.round((currentStep / 6) * 100) + '%';
+  };
+
+  async function postAction(payload, btn, timeoutMs){
+    if (inFlight) return null;
+    inFlight = true;
+    var origHtml = btn ? btn.innerHTML : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> در حال اجرا...';
+    }
+    var ctrl = new AbortController();
+    var timer = setTimeout(function(){ ctrl.abort(); }, timeoutMs || 25000);
+
+    try {
+      var res = await fetch('?ajax=1&token=' + encodeURIComponent(stateToken), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
+        body: JSON.stringify(Object.assign({}, payload, {state_token: stateToken})),
+        signal: ctrl.signal
+      });
+      var raw = await res.text();
+      var data;
+      try {
+        data = JSON.parse(raw);
+      } catch (e) {
+        throw new Error('پاسخ نامعتبر از سرور دریافت شد (HTTP ' + res.status + '). فایل storage/installer.log را بررسی کنید.');
+      }
+      if (!res.ok || !data.ok) {
+        var err = new Error(data.error || ('خطای سرور (HTTP ' + res.status + ')'));
+        err.data = data;
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        throw new Error('زمان پاسخگویی سرور به پایان رسید (Timeout). اتصال سرور یا دیتابیس را بررسی و دوباره تلاش کنید.');
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      inFlight = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = origHtml;
+      }
+    }
+  }
+
+  document.getElementById('btnRecheckServer').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var data = await postAction({action: 'check_server'}, this, 15000);
+      if (!data) return;
+      var html = '';
+      data.reqs.items.forEach(function(r){
+        var cls = r.ok ? 'ok' : (r.required ? 'bad' : 'warn-txt');
+        html += '<div class="row"><span>' + r.label + '</span><strong class="' + cls + '">' + r.value + '</strong></div>';
+      });
+      document.getElementById('serverChecksList').innerHTML = html;
+      document.getElementById('btnStep1Next').disabled = !data.reqs.canProceed;
+      if (data.reqs.canProceed) showOk('تمام پیش‌نیازهای الزامی سرور برقرار هستند.');
+      else showErr('برخی پیش‌نیازهای الزامی سرور برقرار نیستند. موارد قرمز را در cPanel فعال کنید.');
+    } catch (e) {
+      showErr(e.message);
+    }
+  });
+
+  document.getElementById('btnStep1Next').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var data = await postAction({action: 'check_server'}, this, 15000);
+      if (!data) return;
+      if (!data.reqs.canProceed) {
+        showErr('پیش‌نیازهای الزامی سرور هنوز برقرار نیستند.');
+        return;
+      }
+      maxCompleted = Math.max(maxCompleted, 1);
+      goStep(2);
+    } catch (e) {
+      showErr(e.message);
+    }
+  });
+
+  function readDbInputs(){
+    return {
+      db_host: document.getElementById('dbHost').value.trim(),
+      db_port: document.getElementById('dbPort').value.trim(),
+      db_name: document.getElementById('dbName').value.trim(),
+      db_user: document.getElementById('dbUser').value.trim(),
+      db_pass: document.getElementById('dbPass').value,
+      confirm_non_empty: document.getElementById('confirmNonEmpty').checked
+    };
+  }
+
+  document.getElementById('btnTestDb').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var data = await postAction(Object.assign({action: 'test_db'}, readDbInputs()), this, 20000);
+      if (!data) return;
+      if (data.existing_tables_count > 0) {
+        document.getElementById('nonEmptyBox').classList.add('show');
+        showWarn(data.message);
+      } else {
+        document.getElementById('nonEmptyBox').classList.remove('show');
+        showOk(data.message);
+      }
+    } catch (e) {
+      showErr(e.message);
+    }
+  });
+
+  document.getElementById('btnSaveDb').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var data = await postAction(Object.assign({action: 'save_db'}, readDbInputs()), this, 20000);
+      if (!data) return;
+      maxCompleted = Math.max(maxCompleted, 2);
+      goStep(3);
+      showOk('اتصال به دیتابیس (' + data.db_version + ') با موفقیت ذخیره شد.');
+    } catch (e) {
+      if (e.data && e.data.needs_confirm) {
+        document.getElementById('nonEmptyBox').classList.add('show');
+        showWarn(e.message);
+      } else {
+        showErr(e.message);
+      }
+    }
+  });
+
+  document.getElementById('btnRunMigrations').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var data = await postAction({action: 'run_migrations'}, this, 60000);
+      if (!data) return;
+      document.getElementById('migrationSummary').innerHTML =
+        '<div class="row"><span>تعداد جداول تأییدشده</span><strong class="ok">' + data.tables_count + ' جدول</strong></div>' +
+        '<div class="row"><span>تعداد Indexها</span><strong class="ok">' + data.index_count + ' ایندکس</strong></div>' +
+        '<div class="row"><span>دستورات اجراشده (Idempotent)</span><strong class="ok">' + data.executed_statements + ' دستور</strong></div>';
+      maxCompleted = Math.max(maxCompleted, 3);
+      goStep(4);
+      showOk('تمام جداول، روابط و ایندکس‌ها با موفقیت ایجاد و تأیید شدند.');
+    } catch (e) {
+      showErr(e.message);
+    }
+  });
+
+  document.getElementById('btnCreateAdmin').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var payload = {
+        action: 'create_admin',
+        full_name: document.getElementById('admName').value.trim(),
+        username: document.getElementById('admUser').value.trim(),
+        mobile: document.getElementById('admMobile').value.trim(),
+        email: document.getElementById('admEmail').value.trim(),
+        password: document.getElementById('admPass').value,
+        password_confirm: document.getElementById('admPass2').value
+      };
+      var data = await postAction(payload, this, 25000);
+      if (!data) return;
+      maxCompleted = Math.max(maxCompleted, 4);
+      goStep(5);
+      showOk('حساب مدیر اصلی (' + data.admin_username + ') با موفقیت ثبت شد.');
+    } catch (e) {
+      showErr(e.message);
+    }
+  });
+
+  document.getElementById('btnSaveSettings').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var payload = {
+        action: 'save_settings',
+        site_url: document.getElementById('cfgUrl').value.trim(),
+        site_name: document.getElementById('cfgName').value.trim(),
+        timezone: document.getElementById('cfgTz').value,
+        language: document.getElementById('cfgLang').value,
+        calendar: document.getElementById('cfgCal').value,
+        currency: document.getElementById('cfgCur').value,
+        contact_phone: document.getElementById('cfgPhone').value.trim()
+      };
+      var data = await postAction(payload, this, 25000);
+      if (!data) return;
+      maxCompleted = Math.max(maxCompleted, 5);
+      goStep(6);
+      showOk('تنظیمات اولیه و فایل پیکربندی .env با موفقیت ذخیره شدند.');
+    } catch (e) {
+      showErr(e.message);
+    }
+  });
+
+  document.getElementById('btnFinalize').addEventListener('click', async function(){
+    clearAlerts();
+    try {
+      var data = await postAction({action: 'finalize'}, this, 25000);
+      if (!data) return;
+      var h = data.health;
+      document.getElementById('healthBox').innerHTML =
+        '<div class="row"><span>نسخه پایگاه داده</span><strong class="ok">' + h.db_version + '</strong></div>' +
+        '<div class="row"><span>جداول دیتابیس</span><strong class="ok">' + h.tables_count + ' جدول فعال</strong></div>' +
+        '<div class="row"><span>حساب مدیر اصلی</span><strong class="ok">' + h.admin_username + '</strong></div>' +
+        '<div class="row"><span>وضعیت فرانت‌اند</span><strong class="ok">' + (h.frontend_ready ? 'آماده' : 'ناقص') + '</strong></div>' +
+        '<div class="row"><span>وضعیت هسته PHP API</span><strong class="ok">' + (h.api_ready ? 'آماده' : 'ناقص') + '</strong></div>' +
+        '<div class="row"><span>قفل امنیتی نصب</span><strong class="ok">storage/installed.lock فعال شد</strong></div>';
+      document.getElementById('stage6Actions').innerHTML =
+        '<a class="btn" href="/login">ورود به پنل مدیریت</a>' +
+        '<a class="btn btn-sec" href="/">مشاهده صفحه اصلی سایت</a>';
+      maxCompleted = 6;
+      goStep(6);
+      showOk('نصب تیکاما با موفقیت کامل شد و دسترسی عمومی به نصاب به صورت امن قفل گردید.');
+    } catch (e) {
+      showErr(e.message);
+    }
+  });
+
+  document.querySelectorAll('.step-item').forEach(function(el){
+    el.addEventListener('click', function(){
+      var s = parseInt(el.getAttribute('data-step') || '1', 10);
+      if (s <= maxCompleted && maxCompleted < 6) goStep(s);
+    });
+  });
+
+  goStep(currentStep);
+})();
+</script>
 </body>
 </html>
 `;
@@ -1511,19 +2278,25 @@ function tikama_bridge_sms_send(WP_REST_Request $req): WP_REST_Response {
 const CPANEL_HTACCESS = `# ==============================================================================
 # TIKAMA | تیکاما — cPanel Apache Security & Routing Configuration
 # Compatible with PHP 8.2+ (ea-php82, PHP-FPM, mod_proxy_fcgi, LiteSpeed, Apache 2.4+)
+# Zero +FollowSymLinks and zero hardcoded RewriteBase for maximum cPanel safety
 # ==============================================================================
 
-Options -Indexes +FollowSymLinks
+Options -Indexes
 DirectoryIndex index.php public/index.html index.html
 
 # Block direct access to sensitive config, logs, SQL, and internal storage
 <FilesMatch "^(\\.env|\\.env\\..*|composer\\.(json|lock)|installed\\.lock|.*\\.sql|.*\\.sqlite|.*\\.log)$">
-    Require all denied
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
 </FilesMatch>
 
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteBase /
 
     # Security: block internal backend source directories from direct web access
     RewriteRule ^(storage|database|src|cron|wordpress-bridge)/ - [F,L]
@@ -1535,9 +2308,8 @@ DirectoryIndex index.php public/index.html index.html
     RewriteRule ^install(/.*)?$ - [L,NC]
     RewriteRule ^public/install(/.*)?$ - [L,NC]
 
-    # Explicit condition bypass so installer never hits SPA fallback
-    RewriteCond %{REQUEST_URI} ^/install [NC,OR]
-    RewriteCond %{REQUEST_URI} ^/public/install [NC]
+    RewriteCond %{REQUEST_URI} ^/install(/|$) [NC,OR]
+    RewriteCond %{REQUEST_URI} ^/public/install(/|$) [NC]
     RewriteRule ^ - [L]
 
     # --------------------------------------------------------------------------
@@ -1560,9 +2332,9 @@ DirectoryIndex index.php public/index.html index.html
     RewriteRule ^ - [L]
 
     # --------------------------------------------------------------------------
-    # 5. ROOT HOMEPAGE (Handled by root index.php or public/index.html)
+    # 5. ROOT HOMEPAGE — Handled by root index.php (auto-guides to /install if fresh)
     # --------------------------------------------------------------------------
-    RewriteRule ^$ public/index.html [L]
+    RewriteRule ^$ index.php [L]
 
     # --------------------------------------------------------------------------
     # 6. SPA FRONTEND FALLBACK
@@ -1584,12 +2356,28 @@ const INSTALL_HTACCESS = `# TIKAMA Installer Directory Configuration
     RewriteEngine Off
 </IfModule>
 
-Options -Indexes +FollowSymLinks
+Options -Indexes
 DirectoryIndex index.php
 
 <FilesMatch "^index\\.php$">
-    Require all granted
+    <IfModule mod_authz_core.c>
+        Require all granted
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Allow from all
+    </IfModule>
 </FilesMatch>
+`;
+
+const STORAGE_HTACCESS = `# TIKAMA Storage Security — Deny all public web access to logs, lock & state files
+<IfModule mod_authz_core.c>
+    Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+</IfModule>
 `;
 
 const ROOT_INDEX_PHP = `<?php
@@ -1649,12 +2437,12 @@ echo 'فایل هسته نصاب در مسیر اصلی سرور یافت نشد
 const PUBLIC_INSTALL_HTACCESS = `<IfModule mod_rewrite.c>
     RewriteEngine Off
 </IfModule>
-Options -Indexes +FollowSymLinks
+Options -Indexes
 DirectoryIndex index.php
 `;
 
 const PUBLIC_HTACCESS = `# TIKAMA Public Directory Fallback
-Options -Indexes +FollowSymLinks
+Options -Indexes
 DirectoryIndex index.html index.php
 
 <IfModule mod_rewrite.c>
@@ -1666,8 +2454,8 @@ DirectoryIndex index.html index.php
     RewriteCond %{REQUEST_FILENAME} -d
     RewriteRule ^ - [L]
 
-    RewriteCond %{REQUEST_URI} !^/install [NC]
-    RewriteCond %{REQUEST_URI} !^/api [NC]
+    RewriteCond %{REQUEST_URI} !^/install(/|$) [NC]
+    RewriteCond %{REQUEST_URI} !^/api(/|$) [NC]
     RewriteRule ^ index.html [L]
 </IfModule>
 `;
@@ -1714,17 +2502,19 @@ const README_INSTALLATION_TXT = `===============================================
    - توجه: فایل‌های مخفی .htaccess و install/.htaccess باید در محل خود مستقر باشند.
      (در File Manager گزینه Show Hidden Files را از Settings فعال کنید).
 
-۳. اجرای ویزارد ۵ مرحله‌ای نصب در مرورگر:
+۳. اجرای ویزارد ۶ مرحله‌ای نصب در مرورگر:
    - آدرس https://yourdomain.com/install/index.php را در مرورگر باز کنید.
-   - مرحله ۱ (بررسی سرور): تمام پیش‌نیازهای PHP و دسترسی پوشه‌ها به‌صورت خودکار کنترل می‌شوند.
+   - مرحله ۱ (بررسی سرور): تمام پیش‌نیازهای PHP، افزونه‌ها و دسترسی پوشه‌ها به‌صورت خودکار کنترل می‌شوند.
    - مرحله ۲ (اتصال دیتابیس): نام هاست (معمولاً localhost)، پورت (3306)، نام دیتابیس،
-     نام کاربری و رمز عبور را وارد کنید. در صورت وجود جداول قبلی، سیستم هشدار می‌دهد
-     تا بدون حذف داده‌های موجود و فقط با تأیید شما ادامه دهد.
-   - مرحله ۳ (نصب جداول و داده‌های پایه): اجرای خودکار ساختار کامل دیتابیس شامل
+     نام کاربری و رمز عبور را وارد کنید و با دکمه «تست اتصال دیتابیس» اتصال را آزمایش نمایید.
+     در صورت وجود جداول قبلی، سیستم هشدار می‌دهد تا بدون حذف داده‌های موجود و فقط با تأیید شما ادامه دهد.
+   - مرحله ۳ (ساخت دیتابیس و Migrationها): اجرای ایمن و غیرمخرب ساختار کامل دیتابیس شامل
      سفارش‌ها، بلیت‌های ۸ رقمی، بانک مخاطبان و کمپین‌های پیامکی.
-   - مرحله ۴ (ساخت مدیر اصلی): تعریف نام کاربری، شماره موبایل معتبر، ایمیل و رمز عبور قوی
-     برای حساب Super Admin و ذخیره تنظیمات برند در فایل ایمن .env.
-   - مرحله ۵ (بررسی سلامت و قفل نصب): سامانه اتصال دیتابیس، وجود جداول و مدیر اصلی
+   - مرحله ۴ (ایجاد مدیر اصلی): تعریف نام کاربری، شماره موبایل معتبر ایران، ایمیل و رمز عبور قوی
+     برای حساب Super Admin.
+   - مرحله ۵ (تنظیمات اولیه): پیکربندی آدرس اصلی سایت، منطقه زمانی، زبان فارسی، تقویم شمسی،
+     واحد پول تومان و ساخت فایل پیکربندی ایمن .env (با دسترسی 0600).
+   - مرحله ۶ (بررسی نهایی سلامت و قفل نصب): سامانه اتصال دیتابیس، وجود جداول، مدیر اصلی و فایل‌های سایت
      را بررسی کرده و با ساخت فایل storage/installed.lock دسترسی مجدد به پوشه install را
      برای امنیت کامل مسدود می‌کند.
 
@@ -1732,8 +2522,9 @@ const README_INSTALLATION_TXT = `===============================================
    - در cPanel بخش Cron Jobs، دستور زیر را روی هر ۵ دقیقه یک‌بار تنظیم کنید:
      /usr/local/bin/php /home/YOUR_USER/public_html/cron/sync_archive_states.php >/dev/null 2>&1
 
-نکات امنیتی پس از نصب:
+نکات امنیتی و عیب‌یابی پس از نصب:
 - دسترسی فایل .env به‌صورت خودکار روی 0600 تنظیم و از طریق .htaccess مسدود شده است.
+- پوشه storage با فایل storage/.htaccess از دسترسی مستقیم وب محافظت می‌شود و گزارش خطاهای نصب (بدون ثبت رمز عبور) در storage/installer.log ذخیره می‌گردد.
 - اگر نیاز به راه‌اندازی مجدد پیدا کردید، فایل storage/installed.lock را از File Manager
   تغییر نام دهید تا ویزارد موقتاً در دسترس قرار گیرد.
 `;
@@ -1775,17 +2566,20 @@ const INSTALLATION_REPORT_TXT = `===============================================
 
 این پکیج شامل خروجی Buildشده فرانت‌اند، هسته مستقل PHP 8.2 REST API،
 آداپتورهای رسمی درگاه پرداخت و پنل پیامکی، اسکیمای کامل MariaDB/MySQL و
-ویزارد ۵ مرحله‌ای نصب خودکار است.
+ویزارد ۶ مرحله‌ای نصب خودکار است.
 
 ساختار فایل‌های داخل پکیج:
 - install/index.php و install/.htaccess
-    ویزارد ۵ مرحله‌ای با RewriteEngine Off اختصاصی، تضمین‌کننده اجرای مستقیم
-    بدون Rewrite ناخواسته به صفحه اصلی در تمام وب‌سرورهای cPanel/Apache/PHP-FPM.
+    ویزارد ۶ مرحله‌ای با RewriteEngine Off اختصاصی و بدون وابستگی به PHP /tmp Session
+    (ذخیره وضعیت در storage/install_state_*.json)، کنترلر خطای سراسری JSON،
+    Timeoutهای صریح PDO/AJAX و جلوگیری از تداخل با صفحه اصلی سایت.
 - index.php
     مسیریاب ریشه هاست: در صورت تازه بودن نصب (عدم وجود قفل یا .env) بلافاصله
     مرورگر را به /install/index.php هدایت می‌کند و پس از نصب، SPA را به شکل مستقیم لود می‌کند.
 - public/install/index.php و public/install/.htaccess
     پل ارتباطی اختصاصی برای هاست‌هایی که DocumentRoot آن‌ها به جای public_html روی پوشه public تنظیم شده است.
+- storage/.htaccess
+    مسدودسازی کامل دسترسی وب به فایل‌های قفل (installed.lock)، وضعیت موقت نصب و لاگ‌ها (installer.log).
 - public/index.html و public/assets/*
     فرانت‌اند کامپایل‌شده React + Vite (شامل پنل Super Admin، بانک مخاطبان،
     ارسال پیامک انبوه، صدور و گیت اسکن بلیت ۸ رقمی).
@@ -1794,8 +2588,8 @@ const INSTALLATION_REPORT_TXT = `===============================================
     متصل به موتور صدور PDF چندصفحه‌ای، حروف‌چینی فارسی Vazirmatn، پشتیبانی پذیرش آزاد («—»)
     و کدهای QR اختصاصی اسکن‌شونده.
 - api/index.php و api/connect_router.php
-    موتور REST API مبتنی بر PHP 8.2 و PDO شامل احراز هویت RBAC، مدیریت مخاطبان،
-    خروجی اکسل OOXML (.xlsx)، ارسال پیامک و تأیید بازگشت درگاه‌های بانکی.
+    موتور REST API مبتنی بر PHP 8.2 و PDO شامل مسیرهای عمومی ویترین و برند،
+    احراز هویت RBAC، مدیریت مخاطبان، خروجی اکسل OOXML (.xlsx)، ارسال پیامک و بازگشت درگاه‌های بانکی.
 - src/Connect/Payment/* و src/Connect/Sms/*
     آداپتورهای مستقیم زرین‌پال، پی‌پینگ، سامان/سپ، پی‌استار، کاوه‌نگار، پینو،
     IPPanel/فراز، SMS.ir، ملی‌پیامک و فراپیامک.
@@ -1804,16 +2598,14 @@ const INSTALLATION_REPORT_TXT = `===============================================
     contact_event_links، sms_campaigns، sms_campaign_recipients،
     ticket_number_registry و ticket_checkins بدون داده‌های دمو.
 - .htaccess
-    محافظت از .env، storage/، database/، فایل‌های SQL و تفکیک قطعی و ایزوله
-    مسیر /install/*، /api/*، /assets/* و مسیریابی سایر صفحات به SPA.
+    سازگار با سرورهای سخت‌گیرانه cPanel/WHM (بدون +FollowSymLinks و RewriteBase)،
+    محافظت از .env و پوشه‌های داخلی و جداسازی مسیر /install/*.
 - README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt
 
-محدوده تست و صحت‌سنجی:
-- عدم تداخل مسیر /install/index.php با صفحه اصلی سایت و جلوگیری از بازنویسی به public/index.html تضمین شد.
-- صدور بلیت‌های آزمایشی تک‌صفحه‌ای با صندلی، پذیرش آزاد با علامت «—» در ردیف و صندلی،
-  و سفارش‌های چندبلیتی در یک فایل PDF یکپارچه با قالب جدید دارای نشان T با موفقیت تست و تأیید شد.
-- بیلد فرانت‌اند (Vite) و بررسی نوع TypeScript و ساختار پکیج ZIP به‌طور کامل
-  تست و تأیید شده‌اند.
+محدوده بررسی فنی و شبیه‌سازی:
+- عدم تداخل مسیر /install/index.php با صفحه اصلی سایت و جلوگیری از حلقه بارگذاری مجدد SPA بررسی و رفع شد.
+- استخراج پکیج ZIP، سلامت ساختار فایل‌های PHP، نبود حروف escape خراب و سازگاری قوانین SQL بررسی شد.
+- اجرای نهایی روی هاست هدف cPanel دارای PHP 8.2، Apache و MariaDB مستلزم تست در محیط واقعی هاست است.
 `;
 
 const DOC_CPANEL = `# راهنمای نصب TIKAMA | تیکاما روی هاست اشتراکی cPanel
@@ -1826,9 +2618,9 @@ const DOC_CPANEL = `# راهنمای نصب TIKAMA | تیکاما روی هاس�
 ## مراحل نصب
 1. فایل \`TIKAMA-INSTALLER.zip\` را در \`public_html\` آپلود و Extract کنید.
 2. از بخش MySQL Databases در cPanel یک دیتابیس و کاربر با دسترسی ALL PRIVILEGES بسازید.
-3. آدرس \`https://yourdomain.com/install/index.php\` یا حتی \`https://yourdomain.com/\` را در مرورگر باز کنید. ویزارد ۵ مرحله‌ای نصب خودکار تیکاما فوراً اجرا می‌شود.
-4. اطلاعات دیتابیس را وارد، جداول را نصب و مدیر اصلی (Super Admin) را ایجاد کنید.
-5. پس از بررسی سلامت نهایی در مرحله ۵، فایل \`storage/installed.lock\` ساخته شده و نصب مجدد به صورت خودکار قفل می‌شود.
+3. آدرس \`https://yourdomain.com/install/index.php\` یا \`https://yourdomain.com/\` را در مرورگر باز کنید. ویزارد ۶ مرحله‌ای نصب خودکار تیکاما فوراً اجرا می‌شود.
+4. اطلاعات دیتابیس را تست و ذخیره کنید، جداول را بسازید، حساب مدیر اصلی (Super Admin) را ایجاد و تنظیمات اولیه (.env) را ثبت کنید.
+5. پس از بررسی سلامت نهایی در مرحله ۶، فایل \`storage/installed.lock\` ساخته شده و نصب مجدد به صورت خودکار قفل می‌شود.
 6. از بخش Cron Jobs در cPanel فایل \`cron/sync_archive_states.php\` را روی اجرای هر ۵ دقیقه تنظیم نمایید.
 `;
 
@@ -1957,6 +2749,7 @@ export async function buildCpanelInstallerZip(): Promise<{ path: string; size: n
   const entries: ZipEntry[] = [
     { name: 'install/index.php', data: Buffer.from(PHP_INSTALLER_INDEX, 'utf8') },
     { name: 'install/.htaccess', data: Buffer.from(INSTALL_HTACCESS, 'utf8') },
+    { name: 'storage/.htaccess', data: Buffer.from(STORAGE_HTACCESS, 'utf8') },
     { name: 'index.php', data: Buffer.from(ROOT_INDEX_PHP, 'utf8') },
     { name: 'public/install/index.php', data: Buffer.from(PUBLIC_INSTALL_INDEX_PHP, 'utf8') },
     { name: 'public/install/.htaccess', data: Buffer.from(PUBLIC_INSTALL_HTACCESS, 'utf8') },

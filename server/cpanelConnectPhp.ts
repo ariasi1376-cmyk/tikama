@@ -1317,6 +1317,300 @@ $rawBody = file_get_contents('php://input');
 $body = (is_string($rawBody) && $rawBody !== '') ? (json_decode($rawBody, true) ?: []) : [];
 $user = ($appKey !== '') ? tikama_auth_user($pdo, $appKey) : null;
 
+function tikama_sys_cfg(PDO $pdo): array
+{
+    $out = [];
+    try {
+        $rows = $pdo->query('SELECT config_key, config_value FROM system_config')->fetchAll();
+        foreach ($rows as $r) {
+            $out[(string)$r['config_key']] = (string)$r['config_value'];
+        }
+    } catch (Throwable) {
+    }
+    return $out;
+}
+
+if ($uriPath === '/api/system/status' && $method === 'GET') {
+    $adminCount = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE role = 'super_admin' AND is_active = 1")->fetchColumn();
+    $cfg = tikama_sys_cfg($pdo);
+    $locked = (($cfg['installation_locked'] ?? '') === '1') || is_file($rootDir . '/storage/installed.lock');
+    tikama_json_response(200, [
+        'version' => $cfg['app_version'] ?? '4.0.0',
+        'needsSuperAdminSetup' => $adminCount === 0,
+        'installationLocked' => $locked && $adminCount > 0,
+        'hasEnvAdminOverride' => false,
+        'todayJalali' => date('Y/m/d'),
+    ]);
+}
+
+if ($uriPath === '/api/brand' && $method === 'GET') {
+    $brand = $pdo->query('SELECT * FROM brand_settings WHERE id = 1 LIMIT 1')->fetch() ?: new stdClass();
+    $menus = $pdo->query('SELECT * FROM header_menus WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')->fetchAll();
+    $sections = $pdo->query('SELECT * FROM homepage_sections ORDER BY sort_order ASC, id ASC')->fetchAll();
+    tikama_json_response(200, ['brand' => $brand, 'menus' => $menus, 'sections' => $sections]);
+}
+
+if ($uriPath === '/api/settings/public' && $method === 'GET') {
+    $cfg = tikama_sys_cfg($pdo);
+    tikama_json_response(200, [
+        'serverNowIso' => gmdate('c'),
+        'seatColors' => [
+            'available' => $cfg['seat_color_available'] ?? '#10B981',
+            'sold' => $cfg['seat_color_sold'] ?? '#EF4444',
+            'guest' => $cfg['seat_color_guest'] ?? '#8B5CF6',
+            'permanent_locked' => '#09090B',
+        ],
+        'cutoffMinutes' => (int)($cfg['cutoff_minutes'] ?? 20),
+        'prePaymentWarningText' => $cfg['pre_payment_warning_text'] ?? "بعد از پرداخت امکان کنسلی و جابجایی نیست.\\n\\n● قبل از پرداخت VPN را خاموش کنید.",
+        'bestsellersConfig' => [
+            'enabled' => ($cfg['bestsellers_enabled'] ?? '1') !== '0',
+            'title' => $cfg['bestsellers_title'] ?? 'بیشترین استقبال',
+            'limit' => min(10, max(1, (int)($cfg['bestsellers_limit'] ?? 10))),
+            'mode' => (($cfg['bestsellers_mode'] ?? 'events') === 'sessions') ? 'sessions' : 'events',
+            'showImage' => ($cfg['bestsellers_show_image'] ?? '1') !== '0',
+            'showCount' => ($cfg['bestsellers_show_count'] ?? '1') !== '0',
+        ],
+        'showcaseTabs' => [
+            'all' => ($cfg['showcase_tab_all'] ?? '1') !== '0',
+            'featured' => ($cfg['showcase_tab_featured'] ?? '1') !== '0',
+            'popular' => ($cfg['showcase_tab_popular'] ?? '1') !== '0',
+            'special' => ($cfg['showcase_tab_special'] ?? '1') !== '0',
+        ],
+    ]);
+}
+
+if ($uriPath === '/api/banners/active' && $method === 'GET') {
+    $all = $pdo->query('SELECT * FROM hero_banners WHERE is_active = 1 ORDER BY sort_order ASC, id DESC')->fetchAll();
+    $now = time();
+    $active = [];
+    foreach ($all as $b) {
+        if (!empty($b['starts_at']) && strtotime((string)$b['starts_at']) > $now) continue;
+        if (!empty($b['ends_at']) && strtotime((string)$b['ends_at']) < $now) continue;
+        $b['desktop_image'] = (string)($b['desktop_image'] ?? $b['desktop_image_url'] ?? '');
+        $b['mobile_image'] = (string)($b['mobile_image'] ?? $b['mobile_image_url'] ?? '');
+        $b['link_url'] = (string)($b['link_url'] ?? $b['target_url'] ?? '');
+        $b['cta_label'] = (string)($b['cta_text'] ?? $b['button_text'] ?? 'مشاهده جزئیات');
+        $active[] = $b;
+    }
+    tikama_json_response(200, ['banners' => $active, 'serverNowIso' => gmdate('c')]);
+}
+
+if ($uriPath === '/api/homepage-intro' && $method === 'GET') {
+    $intro = $pdo->query('SELECT * FROM homepage_intro_settings WHERE id = 1 LIMIT 1')->fetch() ?: null;
+    tikama_json_response(200, ['intro' => $intro]);
+}
+
+if (($uriPath === '/api/bestsellers' || $uriPath === '/api/events/bestsellers') && $method === 'GET') {
+    $cfg = tikama_sys_cfg($pdo);
+    $enabled = ($cfg['bestsellers_enabled'] ?? '1') !== '0';
+    $limit = min(10, max(1, (int)($cfg['bestsellers_limit'] ?? 10)));
+    $mode = (($cfg['bestsellers_mode'] ?? 'events') === 'sessions') ? 'sessions' : 'events';
+    if (!$enabled) {
+        tikama_json_response(200, ['enabled' => false, 'mode' => $mode, 'items' => []]);
+    }
+    if ($mode === 'sessions') {
+        $stmt = $pdo->prepare(
+            "SELECT s.id AS session_id, s.title AS session_title, s.session_date, s.jalali_date, s.start_time,
+                    e.id AS event_id, e.title AS event_title, e.slug AS event_slug,
+                    COALESCE(NULLIF(e.poster_image, ''), e.cover_image) AS cover_image, e.city, e.venue_name,
+                    COUNT(t.id) AS online_tickets_sold
+             FROM tickets t
+             JOIN orders o ON o.id = t.order_id
+             JOIN event_sessions s ON s.id = t.session_id
+             JOIN events e ON e.id = t.event_id
+             JOIN categories c ON c.id = e.category_id
+             WHERE t.deleted_at IS NULL AND t.status IN ('valid','used') AND t.is_guest = 0
+               AND o.channel = 'online' AND o.payment_method = 'online_gateway'
+               AND o.status IN ('paid','completed') AND o.is_guest = 0
+               AND e.exclude_from_bestsellers = 0 AND e.sale_status != 'draft'
+               AND COALESCE(e.is_archived, 0) = 0 AND c.is_active = 1
+             GROUP BY s.id
+             HAVING online_tickets_sold > 0
+             ORDER BY online_tickets_sold DESC
+             LIMIT ?"
+        );
+        $stmt->execute([$limit]);
+        $items = $stmt->fetchAll();
+    } else {
+        $stmt = $pdo->prepare(
+            "SELECT e.id AS event_id, e.title AS event_title, e.slug AS event_slug,
+                    COALESCE(NULLIF(e.poster_image, ''), e.cover_image) AS cover_image,
+                    e.city, e.venue_name, e.jalali_date_label, c.name AS category_name,
+                    COUNT(t.id) AS online_tickets_sold,
+                    (SELECT CONCAT(s.jalali_date, ' · ', s.start_time) FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date ASC LIMIT 1) AS next_session_label
+             FROM tickets t
+             JOIN orders o ON o.id = t.order_id
+             JOIN events e ON e.id = t.event_id
+             JOIN categories c ON c.id = e.category_id
+             WHERE t.deleted_at IS NULL AND t.status IN ('valid','used') AND t.is_guest = 0
+               AND o.channel = 'online' AND o.payment_method = 'online_gateway'
+               AND o.status IN ('paid','completed') AND o.is_guest = 0
+               AND e.exclude_from_bestsellers = 0 AND e.sale_status != 'draft'
+               AND COALESCE(e.is_archived, 0) = 0 AND c.is_active = 1
+             GROUP BY e.id
+             HAVING online_tickets_sold > 0
+             ORDER BY online_tickets_sold DESC
+             LIMIT ?"
+        );
+        $stmt->execute([$limit]);
+        $items = $stmt->fetchAll();
+    }
+    tikama_json_response(200, [
+        'enabled' => true,
+        'mode' => $mode,
+        'title' => $cfg['bestsellers_title'] ?? 'بیشترین استقبال',
+        'showImage' => ($cfg['bestsellers_show_image'] ?? '1') !== '0',
+        'showCount' => ($cfg['bestsellers_show_count'] ?? '1') !== '0',
+        'items' => $items,
+    ]);
+}
+
+if ($uriPath === '/api/catalog' && $method === 'GET') {
+    $cfg = tikama_sys_cfg($pdo);
+    $categories = $pdo->query('SELECT * FROM categories WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')->fetchAll();
+
+    $category = trim((string)($_GET['category'] ?? ''));
+    $city = trim((string)($_GET['city'] ?? ''));
+    $search = trim((string)($_GET['search'] ?? ''));
+    $status = trim((string)($_GET['status'] ?? ''));
+
+    $sql = "SELECT e.*, c.name AS category_name, c.slug AS category_slug,
+                   (SELECT COUNT(*) FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled' AND COALESCE(s.online_sale_status, 'active') != 'disabled') AS active_sessions_count,
+                   (SELECT COALESCE(SUM(GREATEST(0, CAST(s.capacity AS SIGNED) - CAST(s.sold_count AS SIGNED) - CAST(COALESCE(s.guest_count, 0) AS SIGNED))), 0) FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled' AND COALESCE(s.online_sale_status, 'active') NOT IN ('disabled','paused')) AS remaining_capacity,
+                   (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id AND COALESCE(s.access_status, 'public') = 'public' ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) AS last_session_jalali,
+                   (SELECT COUNT(*) FROM tickets t JOIN orders o ON o.id = t.order_id WHERE t.event_id = e.id AND t.deleted_at IS NULL AND t.status IN ('valid','used') AND o.channel = 'online' AND o.payment_method = 'online_gateway' AND o.status IN ('paid','completed') AND o.is_guest = 0) AS online_tickets_sold
+            FROM events e
+            JOIN categories c ON c.id = e.category_id
+            WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0 AND c.is_active = 1";
+    $params = [];
+    if ($category !== '' && $category !== 'all') {
+        $sql .= ' AND c.slug = ?';
+        $params[] = $category;
+    }
+    if ($city !== '' && $city !== 'all') {
+        $sql .= ' AND e.city = ?';
+        $params[] = $city;
+    }
+    if ($status !== '' && $status !== 'all') {
+        $sql .= ' AND e.sale_status = ?';
+        $params[] = $status;
+    }
+    if ($search !== '') {
+        $sql .= ' AND (e.title LIKE ? OR e.venue_name LIKE ? OR e.city LIKE ? OR c.name LIKE ? OR e.summary LIKE ?)';
+        $q = "%{$search}%";
+        array_push($params, $q, $q, $q, $q, $q);
+    }
+    $sql .= ' ORDER BY e.is_featured DESC, online_tickets_sold DESC, e.id DESC';
+    $evStmt = $pdo->prepare($sql);
+    $evStmt->execute($params);
+    $events = $evStmt->fetchAll();
+
+    $archivePreview = $pdo->query(
+        "SELECT e.*, c.name AS category_name, c.slug AS category_slug,
+                (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) AS last_session_jalali
+         FROM events e JOIN categories c ON c.id = e.category_id
+         WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 1
+         ORDER BY COALESCE(NULLIF(e.archived_at, ''), CAST(e.end_date AS CHAR), CAST(e.created_at AS CHAR)) DESC, e.id DESC
+         LIMIT 3"
+    )->fetchAll();
+    $archiveTotalCount = (int)$pdo->query("SELECT COUNT(*) FROM events WHERE sale_status != 'draft' AND COALESCE(is_archived, 0) = 1")->fetchColumn();
+    $cities = $pdo->query("SELECT e.city, COUNT(*) AS count FROM events e JOIN categories c ON c.id = e.category_id WHERE e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0 AND c.is_active = 1 GROUP BY e.city ORDER BY count DESC")->fetchAll();
+    $cmsPages = $pdo->query('SELECT slug, title, page_type, current_version FROM cms_pages WHERE is_published = 1')->fetchAll();
+
+    tikama_json_response(200, [
+        'categories' => $categories,
+        'events' => $events,
+        'archivePreview' => $archivePreview,
+        'archiveTotalCount' => $archiveTotalCount,
+        'cities' => $cities,
+        'organizers' => [],
+        'cmsPages' => $cmsPages,
+        'showcaseTabs' => [
+            'all' => ($cfg['showcase_tab_all'] ?? '1') !== '0',
+            'featured' => ($cfg['showcase_tab_featured'] ?? '1') !== '0',
+            'popular' => ($cfg['showcase_tab_popular'] ?? '1') !== '0',
+            'special' => ($cfg['showcase_tab_special'] ?? '1') !== '0',
+        ],
+    ]);
+}
+
+if (preg_match('#^/api/events/([^/]+)$#', $uriPath, $em) && $method === 'GET' && !in_array($em[1], ['search', 'archive', 'bestsellers'], true)) {
+    $param = rawurldecode($em[1]);
+    $isNum = ctype_digit($param);
+    $stmt = $pdo->prepare(
+        "SELECT e.*, c.name AS category_name, c.slug AS category_slug,
+                (SELECT s.jalali_date FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date DESC, s.start_time DESC LIMIT 1) AS last_session_jalali
+         FROM events e JOIN categories c ON c.id = e.category_id
+         WHERE " . ($isNum ? 'e.id = ?' : 'e.slug = ?') . ' LIMIT 1'
+    );
+    $stmt->execute([$isNum ? (int)$param : $param]);
+    $event = $stmt->fetch();
+    if (!$event) {
+        tikama_json_response(404, ['error' => 'رویداد مورد نظر یافت نشد.']);
+    }
+    $sStmt = $pdo->prepare(
+        "SELECT s.*, (SELECT COUNT(*) FROM hall_seats hs WHERE hs.session_id = s.id AND hs.status = 'available') AS available_seats
+         FROM event_sessions s
+         WHERE s.event_id = ? AND COALESCE(s.access_status, 'public') = 'public' AND s.status != 'cancelled'
+         ORDER BY s.session_date ASC, s.start_time ASC"
+    );
+    $sStmt->execute([(int)$event['id']]);
+    $sessions = $sStmt->fetchAll();
+
+    $rStmt = $pdo->prepare("SELECT r.*, COALESCE(u.full_name, r.author_name) AS author_name FROM event_reviews r LEFT JOIN users u ON u.id = r.user_id WHERE r.event_id = ? AND r.status = 'approved' ORDER BY r.created_at DESC");
+    $rStmt->execute([(int)$event['id']]);
+    $reviews = $rStmt->fetchAll();
+
+    $aStmt = $pdo->prepare('SELECT * FROM event_announcements WHERE event_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC');
+    $aStmt->execute([(int)$event['id']]);
+    $announcements = $aStmt->fetchAll();
+
+    $bStmt = $pdo->prepare('SELECT * FROM event_content_blocks WHERE event_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC');
+    $bStmt->execute([(int)$event['id']]);
+    $contentBlocks = $bStmt->fetchAll();
+
+    $simStmt = $pdo->prepare(
+        "SELECT e.id, e.title, e.slug, e.cover_image, e.poster_image, e.venue_name, e.city, e.sale_status, c.name AS category_name, c.slug AS category_slug
+         FROM events e JOIN categories c ON c.id = e.category_id
+         WHERE e.id != ? AND e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0
+         ORDER BY CASE WHEN e.category_id = ? THEN 0 ELSE 1 END, e.is_featured DESC, e.id DESC LIMIT 4"
+    );
+    $simStmt->execute([(int)$event['id'], (int)$event['category_id']]);
+    $similarEvents = $simStmt->fetchAll();
+
+    tikama_json_response(200, [
+        'event' => $event,
+        'sessions' => $sessions,
+        'reviews' => $reviews,
+        'announcements' => $announcements,
+        'contentBlocks' => $contentBlocks,
+        'similarEvents' => $similarEvents,
+        'hallMapLayout' => null,
+    ]);
+}
+
+if (preg_match('#^/api/cms/([^/]+)$#', $uriPath, $cm) && $method === 'GET') {
+    $slug = rawurldecode($cm[1]);
+    $stmt = $pdo->prepare('SELECT * FROM cms_pages WHERE slug = ? AND is_published = 1 LIMIT 1');
+    $stmt->execute([$slug]);
+    $page = $stmt->fetch();
+    if (!$page) {
+        tikama_json_response(404, ['error' => 'صفحه مورد نظر یافت نشد یا هنوز منتشر نشده است.']);
+    }
+    $faqItems = $slug === 'faq' ? $pdo->query('SELECT * FROM faq_items WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')->fetchAll() : [];
+    $page['faqItems'] = $faqItems;
+    tikama_json_response(200, ['page' => $page]);
+}
+
+if ($uriPath === '/api/newsletter' && $method === 'POST') {
+    $email = strtolower(trim((string)($body['email'] ?? '')));
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        tikama_json_response(400, ['error' => 'لطفاً یک آدرس ایمیل معتبر وارد کنید.']);
+    }
+    $pdo->prepare('INSERT IGNORE INTO newsletter_subscribers (email) VALUES (?)')->execute([$email]);
+    tikama_json_response(200, ['ok' => true, 'message' => 'عضویت شما در خبرنامه فرهنگی تیکاما با موفقیت ثبت شد.']);
+}
+
 if ($uriPath === '/api/auth/login' && $method === 'POST') {
     $ident = trim((string)($body['identifier'] ?? $body['username'] ?? $body['mobile'] ?? ''));
     $pass = (string)($body['password'] ?? '');
@@ -1327,17 +1621,30 @@ if ($uriPath === '/api/auth/login' && $method === 'POST') {
     $stmt = $pdo->prepare('SELECT * FROM users WHERE (username = ? OR email = ? OR mobile = ? OR (? != "" AND mobile = ?)) LIMIT 1');
     $stmt->execute([$ident, $ident, $ident, $normMob, $normMob]);
     $u = $stmt->fetch();
+    if ($u && $u['role'] === 'customer') {
+        tikama_json_response(403, ['error' => 'حساب‌های کاربری عادی امکان ورود از بخش «ورود نمایندگان» را ندارند.']);
+    }
     if (!$u || !(int)$u['is_active'] || !password_verify($pass, (string)$u['password_hash'])) {
         tikama_json_response(401, ['error' => 'نام کاربری یا رمز عبور نادرست است.']);
     }
+    $pdo->prepare('UPDATE users SET last_login_at = NOW() WHERE id = ?')->execute([(int)$u['id']]);
     $token = tikama_sign_token(['uid' => (int)$u['id'], 'role' => $u['role'], 'exp' => time() + 86400 * 7], $appKey ?: hash('sha256', __FILE__));
     unset($u['password_hash']);
-    tikama_json_response(200, ['token' => $token, 'user' => $u]);
+    $u['permissions'] = $u['role'] === 'super_admin' ? ['*'] : [];
+    $redirectTo = match ($u['role']) {
+        'super_admin' => '/superadmin',
+        'sales_rep' => '/salers',
+        default => '/scanner',
+    };
+    tikama_json_response(200, ['token' => $token, 'user' => $u, 'redirectTo' => $redirectTo]);
 }
 
 if ($uriPath === '/api/auth/me' && $method === 'GET') {
-    if (!$user) tikama_json_response(401, ['error' => 'نشست معتبر نیست.']);
     tikama_json_response(200, ['user' => $user]);
+}
+
+if ($uriPath === '/api/auth/logout' && $method === 'POST') {
+    tikama_json_response(200, ['ok' => true]);
 }
 
 if ($uriPath === '/api/admin/contacts' && $method === 'GET') {
@@ -1595,6 +1902,109 @@ if ($uriPath === '/api/admin/sms-campaigns' && $method === 'POST') {
         $pdo->rollBack();
         tikama_json_response(500, ['error' => 'خطا در ثبت صف کمپین پیامکی.']);
     }
+}
+
+if ($uriPath === '/api/admin/dashboard-v2' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    $kpis = $pdo->query(
+        "SELECT
+           COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 THEN total_toman ELSE 0 END), 0) AS total_sales,
+           COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 THEN subtotal_toman ELSE 0 END), 0) AS gross_revenue,
+           COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 THEN site_fee_toman ELSE 0 END), 0) AS total_site_fee,
+           COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 AND DATE(created_at) = CURDATE() THEN total_toman ELSE 0 END), 0) AS today_sales,
+           COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY) THEN total_toman ELSE 0 END), 0) AS month_sales,
+           COUNT(*) AS total_orders,
+           COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 THEN ticket_count ELSE 0 END), 0) AS tickets_sold,
+           COALESCE(SUM(CASE WHEN status = 'pending_payment' THEN 1 ELSE 0 END), 0) AS pending_orders,
+           COALESCE(SUM(CASE WHEN status IN ('cancelled','refunded','failed') THEN 1 ELSE 0 END), 0) AS cancelled_orders
+         FROM orders"
+    )->fetch() ?: [];
+    $kpis['guest_tickets'] = (int)$pdo->query("SELECT COUNT(*) FROM tickets WHERE is_guest = 1 AND status != 'cancelled' AND deleted_at IS NULL")->fetchColumn();
+    $kpis['active_events'] = (int)$pdo->query("SELECT COUNT(*) FROM events WHERE sale_status = 'on_sale' AND COALESCE(is_archived, 0) = 0")->fetchColumn();
+    $kpis['active_sessions'] = (int)$pdo->query("SELECT COUNT(*) FROM event_sessions WHERE status = 'on_sale'")->fetchColumn();
+    $kpis['users'] = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE is_active = 1")->fetchColumn();
+    $kpis['reps'] = (int)$pdo->query("SELECT COUNT(*) FROM sales_representatives WHERE is_active = 1 AND deleted_at IS NULL")->fetchColumn();
+    $kpis['unread_support_tickets'] = (int)$pdo->query("SELECT COUNT(*) FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'")->fetchColumn();
+    $kpis['remaining_capacity'] = (int)$pdo->query("SELECT COALESCE(SUM(GREATEST(0, CAST(capacity AS SIGNED) - CAST(sold_count AS SIGNED) - CAST(guest_count AS SIGNED))), 0) FROM event_sessions WHERE status IN ('on_sale','scheduled')")->fetchColumn();
+    $salesByChannel = $pdo->query("SELECT channel, COUNT(*) AS order_count, COALESCE(SUM(CASE WHEN status IN ('paid','completed') AND is_guest = 0 THEN total_toman ELSE 0 END), 0) AS revenue FROM orders GROUP BY channel")->fetchAll();
+    tikama_json_response(200, ['kpis' => $kpis, 'chart' => [], 'salesByChannel' => $salesByChannel]);
+}
+
+if ($uriPath === '/api/admin/events' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    $events = $pdo->query('SELECT e.*, c.name AS category_name FROM events e LEFT JOIN categories c ON c.id = e.category_id ORDER BY e.id DESC')->fetchAll();
+    $categories = $pdo->query('SELECT * FROM categories ORDER BY sort_order ASC, id ASC')->fetchAll();
+    tikama_json_response(200, ['events' => $events, 'categories' => $categories]);
+}
+
+if ($uriPath === '/api/admin/orders' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    $orders = $pdo->query('SELECT o.*, e.title AS event_title FROM orders o LEFT JOIN events e ON e.id = o.event_id ORDER BY o.id DESC LIMIT 200')->fetchAll();
+    tikama_json_response(200, ['orders' => $orders]);
+}
+
+if ($uriPath === '/api/admin/discounts' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    $discounts = $pdo->query('SELECT * FROM discounts ORDER BY id DESC')->fetchAll();
+    tikama_json_response(200, ['discounts' => $discounts]);
+}
+
+if ($uriPath === '/api/admin/cms' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    tikama_json_response(200, [
+        'pages' => $pdo->query('SELECT * FROM cms_pages ORDER BY id DESC')->fetchAll(),
+        'menus' => $pdo->query('SELECT * FROM header_menus ORDER BY sort_order ASC')->fetchAll(),
+        'sections' => $pdo->query('SELECT * FROM homepage_sections ORDER BY sort_order ASC')->fetchAll(),
+    ]);
+}
+
+if ($uriPath === '/api/admin/users' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    $users = $pdo->query('SELECT id, full_name, first_name, last_name, username, mobile, email, role, is_active, last_login_at, created_at FROM users ORDER BY id DESC LIMIT 300')->fetchAll();
+    tikama_json_response(200, ['users' => $users]);
+}
+
+if ($uriPath === '/api/admin/reports' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    $byEvent = $pdo->query(
+        "SELECT e.id, e.title, e.city, COUNT(o.id) AS orders,
+                COALESCE(SUM(CASE WHEN o.status IN ('paid','completed') THEN o.ticket_count ELSE 0 END), 0) AS tickets_sold,
+                COALESCE(SUM(CASE WHEN o.status IN ('paid','completed') THEN o.total_toman ELSE 0 END), 0) AS revenue_toman,
+                COALESCE(SUM(CASE WHEN o.status = 'refunded' THEN o.total_toman ELSE 0 END), 0) AS refunded_toman,
+                (SELECT COALESCE(SUM(CAST(s.capacity AS SIGNED) - CAST(s.sold_count AS SIGNED)), 0) FROM event_sessions s WHERE s.event_id = e.id) AS remaining_capacity
+         FROM events e LEFT JOIN orders o ON o.event_id = e.id
+         GROUP BY e.id ORDER BY revenue_toman DESC"
+    )->fetchAll();
+    $auditLogs = $pdo->query('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100')->fetchAll();
+    tikama_json_response(200, ['byEvent' => $byEvent, 'auditLogs' => $auditLogs]);
+}
+
+if ($uriPath === '/api/admin/system/release' && $method === 'GET') {
+    if (!$user || $user['role'] !== 'super_admin') tikama_json_response(403, ['error' => 'دسترسی محدود به مدیر کل']);
+    $cfg = tikama_sys_cfg($pdo);
+    tikama_json_response(200, [
+        'version' => $cfg['app_version'] ?? '4.0.0',
+        'schemaVersion' => $cfg['schema_version'] ?? '2026.12.12',
+        'backups' => [],
+        'zipExists' => false,
+        'zipSize' => 0,
+    ]);
+}
+
+if ($uriPath === '/api/support/unread-count' && $method === 'GET') {
+    if (!$user) tikama_json_response(200, ['unreadCount' => 0]);
+    $c = $user['role'] === 'super_admin'
+        ? (int)$pdo->query("SELECT COUNT(*) FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'")->fetchColumn()
+        : 0;
+    tikama_json_response(200, ['unreadCount' => $c]);
+}
+
+if ($uriPath === '/api/admin/sms-stats' && $method === 'GET') {
+    tikama_require_perm($user, 'send_bulk_sms');
+    $totalSent = (int)$pdo->query("SELECT COUNT(*) FROM sms_logs WHERE status = 'sent'")->fetchColumn();
+    $totalFailed = (int)$pdo->query("SELECT COUNT(*) FROM sms_logs WHERE status = 'failed'")->fetchColumn();
+    $activeCampaigns = (int)$pdo->query("SELECT COUNT(*) FROM sms_campaigns WHERE status IN ('queued','running')")->fetchColumn();
+    tikama_json_response(200, ['totalSent' => $totalSent, 'totalFailed' => $totalFailed, 'activeCampaigns' => $activeCampaigns]);
 }
 
 tikama_json_response(404, ['error' => 'مسیر درخواستی در هسته PHP یافت نشد.', 'path' => $uriPath]);
