@@ -203,6 +203,7 @@ declare global {
   namespace Express {
     interface Request {
       authUser?: AuthUser | null;
+      authSource?: 'bearer' | 'cookie' | 'none';
     }
   }
 }
@@ -310,16 +311,133 @@ export function loadAuthUser(userId: number): AuthUser | null {
   };
 }
 
+export const SESSION_COOKIE_NAME = 'tikama_token';
+const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
+
+export function parseCookies(headerValue: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headerValue) return out;
+  for (const part of headerValue.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (xfProto.includes('https')) return true;
+  const origin = String(req.headers.origin || '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  return false;
+}
+
+export function setSessionCookie(res: Response, req: Request, token: string) {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
+  ];
+  if (secure) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(res: Response, req: Request) {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+  ];
+  if (secure) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
+}
+
 export function extractAuthMiddleware(req: Request, _res: Response, next: NextFunction) {
+  req.authSource = 'none';
   const header = req.headers.authorization || '';
   if (header.startsWith('Bearer ')) {
     const token = header.slice(7).trim();
     const verified = verifySessionToken(token);
     if (verified) {
-      req.authUser = loadAuthUser(verified.uid);
+      const user = loadAuthUser(verified.uid);
+      if (user) {
+        req.authUser = user;
+        req.authSource = 'bearer';
+        next();
+        return;
+      }
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const verified = verifySessionToken(cookieToken);
+    if (verified) {
+      const user = loadAuthUser(verified.uid);
+      if (user) {
+        req.authUser = user;
+        req.authSource = 'cookie';
+      }
     }
   }
   next();
+}
+
+export function csrfOriginCheckMiddleware(req: Request, res: Response, next: NextFunction) {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+  if (req.authSource !== 'cookie') {
+    next();
+    return;
+  }
+  if (req.path.startsWith('/api/payments/callback/') || req.path === '/api/errors/client') {
+    next();
+    return;
+  }
+  const originHeader = String(req.headers.origin || '').trim();
+  const refererHeader = String(req.headers.referer || '').trim();
+  const sourceHeader = originHeader || refererHeader;
+  if (!sourceHeader) {
+    next();
+    return;
+  }
+  try {
+    const srcUrl = new URL(sourceHeader);
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    const srcHost = srcUrl.host.toLowerCase();
+    const appUrlHost = (() => {
+      try {
+        return process.env.APP_URL ? new URL(process.env.APP_URL).host.toLowerCase() : '';
+      } catch {
+        return '';
+      }
+    })();
+    if (srcHost === reqHost || (appUrlHost && srcHost === appUrlHost)) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: 'درخواست نامعتبر (بررسی امنیتی مبدأ رد شد).' });
+  } catch {
+    res.status(403).json({ error: 'درخواست نامعتبر (مبدأ نامشخص).' });
+  }
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction) {

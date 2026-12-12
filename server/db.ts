@@ -2434,6 +2434,25 @@ function runNonDestructiveMigrations() {
     );
     CREATE INDEX IF NOT EXISTS idx_sms_campaigns_status ON sms_campaigns(status, next_retry_at);
     CREATE INDEX IF NOT EXISTS idx_sms_camp_rec_status ON sms_campaign_recipients(campaign_id, status);
+
+    CREATE TABLE IF NOT EXISTS error_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source TEXT NOT NULL DEFAULT 'backend',
+      level TEXT NOT NULL DEFAULT 'error',
+      request_id TEXT DEFAULT '',
+      method TEXT DEFAULT '',
+      path TEXT DEFAULT '',
+      status_code INTEGER DEFAULT 500,
+      user_id INTEGER,
+      user_role TEXT DEFAULT '',
+      message TEXT NOT NULL DEFAULT '',
+      stack TEXT DEFAULT '',
+      context_json TEXT DEFAULT '{}',
+      ip_address TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_error_logs_created ON error_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_error_logs_source_level ON error_logs(source, level);
   `);
 }
 
@@ -2858,6 +2877,97 @@ export function writeAuditLog(
     INSERT INTO audit_logs (actor_user_id, actor_name, action, entity_type, entity_id, details_json, ip_address)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(actorUserId, actorName || 'سیستم', action, entityType, String(entityId), JSON.stringify(details), ip);
+}
+
+const SENSITIVE_KEY_RE = /(password|passwd|pwd|secret|token|authorization|cookie|api[_-]?key|merchant[_-]?id|pin|cvv|otp|code_hash|recovery_code)/i;
+
+export function redactSensitiveData(value: unknown, depth = 0): unknown {
+  if (depth > 5) return '[truncated]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    if (value.length > 2000) return `${value.slice(0, 2000)}…`;
+    return value
+      .replace(/(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, '$1[REDACTED]')
+      .replace(/(tikama_token=)[^;\s]+/gi, '$1[REDACTED]');
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 30).map((item) => redactSensitiveData(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 50)) {
+      if (SENSITIVE_KEY_RE.test(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactSensitiveData(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export function writeErrorLog(entry: {
+  source?: 'backend' | 'frontend' | 'php' | 'installer' | 'payment' | 'sms';
+  level?: 'error' | 'warn' | 'critical' | 'info';
+  request_id?: string;
+  method?: string;
+  path?: string;
+  status_code?: number;
+  user_id?: number | null;
+  user_role?: string;
+  message: string;
+  stack?: string;
+  context?: Record<string, unknown>;
+  ip_address?: string;
+}) {
+  const safeMessage = String(redactSensitiveData(entry.message || 'خطای نامشخص')).slice(0, 1500);
+  const safeStack = String(redactSensitiveData(entry.stack || '')).slice(0, 4000);
+  const safeContext = JSON.stringify(redactSensitiveData(entry.context || {}));
+  const payload = {
+    source: entry.source || 'backend',
+    level: entry.level || 'error',
+    request_id: String(entry.request_id || '').slice(0, 64),
+    method: String(entry.method || '').slice(0, 12),
+    path: String(entry.path || '').slice(0, 300),
+    status_code: Number(entry.status_code || 500),
+    user_id: entry.user_id ?? null,
+    user_role: String(entry.user_role || '').slice(0, 32),
+    message: safeMessage,
+    stack: safeStack,
+    context_json: safeContext,
+    ip_address: String(entry.ip_address || '').slice(0, 64),
+  };
+
+  try {
+    db.prepare(`
+      INSERT INTO error_logs (source, level, request_id, method, path, status_code, user_id, user_role, message, stack, context_json, ip_address)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      payload.source,
+      payload.level,
+      payload.request_id,
+      payload.method,
+      payload.path,
+      payload.status_code,
+      payload.user_id,
+      payload.user_role,
+      payload.message,
+      payload.stack,
+      payload.context_json,
+      payload.ip_address
+    );
+  } catch {
+    // Never break request flow if DB log write fails
+  }
+
+  try {
+    const logFile = path.join(DATA_DIR, 'app_errors.log');
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...payload }) + '\n';
+    fs.appendFileSync(logFile, line, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Never break request flow if file log write fails
+  }
 }
 
 export function getSystemSettingsMap(): Record<string, string> {

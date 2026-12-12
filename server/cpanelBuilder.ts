@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS brand_settings (
   text_dark VARCHAR(20) NOT NULL DEFAULT '#F4F6FA',
   button_color VARCHAR(20) NOT NULL DEFAULT '#3B6BFF',
   font_family VARCHAR(80) NOT NULL DEFAULT 'Vazirmatn',
+  custom_font_url VARCHAR(255) DEFAULT '',
   default_theme ENUM('dark','light') NOT NULL DEFAULT 'dark',
   logo_main VARCHAR(255) DEFAULT '',
   logo_header VARCHAR(255) DEFAULT '',
@@ -44,6 +45,11 @@ CREATE TABLE IF NOT EXISTS brand_settings (
   logo_pdf VARCHAR(255) DEFAULT '',
   logo_footer VARCHAR(255) DEFAULT '',
   favicon VARCHAR(255) DEFAULT '',
+  browser_icon VARCHAR(255) DEFAULT '',
+  pwa_icon VARCHAR(255) DEFAULT '',
+  android_icon VARCHAR(255) DEFAULT '',
+  ios_icon VARCHAR(255) DEFAULT '',
+  shortcut_icon VARCHAR(255) DEFAULT '',
   header_logo_height INT NOT NULL DEFAULT 36,
   asset_version INT NOT NULL DEFAULT 1,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
@@ -83,6 +89,7 @@ CREATE TABLE IF NOT EXISTS sales_representatives (
   commission_type ENUM('percent','fixed_per_ticket','tiered') NOT NULL DEFAULT 'percent',
   commission_rate DECIMAL(5,2) NOT NULL DEFAULT 8.00,
   fixed_amount_toman BIGINT NOT NULL DEFAULT 0,
+  tiered_rules_json LONGTEXT,
   settlement_iban VARCHAR(64) DEFAULT '',
   settlement_bank VARCHAR(100) DEFAULT '',
   is_active TINYINT(1) NOT NULL DEFAULT 1,
@@ -107,16 +114,32 @@ CREATE TABLE IF NOT EXISTS categories (
 CREATE TABLE IF NOT EXISTS hall_maps (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(180) NOT NULL,
-  venue_name VARCHAR(200) NOT NULL,
-  city VARCHAR(100) NOT NULL,
+  venue_name VARCHAR(200) NOT NULL DEFAULT '',
+  complex_name VARCHAR(200) DEFAULT '',
+  province VARCHAR(100) DEFAULT '',
+  city VARCHAR(100) NOT NULL DEFAULT 'تهران',
+  district VARCHAR(100) DEFAULT '',
+  address TEXT,
+  postal_code VARCHAR(32) DEFAULT '',
+  phone VARCHAR(60) DEFAULT '',
+  venue_description TEXT,
+  neshan_code VARCHAR(80) DEFAULT '',
+  neshan_url VARCHAR(255) DEFAULT '',
+  geo_lat DOUBLE NULL,
+  geo_lng DOUBLE NULL,
   stage_label VARCHAR(120) NOT NULL DEFAULT 'صحنه اجرا / استیج',
   stage_position VARCHAR(24) NOT NULL DEFAULT 'top',
-  sections_json JSON NOT NULL,
-  rows_json JSON NOT NULL,
-  seats_json JSON NOT NULL,
-  aisles_json JSON NOT NULL,
+  canvas_width INT NOT NULL DEFAULT 880,
+  canvas_height INT NOT NULL DEFAULT 540,
+  sections_json LONGTEXT NOT NULL,
+  rows_json LONGTEXT NOT NULL,
+  seats_json LONGTEXT NOT NULL,
+  aisles_json LONGTEXT NOT NULL,
+  disabled_seats_json LONGTEXT,
+  custom_seats_json LONGTEXT,
   total_seats INT NOT NULL DEFAULT 0,
   version INT NOT NULL DEFAULT 1,
+  parent_map_id BIGINT UNSIGNED NULL,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
@@ -136,9 +159,16 @@ CREATE TABLE IF NOT EXISTS events (
   promo_video_url VARCHAR(255) DEFAULT '',
   summary TEXT,
   description LONGTEXT NOT NULL,
+  summary_html LONGTEXT,
+  description_html LONGTEXT,
+  summary_style_json TEXT,
+  description_style_json TEXT,
   pre_show_notice_html LONGTEXT,
   pre_show_notice_style_json TEXT,
   hall_map_id BIGINT UNSIGNED NULL,
+  hall_map_snapshot_json LONGTEXT,
+  pricing_locked TINYINT(1) NOT NULL DEFAULT 0,
+  ticket_template_id BIGINT UNSIGNED NULL,
   venue_name VARCHAR(200) NOT NULL,
   complex_name VARCHAR(200) DEFAULT '',
   province VARCHAR(100) DEFAULT '',
@@ -210,6 +240,7 @@ CREATE TABLE IF NOT EXISTS event_sessions (
   badge_color VARCHAR(32) DEFAULT 'violet',
   badge_active TINYINT(1) NOT NULL DEFAULT 0,
   allow_late_rep_sale TINYINT(1) NOT NULL DEFAULT 0,
+  pricing_locked TINYINT(1) NOT NULL DEFAULT 0,
   access_status ENUM('draft','reps_only','public') NOT NULL DEFAULT 'public',
   rep_access_enabled TINYINT(1) NOT NULL DEFAULT 1,
   online_sale_status ENUM('disabled','scheduled','active','paused','sold_out') NOT NULL DEFAULT 'active',
@@ -448,7 +479,8 @@ CREATE TABLE IF NOT EXISTS payment_gateways (
   last_status VARCHAR(64) DEFAULT '',
   last_checked_at DATETIME NULL,
   is_default TINYINT(1) NOT NULL DEFAULT 0,
-  is_active TINYINT(1) NOT NULL DEFAULT 1
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS payment_transactions (
@@ -502,7 +534,8 @@ CREATE TABLE IF NOT EXISTS sms_gateways (
   last_credit_amount DECIMAL(18,2) NULL,
   last_credit_checked_at DATETIME NULL,
   is_default TINYINT(1) NOT NULL DEFAULT 0,
-  is_active TINYINT(1) NOT NULL DEFAULT 1
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS sms_templates (
@@ -518,6 +551,7 @@ CREATE TABLE IF NOT EXISTS sms_templates (
 CREATE TABLE IF NOT EXISTS sms_provider_patterns (
   id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   provider_code VARCHAR(64) NOT NULL,
+  gateway_id INT UNSIGNED NULL,
   event_key VARCHAR(80) NOT NULL,
   template_code VARCHAR(120) DEFAULT '',
   param_names_json JSON NULL,
@@ -663,8 +697,10 @@ CREATE TABLE IF NOT EXISTS wp_bridge_config (
 CREATE TABLE IF NOT EXISTS plugin_inspector_reports (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   filename VARCHAR(255) NOT NULL,
+  size_bytes BIGINT NOT NULL DEFAULT 0,
   detected_kind VARCHAR(64) DEFAULT '',
   detected_provider VARCHAR(64) DEFAULT '',
+  findings_json LONGTEXT,
   endpoints_json JSON NULL,
   hooks_json JSON NULL,
   warnings_json JSON NULL,
@@ -703,8 +739,16 @@ CREATE TABLE IF NOT EXISTS event_announcements (
   event_id BIGINT UNSIGNED NOT NULL,
   title VARCHAR(255) NOT NULL,
   body TEXT NOT NULL,
+  text_color VARCHAR(32) NOT NULL DEFAULT '#F8FAFC',
+  bg_color VARCHAR(32) NOT NULL DEFAULT '#1E1B4B',
+  font_size VARCHAR(20) NOT NULL DEFAULT '14px',
+  font_weight VARCHAR(20) NOT NULL DEFAULT '600',
+  icon VARCHAR(40) NOT NULL DEFAULT 'megaphone',
+  border_color VARCHAR(32) NOT NULL DEFAULT '#7C3AED',
+  border_width INT NOT NULL DEFAULT 1,
+  border_radius INT NOT NULL DEFAULT 14,
   layout_mode ENUM('full','inline') NOT NULL DEFAULT 'full',
-  style_json JSON NOT NULL,
+  style_json JSON NULL,
   sort_order INT NOT NULL DEFAULT 0,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -716,8 +760,17 @@ CREATE TABLE IF NOT EXISTS event_content_blocks (
   event_id BIGINT UNSIGNED NOT NULL,
   title VARCHAR(255) NOT NULL,
   body LONGTEXT NOT NULL,
+  text_color VARCHAR(32) NOT NULL DEFAULT '#E2E8F0',
+  bg_color VARCHAR(32) NOT NULL DEFAULT '#121524',
+  font_family VARCHAR(80) NOT NULL DEFAULT 'Vazirmatn',
+  font_size VARCHAR(20) NOT NULL DEFAULT '14px',
+  font_weight VARCHAR(20) NOT NULL DEFAULT '400',
+  padding_px INT NOT NULL DEFAULT 20,
+  border_color VARCHAR(32) NOT NULL DEFAULT '#272C44',
+  border_radius INT NOT NULL DEFAULT 16,
+  icon VARCHAR(40) NOT NULL DEFAULT 'file-text',
   image_url VARCHAR(255) DEFAULT '',
-  style_json JSON NOT NULL,
+  style_json JSON NULL,
   sort_order INT NOT NULL DEFAULT 0,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -728,7 +781,12 @@ CREATE TABLE IF NOT EXISTS hero_banners (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   title VARCHAR(255) NOT NULL,
   subtitle TEXT,
-  desktop_image VARCHAR(255) NOT NULL,
+  button_text VARCHAR(120) DEFAULT 'مشاهده جزئیات',
+  target_url VARCHAR(255) DEFAULT '',
+  desktop_image_url VARCHAR(255) DEFAULT '',
+  mobile_image_url VARCHAR(255) DEFAULT '',
+  display_duration_ms INT NOT NULL DEFAULT 5000,
+  desktop_image VARCHAR(255) DEFAULT '',
   mobile_image VARCHAR(255) DEFAULT '',
   link_url VARCHAR(255) DEFAULT '',
   cta_text VARCHAR(120) DEFAULT '',
@@ -737,7 +795,8 @@ CREATE TABLE IF NOT EXISTS hero_banners (
   is_active TINYINT(1) NOT NULL DEFAULT 1,
   starts_at DATETIME NULL,
   ends_at DATETIME NULL,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS ticket_templates (
@@ -747,10 +806,13 @@ CREATE TABLE IF NOT EXISTS ticket_templates (
   layout_style VARCHAR(40) NOT NULL DEFAULT 'poster_hero',
   poster_image VARCHAR(255) DEFAULT '',
   logo_url VARCHAR(255) DEFAULT '',
+  bg_color VARCHAR(20) NOT NULL DEFAULT '#0F172A',
+  card_color VARCHAR(20) NOT NULL DEFAULT '#1E293B',
   primary_color VARCHAR(20) NOT NULL DEFAULT '#3B6BFF',
   secondary_color VARCHAR(20) NOT NULL DEFAULT '#0F172A',
   accent_color VARCHAR(20) NOT NULL DEFAULT '#38BDF8',
   text_color VARCHAR(20) NOT NULL DEFAULT '#F8FAFC',
+  font_family VARCHAR(80) NOT NULL DEFAULT 'Vazirmatn',
   header_note TEXT,
   footer_note TEXT,
   show_poster TINYINT(1) NOT NULL DEFAULT 1,
@@ -836,8 +898,10 @@ CREATE TABLE IF NOT EXISTS cms_page_versions (
   meta_json JSON,
   status VARCHAR(32) NOT NULL DEFAULT 'published',
   change_note TEXT,
+  created_by_user_id BIGINT UNSIGNED NULL,
   created_by_name VARCHAR(180) DEFAULT '',
-  published_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  published_at DATETIME NULL,
   INDEX idx_cms_ver_slug (page_slug, version_number)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -911,8 +975,9 @@ CREATE TABLE IF NOT EXISTS support_status_history (
 
 CREATE TABLE IF NOT EXISTS media_library (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  filename VARCHAR(255) NOT NULL,
-  original_name VARCHAR(255) NOT NULL,
+  title VARCHAR(255) DEFAULT '',
+  filename VARCHAR(255) NOT NULL DEFAULT '',
+  original_name VARCHAR(255) NOT NULL DEFAULT '',
   url VARCHAR(255) NOT NULL,
   mime_type VARCHAR(120) DEFAULT '',
   size_bytes BIGINT NOT NULL DEFAULT 0,
@@ -920,11 +985,48 @@ CREATE TABLE IF NOT EXISTS media_library (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS user_favorites (
+  user_id BIGINT UNSIGNED NOT NULL,
+  event_id BIGINT UNSIGNED NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, event_id),
+  CONSTRAINT fk_fav_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_fav_event FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS system_backups (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  version VARCHAR(40) NOT NULL,
+  filename VARCHAR(255) NOT NULL,
+  size_bytes BIGINT NOT NULL DEFAULT 0,
+  note TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS error_logs (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  source VARCHAR(32) NOT NULL DEFAULT 'php',
+  level VARCHAR(24) NOT NULL DEFAULT 'error',
+  request_id VARCHAR(64) DEFAULT '',
+  method VARCHAR(16) DEFAULT '',
+  path VARCHAR(320) DEFAULT '',
+  status_code INT NOT NULL DEFAULT 500,
+  user_id BIGINT UNSIGNED NULL,
+  user_role VARCHAR(32) DEFAULT '',
+  message TEXT NOT NULL,
+  stack LONGTEXT,
+  context_json LONGTEXT,
+  ip_address VARCHAR(64) DEFAULT '',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_error_logs_created (created_at),
+  INDEX idx_error_logs_source_level (source, level)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS event_reviews (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   event_id BIGINT UNSIGNED NOT NULL,
   user_id BIGINT UNSIGNED NULL,
-  author_name VARCHAR(180) NOT NULL,
+  author_name VARCHAR(180) NOT NULL DEFAULT '',
   rating TINYINT NOT NULL DEFAULT 5,
   comment TEXT NOT NULL,
   status ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
@@ -1033,6 +1135,70 @@ INSERT IGNORE INTO sms_templates (event_key, title, body) VALUES
   ('event_reminder', 'یادآوری رویداد', 'یادآوری تیکاما: اجرای «{{event_title}}» فردا ساعت {{event_time}} برگزار می‌شود.');
 
 SET FOREIGN_KEY_CHECKS = 1;
+`;
+
+const MYSQL_MIGRATION_002_SQL = `-- TIKAMA Non-Destructive Parity & Centralized Error Logs Upgrade (MariaDB 10.6+ & MySQL 8.0+)
+SET NAMES utf8mb4;
+
+CREATE TABLE IF NOT EXISTS user_favorites (
+  user_id BIGINT UNSIGNED NOT NULL,
+  event_id BIGINT UNSIGNED NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, event_id),
+  CONSTRAINT fk_fav2_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_fav2_event FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS system_backups (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  version VARCHAR(40) NOT NULL,
+  filename VARCHAR(255) NOT NULL,
+  size_bytes BIGINT NOT NULL DEFAULT 0,
+  note TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS error_logs (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  source VARCHAR(32) NOT NULL DEFAULT 'php',
+  level VARCHAR(24) NOT NULL DEFAULT 'error',
+  request_id VARCHAR(64) DEFAULT '',
+  method VARCHAR(16) DEFAULT '',
+  path VARCHAR(320) DEFAULT '',
+  status_code INT NOT NULL DEFAULT 500,
+  user_id BIGINT UNSIGNED NULL,
+  user_role VARCHAR(32) DEFAULT '',
+  message TEXT NOT NULL,
+  stack LONGTEXT,
+  context_json LONGTEXT,
+  ip_address VARCHAR(64) DEFAULT '',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_error_logs_created (created_at),
+  INDEX idx_error_logs_source_level (source, level)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT IGNORE INTO cms_pages (slug, title, page_type, content, draft_title, draft_content, seo_title, seo_description, is_published, current_version, published_by_name) VALUES
+  ('about', 'درباره تیکاما', 'page', '<p>تیکاما پلتفرم مستقل و نسل جدید فروش بلیت و مدیریت رویدادهای فرهنگی، هنری و سرگرمی است.</p>', 'درباره تیکاما', '<p>تیکاما پلتفرم مستقل و نسل جدید فروش بلیت و مدیریت رویدادهای فرهنگی، هنری و سرگرمی است.</p>', 'درباره تیکاما | پلتفرم فروش بلیت', 'آشنایی با ماموریت و معماری مستقل تیکاما', 1, 1, 'سیستم'),
+  ('terms', 'قوانین و مقررات خرید بلیت', 'page', '<p>تمامی بلیت‌های صادرشده در تیکاما دارای شناسه یکتا و QR Code اختصاصی هستند.</p>', 'قوانین و مقررات خرید بلیت', '<p>تمامی بلیت‌های صادرشده در تیکاما دارای شناسه یکتا و QR Code اختصاصی هستند.</p>', 'قوانین و مقررات | تیکاما', 'شرایط خرید، استرداد و حضور در رویدادهای تیکاما', 1, 1, 'سیستم'),
+  ('contact', 'تماس با ما', 'page', '<p>تیم پشتیبانی تیکاما همه‌روزه پاسخگوی مخاطبان و برگزارکنندگان رویداد است.</p>', 'تماس با ما', '<p>تیم پشتیبانی تیکاما همه‌روزه پاسخگوی مخاطبان و برگزارکنندگان رویداد است.</p>', 'تماس با پشتیبانی تیکاما', 'راه‌های ارتباطی و پشتیبانی تیکاما', 1, 1, 'سیستم'),
+  ('faq', 'سوالات متداول', 'faq', '<p>در این بخش پاسخ پرسش‌های پرتکرار درباره خرید بلیت و دریافت PDF را مطالعه کنید.</p>', 'سوالات متداول', '<p>در این بخش پاسخ پرسش‌های پرتکرار درباره خرید بلیت و دریافت PDF را مطالعه کنید.</p>', 'سوالات متداول | تیکاما', 'پاسخ به پرسش‌های پرتکرار خرید بلیت', 1, 1, 'سیستم');
+
+INSERT IGNORE INTO system_config (config_key, config_value) VALUES
+  ('bestsellers_enabled', '1'),
+  ('bestsellers_title', 'بیشترین استقبال (پرفروش‌ترین‌های اینترنتی)'),
+  ('bestsellers_limit', '10'),
+  ('bestsellers_mode', 'events'),
+  ('bestsellers_show_image', '1'),
+  ('bestsellers_show_count', '1'),
+  ('showcase_tab_all', '1'),
+  ('showcase_tab_featured', '1'),
+  ('showcase_tab_popular', '1'),
+  ('showcase_tab_special', '1'),
+  ('cutoff_minutes', '20'),
+  ('seat_color_available', '#10B981'),
+  ('seat_color_sold', '#EF4444'),
+  ('seat_color_guest', '#8B5CF6'),
+  ('pre_payment_warning_text', 'بعد از پرداخت امکان کنسلی و جابجایی نیست.\n\n● قبل از پرداخت VPN را خاموش کنید.');
 `;
 
 const PHP_INSTALLER_INDEX = `<?php
@@ -1780,10 +1946,10 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $existingUser = $chkStmt->fetch();
 
             if ($existingUser) {
-                $upd = $pdo->prepare('UPDATE users SET full_name = ?, username = ?, mobile = ?, email = ?, password_hash = ?, role = "super_admin", is_active = 1 WHERE id = ?');
+                $upd = $pdo->prepare("UPDATE users SET full_name = ?, username = ?, mobile = ?, email = ?, password_hash = ?, role = 'super_admin', is_active = 1 WHERE id = ?");
                 $upd->execute([$fullName, $username, $mobile, $email, $hash, (int)$existingUser['id']]);
             } else {
-                $ins = $pdo->prepare('INSERT INTO users (full_name, username, mobile, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, "super_admin", 1)');
+                $ins = $pdo->prepare("INSERT INTO users (full_name, username, mobile, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, 'super_admin', 1)");
                 $ins->execute([$fullName, $username, $mobile, $email, $hash]);
             }
 
@@ -1841,11 +2007,15 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $appKey = bin2hex(random_bytes(32));
+            $sessionSecret = hash('sha256', 'TIKAMA_SESSION:' . $appKey);
+            $encKey = hash('sha256', 'TIKAMA_DATA_ENC:' . $appKey);
             $envLines = [
                 'APP_NAME=' . env_quote($siteName ?: 'TIKAMA | تیکاما'),
                 'APP_ENV="production"',
                 'APP_URL=' . env_quote(rtrim($siteUrl, '/')),
                 'APP_KEY=' . env_quote($appKey),
+                'SESSION_SECRET=' . env_quote($sessionSecret),
+                'DATA_ENCRYPTION_KEY=' . env_quote($encKey),
                 'APP_LOCALE=' . env_quote($language ?: 'fa'),
                 'APP_CALENDAR=' . env_quote($calendar ?: 'jalali'),
                 'APP_CURRENCY=' . env_quote($currency ?: 'IRT'),
@@ -1882,7 +2052,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
         try {
             $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
             $tablesCount = count($pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN));
-            $adminRow = $pdo->query('SELECT id, username, full_name FROM users WHERE role = "super_admin" AND is_active = 1 LIMIT 1')->fetch();
+            $adminRow = $pdo->query("SELECT id, username, full_name FROM users WHERE role = 'super_admin' AND is_active = 1 LIMIT 1")->fetch();
             $frontendReady = is_file($rootDir . '/public/index.html');
             $apiReady = is_file($rootDir . '/api/index.php');
 
@@ -1890,7 +2060,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 tikama_json(500, ['ok' => false, 'error' => 'بررسی سلامت نهایی ناموفق بود (جداول، مدیر اصلی یا فایل‌های خروجی کامل نیستند).']);
             }
 
-            $pdo->prepare('INSERT INTO system_config (config_key, config_value) VALUES ("installation_locked", "1") ON DUPLICATE KEY UPDATE config_value = "1"')->execute();
+            $pdo->prepare("INSERT INTO system_config (config_key, config_value) VALUES ('installation_locked', '1') ON DUPLICATE KEY UPDATE config_value = '1'")->execute();
 
             @mkdir($storageDir, 0755, true);
             $lockData = json_encode([
@@ -2511,11 +2681,21 @@ DirectoryIndex index.php public/index.html index.html
     </IfModule>
 </FilesMatch>
 
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
 <IfModule mod_rewrite.c>
     RewriteEngine On
 
+    # Preserve Authorization Bearer header under PHP-FPM / FastCGI / CGI on cPanel
+    RewriteCond %{HTTP:Authorization} ^(.*)
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%1]
+
     # Security: block internal backend source directories from direct web access
-    RewriteRule ^(storage|database|src|cron|wordpress-bridge)/ - [F,L]
+    RewriteRule ^(storage|database|src|cron|wordpress-bridge|server)/ - [F,L]
 
     # --------------------------------------------------------------------------
     # 1. INSTALLER ROUTING — ZERO REWRITE INTERFERENCE (Crucial for cPanel / PHP-FPM)
@@ -2971,6 +3151,7 @@ export async function buildCpanelInstallerZip(): Promise<{ path: string; size: n
     { name: 'public/install/.htaccess', data: Buffer.from(PUBLIC_INSTALL_HTACCESS, 'utf8') },
     { name: 'public/.htaccess', data: Buffer.from(PUBLIC_HTACCESS, 'utf8') },
     { name: 'database/migrations/001_tikama_schema.sql', data: Buffer.from(MYSQL_MIGRATION_SQL, 'utf8') },
+    { name: 'database/migrations/002_tikama_parity_and_errors.sql', data: Buffer.from(MYSQL_MIGRATION_002_SQL, 'utf8') },
     { name: 'wordpress-bridge/tikama-bridge.php', data: Buffer.from(WP_BRIDGE_PLUGIN, 'utf8') },
     { name: '.htaccess', data: Buffer.from(CPANEL_HTACCESS, 'utf8') },
     { name: 'cron/sync_archive_states.php', data: Buffer.from(CPANEL_CRON_PHP, 'utf8') },
@@ -2982,9 +3163,20 @@ export async function buildCpanelInstallerZip(): Promise<{ path: string; size: n
     { name: 'docs/SMS-GATEWAYS.md', data: Buffer.from(DOC_SMS, 'utf8') },
     { name: 'docs/REPRESENTATIVES-RBAC.md', data: Buffer.from(DOC_REPS, 'utf8') },
     { name: 'storage/.keep', data: Buffer.from('', 'utf8') },
-    { name: 'uploads/.keep', data: Buffer.from('', 'utf8') },
-    ...CPANEL_CONNECT_PHP_FILES.map((f) => ({ name: f.name, data: Buffer.from(f.content, 'utf8') })),
+    ...CPANEL_CONNECT_PHP_FILES.filter((f) => !f.name.startsWith('api/')).map((f) => ({ name: f.name, data: Buffer.from(f.content, 'utf8') })),
   ];
+
+  // Bundle modular pure PHP 8.2 API endpoints (complete parity with Node.js backend)
+  const phpApiDir = path.resolve(process.cwd(), 'server', 'php_api');
+  if (fs.existsSync(phpApiDir)) {
+    const phpFiles = fs.readdirSync(phpApiDir).filter((f) => f.endsWith('.php'));
+    for (const f of phpFiles) {
+      entries.push({
+        name: `api/${f}`,
+        data: fs.readFileSync(path.join(phpApiDir, f)),
+      });
+    }
+  }
 
   const distDir = path.resolve(process.cwd(), 'dist');
   if (fs.existsSync(distDir)) {
@@ -2994,6 +3186,13 @@ export async function buildCpanelInstallerZip(): Promise<{ path: string; size: n
       name: 'public/README.txt',
       data: Buffer.from('Run `npm run build` prior to packaging to bundle compiled frontend assets into public/.', 'utf8'),
     });
+  }
+
+  // Always guarantee the official TIKAMA ticket background template asset is bundled
+  const ticketTplRel = 'public/assets/aistudio/TIKAMA_ticket_template_T_logo_40e674a9.png';
+  const ticketTplDisk = path.resolve(process.cwd(), ticketTplRel);
+  if (fs.existsSync(ticketTplDisk) && !entries.some((e) => e.name === ticketTplRel)) {
+    entries.push({ name: ticketTplRel, data: fs.readFileSync(ticketTplDisk) });
   }
 
   const fontsDir = path.resolve(process.cwd(), 'server', 'fonts');

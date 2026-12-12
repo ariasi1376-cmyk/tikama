@@ -9,7 +9,9 @@ import { createServer as createViteServer } from 'vite';
 import {
   ALL_REP_PERMISSIONS,
   checkRateLimit,
+  clearSessionCookie,
   createSessionToken,
+  csrfOriginCheckMiddleware,
   extractAuthMiddleware,
   generateSecureQrToken,
   generateTicketNumberQrToken,
@@ -24,6 +26,7 @@ import {
   requirePermission,
   requireSuperAdmin,
   resetRateLimit,
+  setSessionCookie,
   signPaymentReceipt,
   validateSafeExternalUrl,
   verifyPassword,
@@ -51,6 +54,7 @@ import {
   resolveSafeNeshanUrl,
   toJalaliDate,
   writeAuditLog,
+  writeErrorLog,
 } from './server/db.ts';
 import {
   createExtensionsRouter,
@@ -104,6 +108,7 @@ const PORT = 3000;
 app.use(express.json({ limit: '4mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 app.use(extractAuthMiddleware);
+app.use(csrfOriginCheckMiddleware);
 
 // Secure upload storage with strict extension & MIME validation
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
@@ -282,6 +287,7 @@ app.post('/api/installer/complete', (req, res) => {
     const userId = setupTx.immediate();
     const user = loadAuthUser(userId);
     const token = createSessionToken(userId, 'super_admin');
+    setSessionCookie(res, req, token);
     res.json({ ok: true, token, user });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'خطا در نصب اولیه';
@@ -318,9 +324,12 @@ app.get('/api/auth/me', (req, res) => {
   res.json({ user: req.authUser || null });
 });
 
-app.post('/api/auth/logout', requireAuth, (req, res) => {
-  const u = req.authUser!;
-  writeAuditLog(u.id, u.full_name, 'user_logout', 'user', u.id, { role: u.role }, req.ip);
+app.post('/api/auth/logout', (req, res) => {
+  if (req.authUser) {
+    const u = req.authUser;
+    writeAuditLog(u.id, u.full_name, 'user_logout', 'user', u.id, { role: u.role }, req.ip);
+  }
+  clearSessionCookie(res, req);
   res.json({ ok: true });
 });
 
@@ -381,9 +390,148 @@ app.post('/api/auth/login', (req, res) => {
   resetRateLimit(rateKey);
   db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(row.id);
   const token = createSessionToken(row.id, row.role);
+  setSessionCookie(res, req, token);
   const redirectTo = row.role === 'super_admin' ? '/superadmin' : row.role === 'sales_rep' ? '/salers' : '/scanner';
   writeAuditLog(row.id, row.full_name, 'staff_login', 'user', row.id, { role: row.role, username: row.username }, req.ip);
   res.json({ token, user, redirectTo });
+});
+
+// Secure Super Admin Password Recovery (SMS OTP if configured, otherwise server-owner token file in data/)
+const RECOVERY_TOKEN_FILE = path.resolve(process.cwd(), 'data', 'admin_recovery.token');
+
+app.post('/api/auth/admin-recovery/request', async (req, res) => {
+  const cleanId = String(req.body?.identifier || '').trim();
+  if (!cleanId) {
+    res.status(400).json({ error: 'نام کاربری، ایمیل یا موبایل مدیر اصلی را وارد کنید.' });
+    return;
+  }
+  if (!checkRateLimit(`admin-recovery-req:${req.ip}`, 4, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'تعداد درخواست‌های بازیابی بیش از حد مجاز است. ۱۵ دقیقه دیگر تلاش کنید.' });
+    return;
+  }
+  const adminRow = db
+    .prepare(`SELECT id, full_name, username, mobile, is_active FROM users WHERE role = 'super_admin' AND (LOWER(username) = LOWER(?) OR mobile = ? OR LOWER(email) = LOWER(?)) LIMIT 1`)
+    .get(cleanId, cleanId, cleanId) as { id: number; full_name: string; username: string | null; mobile: string; is_active: number } | undefined;
+
+  if (!adminRow || !adminRow.is_active) {
+    res.status(200).json({
+      ok: true,
+      delivery: 'pending',
+      message: 'اگر حساب مدیر اصلی فعالی با این مشخصات وجود داشته باشد، دستورالعمل بازیابی ثبت شد.',
+    });
+    return;
+  }
+
+  const activeGwRow = db
+    .prepare(`SELECT * FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC, id ASC LIMIT 1`)
+    .get() as Record<string, any> | undefined;
+  let liveSmsConfigured = false;
+  if (activeGwRow) {
+    const hydrated = hydrateSmsGatewayConfig(activeGwRow);
+    liveSmsConfigured = getSmsAdapter(hydrated.provider_code).hasRequiredCredentials(hydrated);
+  }
+
+  const expiresAt = Date.now() + 10 * 60 * 1000;
+  let delivery: 'sms' | 'file' = 'file';
+  let plainCode = '';
+
+  if (liveSmsConfigured && normalizeIranMobile(adminRow.mobile)) {
+    plainCode = String(crypto.randomInt(100000, 999999));
+    const smsRes = await dispatchRealSmsEvent('otp_login', adminRow.mobile, { otp_code: plainCode }, { forceActive: true });
+    if (smsRes.ok) {
+      delivery = 'sms';
+    }
+  }
+
+  if (delivery !== 'sms') {
+    plainCode = crypto.randomBytes(6).toString('hex').toUpperCase();
+    try {
+      fs.writeFileSync(
+        RECOVERY_TOKEN_FILE,
+        `TIKAMA_ADMIN_RECOVERY_CODE=${plainCode}\nUSER_ID=${adminRow.id}\nEXPIRES_AT=${new Date(expiresAt).toISOString()}\n`,
+        { encoding: 'utf8', mode: 0o600 }
+      );
+    } catch {
+      res.status(500).json({ error: 'امکان ایجاد فایل امن بازیابی روی سرور وجود ندارد.' });
+      return;
+    }
+  }
+
+  const state = JSON.stringify({
+    user_id: adminRow.id,
+    code_hash: hashPassword(plainCode),
+    expires_at: expiresAt,
+    attempts: 0,
+    delivery,
+  });
+  db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('admin_recovery_state', ?, datetime('now'))`).run(state);
+  writeAuditLog(adminRow.id, adminRow.full_name, 'admin_recovery_requested', 'user', adminRow.id, { delivery }, req.ip);
+
+  res.json({
+    ok: true,
+    delivery,
+    expiresInSeconds: 600,
+    message:
+      delivery === 'sms'
+        ? 'کد بازیابی ۶ رقمی به شماره موبایل مدیر اصلی پیامک شد.'
+        : 'درگاه پیامک فعال نیست. کد بازیابی یک‌بارمصرف در فایل امن data/admin_recovery.token روی سرور ذخیره شد (معتبر تا ۱۰ دقیقه).',
+  });
+});
+
+app.post('/api/auth/admin-recovery/confirm', (req, res) => {
+  const cleanId = String(req.body?.identifier || '').trim();
+  const recoveryCode = normalizeDigitsToAscii(String(req.body?.recovery_code || '')).trim().toUpperCase();
+  const newPassword = String(req.body?.new_password || '');
+  if (!cleanId || !recoveryCode || newPassword.length < 8) {
+    res.status(400).json({ error: 'نام کاربری، کد بازیابی و رمز عبور جدید (حداقل ۸ کاراکتر) الزامی هستند.' });
+    return;
+  }
+  if (!checkRateLimit(`admin-recovery-confirm:${req.ip}`, 8, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'تعداد تلاش‌های ناموفق بیش از حد مجاز است.' });
+    return;
+  }
+  const stateRow = db.prepare(`SELECT value FROM system_config WHERE key = 'admin_recovery_state'`).get() as { value: string } | undefined;
+  if (!stateRow?.value) {
+    res.status(400).json({ error: 'درخواست بازیابی فعالی یافت نشد.' });
+    return;
+  }
+  let state: { user_id: number; code_hash: string; expires_at: number; attempts: number; delivery: string };
+  try {
+    state = JSON.parse(stateRow.value);
+  } catch {
+    res.status(400).json({ error: 'وضعیت بازیابی نامعتبر است.' });
+    return;
+  }
+  if (Date.now() > Number(state.expires_at || 0)) {
+    db.prepare(`DELETE FROM system_config WHERE key = 'admin_recovery_state'`).run();
+    try { if (fs.existsSync(RECOVERY_TOKEN_FILE)) fs.unlinkSync(RECOVERY_TOKEN_FILE); } catch {}
+    res.status(400).json({ error: 'کد بازیابی منقضی شده است. لطفاً درخواست جدید ثبت کنید.' });
+    return;
+  }
+  if ((state.attempts || 0) >= 5) {
+    db.prepare(`DELETE FROM system_config WHERE key = 'admin_recovery_state'`).run();
+    try { if (fs.existsSync(RECOVERY_TOKEN_FILE)) fs.unlinkSync(RECOVERY_TOKEN_FILE); } catch {}
+    res.status(429).json({ error: 'تعداد تلاش‌های اشتباه بیش از حد مجاز بود؛ کد بازیابی باطل شد.' });
+    return;
+  }
+  const adminRow = db
+    .prepare(`SELECT id, full_name FROM users WHERE id = ? AND role = 'super_admin' AND is_active = 1 AND (LOWER(username) = LOWER(?) OR mobile = ? OR LOWER(email) = LOWER(?))`)
+    .get(state.user_id, cleanId, cleanId, cleanId) as { id: number; full_name: string } | undefined;
+  if (!adminRow || !verifyPassword(recoveryCode, state.code_hash)) {
+    state.attempts = (state.attempts || 0) + 1;
+    db.prepare(`UPDATE system_config SET value = ?, updated_at = datetime('now') WHERE key = 'admin_recovery_state'`).run(JSON.stringify(state));
+    res.status(401).json({ error: 'مشخصات یا کد بازیابی نامعتبر است.' });
+    return;
+  }
+  const nextHash = hashPassword(newPassword);
+  db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(nextHash, adminRow.id);
+  db.prepare(`DELETE FROM system_config WHERE key = 'admin_recovery_state'`).run();
+  try { if (fs.existsSync(RECOVERY_TOKEN_FILE)) fs.unlinkSync(RECOVERY_TOKEN_FILE); } catch {}
+  resetRateLimit(`admin-recovery-req:${req.ip}`);
+  resetRateLimit(`admin-recovery-confirm:${req.ip}`);
+  resetRateLimit(`login:${req.ip}:${cleanId.toLowerCase()}`);
+  writeAuditLog(adminRow.id, adminRow.full_name, 'admin_password_recovered', 'user', adminRow.id, { delivery: state.delivery }, req.ip);
+  res.json({ ok: true, message: 'رمز عبور مدیر اصلی با موفقیت بازنشانی شد. اکنون می‌توانید وارد شوید.' });
 });
 
 // Customer-Only Mobile OTP Request («ورود کاربران»)
@@ -542,6 +690,7 @@ app.post('/api/auth/otp-verify', (req, res) => {
 
     const out = verifyTx.immediate();
     resetRateLimit(verifyRateKey);
+    setSessionCookie(res, req, out.token);
     res.json(out);
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'ACCOUNT_INACTIVE') {
@@ -4897,9 +5046,96 @@ app.get('/uploads/:filename', (req, res) => {
   res.sendFile(resolved);
 });
 
+// Centralized Client Error Telemetry & Super Admin Error Logs Viewer
+app.post('/api/errors/client', (req, res) => {
+  if (!checkRateLimit(`client-err:${req.ip}`, 20, 60 * 1000)) {
+    res.status(429).json({ ok: false });
+    return;
+  }
+  const { message, stack, url, component, status_code, extra } = req.body || {};
+  writeErrorLog({
+    source: 'frontend',
+    level: Number(status_code || 0) >= 500 ? 'critical' : 'error',
+    method: 'CLIENT',
+    path: String(url || '').slice(0, 300),
+    status_code: Number(status_code || 0),
+    user_id: req.authUser?.id ?? null,
+    user_role: req.authUser?.role || '',
+    message: String(message || 'Client runtime error').slice(0, 1200),
+    stack: String(stack || '').slice(0, 3000),
+    context: { component: String(component || '').slice(0, 120), extra: extra && typeof extra === 'object' ? extra : undefined },
+    ip_address: req.ip || '',
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/error-logs', requireSuperAdmin, (req, res) => {
+  const source = String(req.query.source || '').trim();
+  const level = String(req.query.level || '').trim();
+  const search = String(req.query.search || '').trim();
+  const limit = Math.min(200, Math.max(10, Number(req.query.limit || 100)));
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (source && source !== 'all') {
+    where.push('source = ?');
+    params.push(source);
+  }
+  if (level && level !== 'all') {
+    where.push('level = ?');
+    params.push(level);
+  }
+  if (search) {
+    where.push('(message LIKE ? OR path LIKE ? OR request_id LIKE ?)');
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const logs = db.prepare(`SELECT * FROM error_logs ${whereSql} ORDER BY id DESC LIMIT ?`).all(...params, limit);
+  const summary = db
+    .prepare(`SELECT source, level, COUNT(*) as count FROM error_logs GROUP BY source, level`)
+    .all();
+  res.json({ logs, summary });
+});
+
+app.delete('/api/admin/error-logs/:id', requireSuperAdmin, (req, res) => {
+  db.prepare(`DELETE FROM error_logs WHERE id = ?`).run(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/error-logs', requireSuperAdmin, (_req, res) => {
+  const info = db.prepare(`DELETE FROM error_logs`).run();
+  res.json({ ok: true, deleted: info.changes });
+});
+
 // Unknown /api/* routes return JSON 404 instead of SPA HTML fallback
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'مسیر API یافت نشد.' });
+});
+
+// Global Express Error Handler (JSON only, redacted logs, zero stack leaks)
+app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const requestId = crypto.randomBytes(6).toString('hex');
+  const status = Number(err?.status || err?.statusCode || (err?.type === 'entity.parse.failed' ? 400 : 500));
+  writeErrorLog({
+    source: 'backend',
+    level: status >= 500 ? 'critical' : 'warn',
+    request_id: requestId,
+    method: req.method,
+    path: req.originalUrl || req.path,
+    status_code: status,
+    user_id: req.authUser?.id ?? null,
+    user_role: req.authUser?.role || '',
+    message: err?.message || 'Unhandled server error',
+    stack: err?.stack || '',
+    ip_address: req.ip || '',
+  });
+  if (res.headersSent) return;
+  const userMessage =
+    err?.type === 'entity.parse.failed'
+      ? 'فرمت اطلاعات ارسالی (JSON) نامعتبر است.'
+      : status < 500 && err?.message
+        ? String(err.message)
+        : `خطای داخلی سرور رخ داد. کد پیگیری: ${requestId}`;
+  res.status(status).json({ error: userMessage, request_id: requestId });
 });
 
 // Start Express + Vite dev middleware (or static dist in prod)

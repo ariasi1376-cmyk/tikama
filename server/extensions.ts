@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import express from 'express';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
@@ -621,6 +621,21 @@ export function createExtensionsRouter(upload: multer.Multer) {
     });
   });
 
+  router.get('/api/events', (_req, res) => {
+    syncEventArchiveStates();
+    const events = db
+      .prepare(
+        `SELECT e.id, e.title, e.slug, e.city, e.venue_name, e.sale_status, e.is_archived,
+                c.name as category_name, c.slug as category_slug
+         FROM events e
+         JOIN categories c ON c.id = e.category_id
+         WHERE e.sale_status != 'draft'
+         ORDER BY e.is_archived ASC, e.id DESC`
+      )
+      .all();
+    res.json({ events });
+  });
+
   // Strict Online-Only Verified Bestsellers Ranking (counts ONLY real non-deleted paid online gateway tickets; excludes rep, guest, box_office, failed, cancelled, refunded, holds, views)
   router.get('/api/bestsellers', (_req, res) => {
     syncEventArchiveStates();
@@ -1224,7 +1239,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
     res.json({ draft: draft || null });
   });
 
-  router.post('/api/admin/event-drafts/save', requireSuperAdmin, (req, res) => {
+  const handleSaveEventDraft = (req: Request, res: Response) => {
     const { id, current_step, payload } = req.body || {};
     if (id) {
       db.prepare(`UPDATE event_drafts SET current_step = ?, payload_json = ?, updated_at = datetime('now') WHERE id = ? AND author_user_id = ?`).run(
@@ -1240,7 +1255,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
         .run(req.authUser!.id, Number(current_step || 1), JSON.stringify(payload || {}));
       res.json({ ok: true, id: Number(info.lastInsertRowid) });
     }
-  });
+  };
+  router.post('/api/admin/event-drafts/save', requireSuperAdmin, handleSaveEventDraft);
+  router.post('/api/admin/event-drafts', requireSuperAdmin, handleSaveEventDraft);
 
   router.post('/api/admin/events/wizard-commit', requireSuperAdmin, (req, res) => {
     const { draftId, event: ev, sessions, pricing, announcements, contentBlocks, ticketTemplate, publishMode } = req.body || {};
