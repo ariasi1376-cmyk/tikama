@@ -6,7 +6,7 @@ import { CPANEL_CONNECT_PHP_FILES } from './cpanelConnectPhp.ts';
 export const RELEASE_DIR = path.resolve(process.cwd(), 'release');
 export const INSTALLER_ZIP_PATH = path.join(RELEASE_DIR, 'TIKAMA-INSTALLER.zip');
 
-const MYSQL_MIGRATION_SQL = `-- TIKAMA (تیکاما) MySQL 8.0+ / MariaDB 10.6+ Complete Non-Destructive Schema
+const MYSQL_MIGRATION_SQL = `-- TIKAMA MySQL 8.0+ / MariaDB 10.6+ Complete Non-Destructive Schema
 -- Compatible with cPanel Shared Hosting (InnoDB, utf8mb4_unicode_ci)
 SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
@@ -952,6 +952,18 @@ CREATE TABLE IF NOT EXISTS newsletter_subscribers (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  migration_name VARCHAR(190) NOT NULL UNIQUE,
+  checksum CHAR(64) NOT NULL,
+  status ENUM('running','applied','failed') NOT NULL DEFAULT 'running',
+  statements_total INT NOT NULL DEFAULT 0,
+  statements_executed INT NOT NULL DEFAULT 0,
+  error_message TEXT NULL,
+  started_at DATETIME NOT NULL,
+  finished_at DATETIME NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
   ('app_version', '4.0.0'),
@@ -1278,38 +1290,161 @@ function parse_ini_bytes(string $val): int
 
 function split_sql_statements(string $sql): array
 {
-    $lines = preg_split('/\\R/', $sql) ?: [];
-    $clean = [];
-    foreach ($lines as $ln) {
-        $t = ltrim($ln);
-        if (str_starts_with($t, '--') || str_starts_with($t, '#')) continue;
-        $clean[] = $ln;
+    // Strip UTF-8 BOM if present and normalize line endings without regex \R
+    // (PCRE without /u treats byte 0x85 inside UTF-8 chars such as Persian 'م' as a newline!)
+    if (str_starts_with($sql, "\\xEF\\xBB\\xBF")) {
+        $sql = substr($sql, 3);
     }
-    $joined = implode("\\n", $clean);
+    $sql = str_replace(["\\r\\n", "\\r"], "\\n", $sql);
+
     $stmts = [];
     $buf = '';
     $inSingle = false;
     $inDouble = false;
+    $inBacktick = false;
+    $inLineComment = false;
+    $inBlockComment = false;
+    $keepBlockComment = false;
     $bs = chr(92);
-    $len = strlen($joined);
+    $bt = chr(96);
+    $len = strlen($sql);
+
     for ($i = 0; $i < $len; $i++) {
-        $ch = $joined[$i];
-        $prev = $i > 0 ? $joined[$i - 1] : '';
-        if ($ch === "'" && !$inDouble && $prev !== $bs) {
-            $inSingle = !$inSingle;
-        } elseif ($ch === '"' && !$inSingle && $prev !== $bs) {
-            $inDouble = !$inDouble;
-        } elseif ($ch === ';' && !$inSingle && !$inDouble) {
+        $ch = $sql[$i];
+        $next = ($i + 1 < $len) ? $sql[$i + 1] : '';
+
+        if ($inLineComment) {
+            if ($ch === "\\n") {
+                $inLineComment = false;
+                if ($buf !== '' && substr($buf, -1) !== "\\n") {
+                    $buf .= "\\n";
+                }
+            }
+            continue;
+        }
+
+        if ($inBlockComment) {
+            if ($keepBlockComment) {
+                $buf .= $ch;
+            }
+            if ($ch === '*' && $next === '/') {
+                if ($keepBlockComment) {
+                    $buf .= '/';
+                }
+                $inBlockComment = false;
+                $keepBlockComment = false;
+                $i++;
+            }
+            continue;
+        }
+
+        if ($inSingle) {
+            $buf .= $ch;
+            if ($ch === $bs && $i + 1 < $len) {
+                $buf .= $sql[$i + 1];
+                $i++;
+            } elseif ($ch === "'" && $next === "'") {
+                $buf .= "'";
+                $i++;
+            } elseif ($ch === "'") {
+                $inSingle = false;
+            }
+            continue;
+        }
+
+        if ($inDouble) {
+            $buf .= $ch;
+            if ($ch === $bs && $i + 1 < $len) {
+                $buf .= $sql[$i + 1];
+                $i++;
+            } elseif ($ch === '"' && $next === '"') {
+                $buf .= '"';
+                $i++;
+            } elseif ($ch === '"') {
+                $inDouble = false;
+            }
+            continue;
+        }
+
+        if ($inBacktick) {
+            $buf .= $ch;
+            if ($ch === $bt && $next === $bt) {
+                $buf .= $bt;
+                $i++;
+            } elseif ($ch === $bt) {
+                $inBacktick = false;
+            }
+            continue;
+        }
+
+        // Comment starts strictly outside quoted strings and identifiers
+        if ($ch === '-' && $next === '-' && ($i + 2 >= $len || $sql[$i + 2] === ' ' || $sql[$i + 2] === "\\t" || $sql[$i + 2] === "\\n")) {
+            $inLineComment = true;
+            $i++;
+            continue;
+        }
+        if ($ch === '#') {
+            $inLineComment = true;
+            continue;
+        }
+        if ($ch === '/' && $next === '*') {
+            $next2 = ($i + 2 < $len) ? $sql[$i + 2] : '';
+            $inBlockComment = true;
+            $keepBlockComment = ($next2 === '!');
+            if ($keepBlockComment) {
+                $buf .= '/*';
+            }
+            $i++;
+            continue;
+        }
+
+        if ($ch === "'") {
+            $inSingle = true;
+            $buf .= $ch;
+            continue;
+        }
+        if ($ch === '"') {
+            $inDouble = true;
+            $buf .= $ch;
+            continue;
+        }
+        if ($ch === $bt) {
+            $inBacktick = true;
+            $buf .= $ch;
+            continue;
+        }
+
+        if ($ch === ';') {
             $trimmed = trim($buf);
-            if ($trimmed !== '') $stmts[] = $trimmed;
+            if ($trimmed !== '') {
+                $stmts[] = $trimmed;
+            }
             $buf = '';
             continue;
         }
+
         $buf .= $ch;
     }
+
     $trimmed = trim($buf);
-    if ($trimmed !== '') $stmts[] = $trimmed;
-    return $stmts;
+    if ($trimmed !== '') {
+        $stmts[] = $trimmed;
+    }
+
+    $valid = [];
+    foreach ($stmts as $st) {
+        $cleanSt = ltrim($st);
+        if ($cleanSt === '') {
+            continue;
+        }
+        if (!preg_match('/^(?:(?:SET|CREATE|ALTER|INSERT|UPDATE|DELETE|DROP|REPLACE|TRUNCATE|USE|START|COMMIT|LOCK|UNLOCK|ANALYZE|OPTIMIZE)\\b|\\/\\*!)/i', $cleanSt)) {
+            $preview = mb_substr($cleanSt, 0, 120, 'UTF-8');
+            throw new RuntimeException("دستور نامعتبر یا غیرSQL در فایل Migration شناسایی شد: {$preview}");
+        }
+        $valid[] = $cleanSt;
+    }
+
+    return $valid;
 }
 
 function tikama_connect_pdo(string $host, string $port, string $db, string $user, string $pass): PDO
@@ -1472,18 +1607,29 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!is_array($c) || empty($c['name'])) {
             tikama_json(400, ['ok' => false, 'error' => 'اطلاعات اتصال دیتابیس در وضعیت فعلی یافت نشد. لطفاً به مرحله ۲ بازگردید.']);
         }
+        $pdo = null;
+        $activeMigration = '';
+        $executedCount = 0;
         try {
             $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
-            $sqlPath = $rootDir . '/database/migrations/001_tikama_schema.sql';
-            if (!is_file($sqlPath)) {
-                tikama_json(500, ['ok' => false, 'error' => 'فایل اسکیمای دیتابیس (001_tikama_schema.sql) در بسته یافت نشد.']);
-            }
-            $sqlRaw = (string)file_get_contents($sqlPath);
-            $stmts = split_sql_statements($sqlRaw);
-            $executedCount = 0;
-            foreach ($stmts as $st) {
-                $pdo->exec($st);
-                $executedCount++;
+            $pdo->exec(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    migration_name VARCHAR(190) NOT NULL UNIQUE,
+                    checksum CHAR(64) NOT NULL,
+                    status ENUM('running','applied','failed') NOT NULL DEFAULT 'running',
+                    statements_total INT NOT NULL DEFAULT 0,
+                    statements_executed INT NOT NULL DEFAULT 0,
+                    error_message TEXT NULL,
+                    started_at DATETIME NOT NULL,
+                    finished_at DATETIME NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+            );
+
+            $migFiles = glob($rootDir . '/database/migrations/*.sql') ?: [];
+            sort($migFiles, SORT_NATURAL);
+            if (empty($migFiles)) {
+                tikama_json(500, ['ok' => false, 'error' => 'هیچ فایل Migration در مسیر database/migrations یافت نشد.']);
             }
 
             $requiredTables = [
@@ -1491,8 +1637,59 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'categories', 'hall_maps', 'events', 'event_sessions', 'hall_seats', 'orders', 'tickets',
                 'ticket_number_registry', 'ticket_checkins', 'payment_gateways', 'payment_transactions',
                 'sms_gateways', 'sms_templates', 'contacts', 'contact_event_links',
-                'sms_campaigns', 'sms_campaign_recipients',
+                'sms_campaigns', 'sms_campaign_recipients', 'newsletter_subscribers', 'schema_migrations',
             ];
+            $existingBefore = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+            $hasAllCoreBefore = empty(array_diff($requiredTables, $existingBefore));
+
+            $appliedMigrations = [];
+            $skippedMigrations = [];
+
+            foreach ($migFiles as $sqlPath) {
+                $migName = basename($sqlPath);
+                $activeMigration = $migName;
+                $sqlRaw = (string)file_get_contents($sqlPath);
+                $checksum = hash('sha256', $sqlRaw);
+
+                $chkMig = $pdo->prepare('SELECT status, checksum FROM schema_migrations WHERE migration_name = ? LIMIT 1');
+                $chkMig->execute([$migName]);
+                $prevMig = $chkMig->fetch();
+
+                if ($prevMig && $prevMig['status'] === 'applied' && $prevMig['checksum'] === $checksum && $hasAllCoreBefore) {
+                    $skippedMigrations[] = $migName;
+                    continue;
+                }
+
+                $stmts = split_sql_statements($sqlRaw);
+                $totalInFile = count($stmts);
+
+                $trackStart = $pdo->prepare(
+                    "INSERT INTO schema_migrations (migration_name, checksum, status, statements_total, statements_executed, error_message, started_at, finished_at)
+                     VALUES (?, ?, 'running', ?, 0, NULL, NOW(), NULL)
+                     ON DUPLICATE KEY UPDATE checksum = VALUES(checksum), status = 'running', statements_total = VALUES(statements_total), statements_executed = 0, error_message = NULL, started_at = NOW(), finished_at = NULL"
+                );
+                $trackStart->execute([$migName, $checksum, $totalInFile]);
+
+                $executedInFile = 0;
+                foreach ($stmts as $idx => $st) {
+                    try {
+                        $pdo->exec($st);
+                        $executedInFile++;
+                        $executedCount++;
+                    } catch (Throwable $stmtErr) {
+                        $stmtPreview = preg_replace('/\\s+/u', ' ', mb_substr($st, 0, 180, 'UTF-8')) ?? '';
+                        $errDetail = "Migration {$migName} failed at statement #" . ($idx + 1) . " ({$stmtPreview}): " . $stmtErr->getMessage();
+                        $failStmt = $pdo->prepare("UPDATE schema_migrations SET status = 'failed', statements_executed = ?, error_message = ?, finished_at = NOW() WHERE migration_name = ?");
+                        $failStmt->execute([$executedInFile, $errDetail, $migName]);
+                        throw new RuntimeException($errDetail, 0, $stmtErr);
+                    }
+                }
+
+                $doneStmt = $pdo->prepare("UPDATE schema_migrations SET status = 'applied', statements_executed = ?, error_message = NULL, finished_at = NOW() WHERE migration_name = ?");
+                $doneStmt->execute([$executedInFile, $migName]);
+                $appliedMigrations[] = $migName;
+            }
+
             $existingTables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
             $missing = array_values(array_diff($requiredTables, $existingTables));
             if (!empty($missing)) {
@@ -1508,6 +1705,8 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'tables_count' => count($existingTables),
                 'executed_statements' => $executedCount,
                 'index_count' => $indexCount,
+                'applied_migrations' => $appliedMigrations,
+                'skipped_migrations' => $skippedMigrations,
             ];
             $state['max_completed_step'] = max((int)$state['max_completed_step'], 3);
             $state['current_step'] = 4;
@@ -1518,10 +1717,18 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'tables_count' => count($existingTables),
                 'executed_statements' => $executedCount,
                 'index_count' => $indexCount,
+                'applied_migrations' => $appliedMigrations,
+                'skipped_migrations' => $skippedMigrations,
                 'next_step' => 4,
             ]);
         } catch (Throwable $e) {
-            tikama_log('Migration failed: ' . $e->getMessage(), $logFile);
+            if ($pdo instanceof PDO) {
+                try {
+                    $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+                } catch (Throwable) {
+                }
+            }
+            tikama_log('Migration failed' . ($activeMigration !== '' ? " [{$activeMigration}]" : '') . ': ' . $e->getMessage(), $logFile);
             tikama_json(500, ['ok' => false, 'error' => 'خطا در ساخت جداول دیتابیس: ' . $e->getMessage()]);
         }
     }
