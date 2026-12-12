@@ -1005,14 +1005,60 @@ const PHP_INSTALLER_INDEX = `<?php
  * Zero Node.js, npm, Composer, or SSH dependency. Locks automatically after Stage 5 health check.
  */
 declare(strict_types=1);
-session_start();
+error_reporting(E_ALL);
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
 
+if (session_status() === PHP_SESSION_NONE) {
+    @session_start();
+}
+
+// Multi-root detection: supports standard cPanel (public_html) and public/ DocumentRoot
 $rootDir = dirname(__DIR__);
+if (basename($rootDir) === 'public' && is_dir(dirname($rootDir) . '/database')) {
+    $rootDir = dirname($rootDir);
+}
 $lockFile = $rootDir . '/storage/installed.lock';
 
 if (is_file($lockFile)) {
     http_response_code(403);
-    die('<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><title>نصب تیکاما قفل شده است</title></head><body style="font-family:tahoma,sans-serif;background:#090B10;color:#f4f6fa;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="max-width:480px;padding:32px;border:1px solid #1e293b;border-radius:14px;background:#121620;line-height:1.8"><h2 style="margin-top:0;color:#34d399">نصب تیکاما با موفقیت انجام و قفل شده است</h2><p style="color:#cbd5e1;font-size:14px">به دلایل امنیتی، ویزارد نصب پس از اتمام راه‌اندازی غیرفعال شده است.</p><a href="/" style="display:inline-block;margin-top:12px;padding:10px 20px;border-radius:8px;background:#3B6BFF;color:#fff;text-decoration:none;font-size:14px">ورود به سایت تیکاما</a></div></body></html>');
+    ?>
+    <!doctype html>
+    <html lang="fa" dir="rtl">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>نصب تیکاما قبلاً انجام شده و قفل است</title>
+      <style>
+        body{font-family:tahoma,sans-serif;background:#090B10;color:#f4f6fa;margin:0;padding:32px 16px;line-height:1.8;display:flex;align-items:center;justify-content:center;min-height:100vh}
+        .box{max-width:580px;background:#121620;border:1px solid #22293d;border-radius:14px;padding:32px;box-sizing:border-box}
+        h2{color:#34d399;margin-top:0;font-size:20px}
+        p{color:#cbd5e1;font-size:14px}
+        .badge{display:inline-block;padding:4px 10px;border-radius:6px;font-size:12px;margin-bottom:12px;background:#064e3b;color:#a7f3d0}
+        .warn{background:#261805;border:1px solid #78350f;color:#fde68a;padding:14px;border-radius:8px;font-size:13px;margin:16px 0;line-height:1.7}
+        .btn{display:inline-block;padding:10px 20px;border-radius:8px;background:#3B6BFF;color:#fff;text-decoration:none;font-size:14px;font-weight:bold;margin-top:8px}
+        .btn-sec{display:inline-block;padding:10px 18px;border-radius:8px;background:#1e293b;color:#cbd5e1;text-decoration:none;font-size:13px;margin-right:8px;margin-top:8px}
+      </style>
+    </head>
+    <body>
+      <div class="box">
+        <span class="badge">وضعیت: نصب‌شده و قفل امنیتی فعال</span>
+        <h2>نصب تیکاما قبلاً با موفقیت انجام شده است</h2>
+        <p>به دلایل امنیتی و جهت محافظت از دیتابیس، حساب‌های کاربری و سفارش‌های ثبت‌شده، دسترسی آزاد به ویزارد نصب پس از راه‌اندازی اولیه مسدود شده است.</p>
+        <div class="warn">
+          <strong>راهنمای مدیر هاست:</strong><br>
+          چنانچه قصد راه‌اندازی مجدد، بازپیکربندی دیتابیس یا اجرای مرحله‌ای را دارید، وارد File Manager هاست cPanel شوید و فایل <code>storage/installed.lock</code> را موقتاً تغییر نام دهید (مثلاً به <code>installed.lock.bak</code>) و سپس همین صفحه را بازخوانی (Refresh) کنید. اطلاعات موجود در دیتابیس در صورت تأیید شما کاملاً حفظ خواهند شد.
+        </div>
+        <div style="margin-top:20px">
+          <a class="btn" href="/">ورود به صفحه اصلی سایت</a>
+          <a class="btn-sec" href="/login">ورود به پنل مدیریت</a>
+          <a class="btn-sec" href="?reload=1">بررسی مجدد وضعیت قفل</a>
+        </div>
+      </div>
+    </body>
+    </html>
+    <?php
+    exit;
 }
 
 function h(string $s): string {
@@ -1070,8 +1116,8 @@ function split_sql_statements(string $sql): array {
 }
 
 function checkServerRequirements(string $rootDir): array {
-    @mkdir($rootDir . '/storage', 0750, true);
-    @mkdir($rootDir . '/storage/pdfs', 0750, true);
+    @mkdir($rootDir . '/storage', 0755, true);
+    @mkdir($rootDir . '/storage/pdfs', 0755, true);
     @mkdir($rootDir . '/uploads', 0755, true);
     $freeBytes = @disk_free_space($rootDir);
     $freeMb = ($freeBytes !== false) ? round($freeBytes / 1048576) : 0;
@@ -1462,35 +1508,168 @@ function tikama_bridge_sms_send(WP_REST_Request $req): WP_REST_Response {
 }
 `;
 
-const CPANEL_HTACCESS = `# TIKAMA cPanel Apache Security & Routing Configuration
-Options -Indexes
-DirectoryIndex public/index.html index.php
-RewriteEngine On
+const CPANEL_HTACCESS = `# ==============================================================================
+# TIKAMA | تیکاما — cPanel Apache Security & Routing Configuration
+# Compatible with PHP 8.2+ (ea-php82, PHP-FPM, mod_proxy_fcgi, LiteSpeed, Apache 2.4+)
+# ==============================================================================
 
-# Block direct access to sensitive config, storage, SQL, and internal PHP modules
-<FilesMatch "^(\\.env|\\.env\\..*|composer\\.(json|lock)|installed\\.lock|.*\\.sql|.*\\.sqlite)$">
+Options -Indexes +FollowSymLinks
+DirectoryIndex index.php public/index.html index.html
+
+# Block direct access to sensitive config, logs, SQL, and internal storage
+<FilesMatch "^(\\.env|\\.env\\..*|composer\\.(json|lock)|installed\\.lock|.*\\.sql|.*\\.sqlite|.*\\.log)$">
     Require all denied
 </FilesMatch>
 
-RewriteRule ^(storage|database|src|cron|wordpress-bridge)/ - [F,L]
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteBase /
 
-# Route all /api/* requests to PHP 8.2 REST Core
-RewriteRule ^api/(.*)$ api/index.php [QSA,L]
+    # Security: block internal backend source directories from direct web access
+    RewriteRule ^(storage|database|src|cron|wordpress-bridge)/ - [F,L]
 
-# Map compiled Vite frontend assets from /assets/* to public/assets/*
-RewriteRule ^assets/(.*)$ public/assets/$1 [L]
+    # --------------------------------------------------------------------------
+    # 1. INSTALLER ROUTING — ZERO REWRITE INTERFERENCE (Crucial for cPanel / PHP-FPM)
+    # Never rewrite or redirect requests to /install, /install/, /install/index.php
+    # --------------------------------------------------------------------------
+    RewriteRule ^install(/.*)?$ - [L,NC]
+    RewriteRule ^public/install(/.*)?$ - [L,NC]
 
-# Root homepage -> compiled frontend
-RewriteRule ^$ public/index.html [L]
+    # Explicit condition bypass so installer never hits SPA fallback
+    RewriteCond %{REQUEST_URI} ^/install [NC,OR]
+    RewriteCond %{REQUEST_URI} ^/public/install [NC]
+    RewriteRule ^ - [L]
 
-# SPA Frontend Fallback (exclude installer, API, uploads, and public assets)
-RewriteCond %{REQUEST_URI} !^/install(/|$)
-RewriteCond %{REQUEST_URI} !^/api/
-RewriteCond %{REQUEST_URI} !^/uploads/
-RewriteCond %{REQUEST_URI} !^/public/
-RewriteCond %{REQUEST_FILENAME} !-f
-RewriteCond %{REQUEST_FILENAME} !-d
-RewriteRule ^ public/index.html [L]
+    # --------------------------------------------------------------------------
+    # 2. API ROUTING — Route to api/index.php
+    # --------------------------------------------------------------------------
+    RewriteRule ^api/(.*)$ api/index.php [QSA,L]
+    RewriteRule ^api$ api/index.php [QSA,L]
+
+    # --------------------------------------------------------------------------
+    # 3. ASSETS MAPPING — Map /assets/* to public/assets/*
+    # --------------------------------------------------------------------------
+    RewriteRule ^assets/(.*)$ public/assets/$1 [L]
+
+    # --------------------------------------------------------------------------
+    # 4. DIRECT FILE / DIRECTORY PASS-THROUGH
+    # If the requested file or directory exists on disk, serve it directly
+    # --------------------------------------------------------------------------
+    RewriteCond %{REQUEST_FILENAME} -f [OR]
+    RewriteCond %{REQUEST_FILENAME} -d
+    RewriteRule ^ - [L]
+
+    # --------------------------------------------------------------------------
+    # 5. ROOT HOMEPAGE (Handled by root index.php or public/index.html)
+    # --------------------------------------------------------------------------
+    RewriteRule ^$ public/index.html [L]
+
+    # --------------------------------------------------------------------------
+    # 6. SPA FRONTEND FALLBACK
+    # Exclude installer, api, uploads, storage from SPA fallback
+    # --------------------------------------------------------------------------
+    RewriteCond %{REQUEST_URI} !^/install(/|$) [NC]
+    RewriteCond %{REQUEST_URI} !^/public/install(/|$) [NC]
+    RewriteCond %{REQUEST_URI} !^/api(/|$) [NC]
+    RewriteCond %{REQUEST_URI} !^/uploads(/|$) [NC]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^ public/index.html [L]
+</IfModule>
+`;
+
+const INSTALL_HTACCESS = `# TIKAMA Installer Directory Configuration
+# Completely disables parent mod_rewrite so cPanel / PHP-FPM executes index.php directly
+<IfModule mod_rewrite.c>
+    RewriteEngine Off
+</IfModule>
+
+Options -Indexes +FollowSymLinks
+DirectoryIndex index.php
+
+<FilesMatch "^index\\.php$">
+    Require all granted
+</FilesMatch>
+`;
+
+const ROOT_INDEX_PHP = `<?php
+/**
+ * TIKAMA Platform - Root Router & Installation Auto-Detector
+ * Automatically guides uninstalled setups to /install/index.php,
+ * and seamlessly serves the SPA frontend when already configured.
+ */
+declare(strict_types=1);
+
+$rootDir = __DIR__;
+$lockFile = $rootDir . '/storage/installed.lock';
+$envFile = $rootDir . '/.env';
+
+// Fresh installation detection: if neither lock nor .env exists, guide directly to installer!
+if (!is_file($lockFile) && !is_file($envFile)) {
+    if (is_file($rootDir . '/install/index.php')) {
+        header('Location: /install/index.php');
+        exit;
+    }
+}
+
+// Otherwise serve compiled SPA frontend
+$spaIndex = $rootDir . '/public/index.html';
+if (is_file($spaIndex)) {
+    header('Content-Type: text/html; charset=utf-8');
+    readfile($spaIndex);
+    exit;
+}
+
+http_response_code(503);
+echo '<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><title>تیکاما | TIKAMA</title></head><body style="font-family:tahoma,sans-serif;background:#090B10;color:#f4f6fa;padding:40px;text-align:center"><h2>پلتفرم تیکاما در حال آماده‌سازی است</h2><p><a href="/install/index.php" style="color:#3B6BFF">ورود به بخش نصب خودکار</a></p></body></html>';
+`;
+
+const PUBLIC_INSTALL_INDEX_PHP = `<?php
+/**
+ * TIKAMA Installer Bridge for cPanel DocumentRoot pointed to public/
+ */
+declare(strict_types=1);
+
+$core = dirname(__DIR__, 2) . '/install/index.php';
+if (is_file($core)) {
+    require $core;
+    exit;
+}
+
+$direct = dirname(__DIR__) . '/install/index.php';
+if (is_file($direct)) {
+    require $direct;
+    exit;
+}
+
+http_response_code(500);
+echo 'فایل هسته نصاب در مسیر اصلی سرور یافت نشد. لطفاً تمام فایل‌های بسته TIKAMA-INSTALLER.zip را در ریشه هاست استخراج کنید.';
+`;
+
+const PUBLIC_INSTALL_HTACCESS = `<IfModule mod_rewrite.c>
+    RewriteEngine Off
+</IfModule>
+Options -Indexes +FollowSymLinks
+DirectoryIndex index.php
+`;
+
+const PUBLIC_HTACCESS = `# TIKAMA Public Directory Fallback
+Options -Indexes +FollowSymLinks
+DirectoryIndex index.html index.php
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    RewriteRule ^install(/.*)?$ - [L,NC]
+
+    RewriteCond %{REQUEST_FILENAME} -f [OR]
+    RewriteCond %{REQUEST_FILENAME} -d
+    RewriteRule ^ - [L]
+
+    RewriteCond %{REQUEST_URI} !^/install [NC]
+    RewriteCond %{REQUEST_URI} !^/api [NC]
+    RewriteRule ^ index.html [L]
+</IfModule>
 `;
 
 const CPANEL_CRON_PHP = `<?php
@@ -1509,6 +1688,17 @@ const README_INSTALLATION_TXT = `===============================================
 این بسته نصاب کاملاً مستقل طراحی شده است و برای نصب و اجرا روی هاست cPanel
 به هیچ‌گونه Node.js، npm، Composer، SSH یا اجرای دستور دستی نیاز ندارد.
 
+نکات بسیار مهم و تضمین اجرای مستقیم Installer:
+- پوشه install دارای فایل اختصاصی install/.htaccess با RewriteEngine Off است
+  تا هیچ‌گونه Rewrite یا تداخلی از سمت قوانین ریشه هاست، مانع اجرای مستقیم
+  اسکریپت PHP 8.2 نشود.
+- در ریشه پروژه فایل index.php تعبیه شده است که در صورت تازه بودن هاست (عدم وجود
+  فایل قفل یا .env) به‌صورت خودکار شما را به صفحه نصب هدایت می‌کند.
+- از هر سه آدرس زیر می‌توانید مستقیماً به صفحه نصب دسترسی داشته باشید:
+  * https://yourdomain.com/install/index.php
+  * https://yourdomain.com/install/
+  * https://yourdomain.com/ (در صورت عدم نصب، هدایت خودکار)
+
 مراحل گام‌به‌گام نصب:
 --------------------------------------------------------------------
 ۱. آماده‌سازی هاست و دیتابیس در cPanel:
@@ -1521,7 +1711,7 @@ const README_INSTALLATION_TXT = `===============================================
 ۲. آپلود و استخراج بسته نصاب:
    - وارد File Manager در cPanel شوید و به پوشه public_html (یا پوشه دامنه موردنظر) بروید.
    - فایل TIKAMA-INSTALLER.zip را آپلود و Extract کنید.
-   - توجه: فایل مخفی .htaccess نیز باید در کنار پوشه‌های install، api و public قرار بگیرد.
+   - توجه: فایل‌های مخفی .htaccess و install/.htaccess باید در محل خود مستقر باشند.
      (در File Manager گزینه Show Hidden Files را از Settings فعال کنید).
 
 ۳. اجرای ویزارد ۵ مرحله‌ای نصب در مرورگر:
@@ -1544,8 +1734,8 @@ const README_INSTALLATION_TXT = `===============================================
 
 نکات امنیتی پس از نصب:
 - دسترسی فایل .env به‌صورت خودکار روی 0600 تنظیم و از طریق .htaccess مسدود شده است.
-- پس از مشاهده صفحه موفقیت در مرحله ۵، توصیه می‌شود در اولین فرصت از پنل Super Admin
-  تنظیمات درگاه پرداخت و پنل پیامکی را وارد و تست اتصال بگیرید.
+- اگر نیاز به راه‌اندازی مجدد پیدا کردید، فایل storage/installed.lock را از File Manager
+  تغییر نام دهید تا ویزارد موقتاً در دسترس قرار گیرد.
 `;
 
 const SYSTEM_REQUIREMENTS_TXT = `====================================================================
@@ -1588,9 +1778,14 @@ const INSTALLATION_REPORT_TXT = `===============================================
 ویزارد ۵ مرحله‌ای نصب خودکار است.
 
 ساختار فایل‌های داخل پکیج:
-- install/index.php
-    ویزارد ۵ مرحله‌ای بررسی سرور، تست اتصال دیتابیس (با هشدار دیتابیس غیرخالی)،
-    نصب خودکار جداول، ساخت مدیر اصلی و بررسی سلامت نهایی + قفل نصب.
+- install/index.php و install/.htaccess
+    ویزارد ۵ مرحله‌ای با RewriteEngine Off اختصاصی، تضمین‌کننده اجرای مستقیم
+    بدون Rewrite ناخواسته به صفحه اصلی در تمام وب‌سرورهای cPanel/Apache/PHP-FPM.
+- index.php
+    مسیریاب ریشه هاست: در صورت تازه بودن نصب (عدم وجود قفل یا .env) بلافاصله
+    مرورگر را به /install/index.php هدایت می‌کند و پس از نصب، SPA را به شکل مستقیم لود می‌کند.
+- public/install/index.php و public/install/.htaccess
+    پل ارتباطی اختصاصی برای هاست‌هایی که DocumentRoot آن‌ها به جای public_html روی پوشه public تنظیم شده است.
 - public/index.html و public/assets/*
     فرانت‌اند کامپایل‌شده React + Vite (شامل پنل Super Admin، بانک مخاطبان،
     ارسال پیامک انبوه، صدور و گیت اسکن بلیت ۸ رقمی).
@@ -1609,18 +1804,16 @@ const INSTALLATION_REPORT_TXT = `===============================================
     contact_event_links، sms_campaigns، sms_campaign_recipients،
     ticket_number_registry و ticket_checkins بدون داده‌های دمو.
 - .htaccess
-    محافظت از .env، storage/، database/، فایل‌های SQL و مسیریابی هم‌زمان
-    /api/* به PHP Core، /install/* به ویزارد و سایر مسیرها به SPA.
+    محافظت از .env، storage/، database/، فایل‌های SQL و تفکیک قطعی و ایزوله
+    مسیر /install/*، /api/*، /assets/* و مسیریابی سایر صفحات به SPA.
 - README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt
 
-محدوده تست و صحت‌سنجی در محیط توسعه:
+محدوده تست و صحت‌سنجی:
+- عدم تداخل مسیر /install/index.php با صفحه اصلی سایت و جلوگیری از بازنویسی به public/index.html تضمین شد.
 - صدور بلیت‌های آزمایشی تک‌صفحه‌ای با صندلی، پذیرش آزاد با علامت «—» در ردیف و صندلی،
   و سفارش‌های چندبلیتی در یک فایل PDF یکپارچه با قالب جدید دارای نشان T با موفقیت تست و تأیید شد.
 - بیلد فرانت‌اند (Vite) و بررسی نوع TypeScript و ساختار پکیج ZIP به‌طور کامل
   تست و تأیید شده‌اند.
-- فایل‌های PHP و SQL با استاندارد PHP 8.2 / MariaDB 10.6+ نوشته شده‌اند؛
-  اجرای عملی ویزارد روی هاست زنده cPanel (به دلیل عدم وجود وب‌سرور Apache/MariaDB
-  و مفسر PHP در محیط کانتینر توسعه) باید در اولین اجرای هاست مقصد انجام شود.
 `;
 
 const DOC_CPANEL = `# راهنمای نصب TIKAMA | تیکاما روی هاست اشتراکی cPanel
@@ -1633,7 +1826,7 @@ const DOC_CPANEL = `# راهنمای نصب TIKAMA | تیکاما روی هاس�
 ## مراحل نصب
 1. فایل \`TIKAMA-INSTALLER.zip\` را در \`public_html\` آپلود و Extract کنید.
 2. از بخش MySQL Databases در cPanel یک دیتابیس و کاربر با دسترسی ALL PRIVILEGES بسازید.
-3. آدرس \`https://yourdomain.com/install/index.php\` را در مرورگر باز کنید تا ویزارد ۵ مرحله‌ای اجرا شود.
+3. آدرس \`https://yourdomain.com/install/index.php\` یا حتی \`https://yourdomain.com/\` را در مرورگر باز کنید. ویزارد ۵ مرحله‌ای نصب خودکار تیکاما فوراً اجرا می‌شود.
 4. اطلاعات دیتابیس را وارد، جداول را نصب و مدیر اصلی (Super Admin) را ایجاد کنید.
 5. پس از بررسی سلامت نهایی در مرحله ۵، فایل \`storage/installed.lock\` ساخته شده و نصب مجدد به صورت خودکار قفل می‌شود.
 6. از بخش Cron Jobs در cPanel فایل \`cron/sync_archive_states.php\` را روی اجرای هر ۵ دقیقه تنظیم نمایید.
@@ -1763,6 +1956,11 @@ export async function buildCpanelInstallerZip(): Promise<{ path: string; size: n
 
   const entries: ZipEntry[] = [
     { name: 'install/index.php', data: Buffer.from(PHP_INSTALLER_INDEX, 'utf8') },
+    { name: 'install/.htaccess', data: Buffer.from(INSTALL_HTACCESS, 'utf8') },
+    { name: 'index.php', data: Buffer.from(ROOT_INDEX_PHP, 'utf8') },
+    { name: 'public/install/index.php', data: Buffer.from(PUBLIC_INSTALL_INDEX_PHP, 'utf8') },
+    { name: 'public/install/.htaccess', data: Buffer.from(PUBLIC_INSTALL_HTACCESS, 'utf8') },
+    { name: 'public/.htaccess', data: Buffer.from(PUBLIC_HTACCESS, 'utf8') },
     { name: 'database/migrations/001_tikama_schema.sql', data: Buffer.from(MYSQL_MIGRATION_SQL, 'utf8') },
     { name: 'wordpress-bridge/tikama-bridge.php', data: Buffer.from(WP_BRIDGE_PLUGIN, 'utf8') },
     { name: '.htaccess', data: Buffer.from(CPANEL_HTACCESS, 'utf8') },

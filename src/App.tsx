@@ -465,6 +465,13 @@ export default function App() {
   const syncViewFromLocation = () => {
     const pathname = window.location.pathname;
     const params = new URLSearchParams(window.location.search);
+
+    // If browser ever lands on /install within the SPA bundle, force-forward directly to the PHP self-installer
+    if (pathname === '/install' || pathname.startsWith('/install/')) {
+      window.location.replace('/install/index.php');
+      return;
+    }
+
     if (pathname === '/superadmin' || pathname.startsWith('/superadmin/')) {
       setView({ type: 'admin' });
       return;
