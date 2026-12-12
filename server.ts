@@ -4904,8 +4904,11 @@ app.use('/api', (_req, res) => {
 
 // Start Express + Vite dev middleware (or static dist in prod)
 async function startServer() {
-  // Ensure release/TIKAMA-INSTALLER.zip exists for deliverable readiness
-  buildCpanelInstallerZip().catch(() => {});
+  // Ensure release/TIKAMA-INSTALLER.zip exists without overwriting a full ZIP when dist/ is absent
+  const startupDistDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(startupDistDir) || !fs.existsSync(INSTALLER_ZIP_PATH)) {
+    buildCpanelInstallerZip().catch(() => {});
+  }
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

@@ -976,11 +976,15 @@ INSERT IGNORE INTO wp_bridge_config (id) VALUES (1);
 INSERT IGNORE INTO homepage_intro_settings (id) VALUES (1);
 
 INSERT INTO header_menus (label, target_type, target_value, sort_order)
-SELECT 'رویدادها', 'view', 'events', 1 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
-UNION ALL SELECT 'تئاتر', 'category', 'theater', 2 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
-UNION ALL SELECT 'کنسرت', 'category', 'concert', 3 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
-UNION ALL SELECT 'نمایشگاه', 'category', 'exhibition', 4 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus)
-UNION ALL SELECT 'جشنواره', 'category', 'festival', 5 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM header_menus);
+SELECT v.label, v.target_type, v.target_value, v.sort_order
+FROM (
+  SELECT 'رویدادها' AS label, 'view' AS target_type, 'events' AS target_value, 1 AS sort_order
+  UNION ALL SELECT 'تئاتر', 'category', 'theater', 2
+  UNION ALL SELECT 'کنسرت', 'category', 'concert', 3
+  UNION ALL SELECT 'نمایشگاه', 'category', 'exhibition', 4
+  UNION ALL SELECT 'جشنواره', 'category', 'festival', 5
+) AS v
+WHERE NOT EXISTS (SELECT 1 FROM header_menus LIMIT 1);
 
 INSERT IGNORE INTO homepage_sections (section_key, title, subtitle, sort_order) VALUES
   ('hero', 'ویترین ویژه تیکاما', 'تجربه‌های برگزیده فرهنگی و هنری', 1),
@@ -1288,6 +1292,11 @@ function parse_ini_bytes(string $val): int
     };
 }
 
+function tikama_substr(string $s, int $start, int $len): string
+{
+    return function_exists('mb_substr') ? mb_substr($s, $start, $len, 'UTF-8') : substr($s, $start, $len);
+}
+
 function split_sql_statements(string $sql): array
 {
     // Strip UTF-8 BOM if present and normalize line endings without regex \R
@@ -1438,7 +1447,7 @@ function split_sql_statements(string $sql): array
             continue;
         }
         if (!preg_match('/^(?:(?:SET|CREATE|ALTER|INSERT|UPDATE|DELETE|DROP|REPLACE|TRUNCATE|USE|START|COMMIT|LOCK|UNLOCK|ANALYZE|OPTIMIZE)\\b|\\/\\*!)/i', $cleanSt)) {
-            $preview = mb_substr($cleanSt, 0, 120, 'UTF-8');
+            $preview = tikama_substr($cleanSt, 0, 120);
             throw new RuntimeException("دستور نامعتبر یا غیرSQL در فایل Migration شناسایی شد: {$preview}");
         }
         $valid[] = $cleanSt;
@@ -1677,7 +1686,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                         $executedInFile++;
                         $executedCount++;
                     } catch (Throwable $stmtErr) {
-                        $stmtPreview = preg_replace('/\\s+/u', ' ', mb_substr($st, 0, 180, 'UTF-8')) ?? '';
+                        $stmtPreview = preg_replace('/\\s+/u', ' ', tikama_substr($st, 0, 180)) ?? '';
                         $errDetail = "Migration {$migName} failed at statement #" . ($idx + 1) . " ({$stmtPreview}): " . $stmtErr->getMessage();
                         $failStmt = $pdo->prepare("UPDATE schema_migrations SET status = 'failed', statements_executed = ?, error_message = ?, finished_at = NOW() WHERE migration_name = ?");
                         $failStmt->execute([$executedInFile, $errDetail, $migName]);
