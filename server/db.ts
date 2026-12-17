@@ -1166,6 +1166,7 @@ export function initDatabase() {
       code TEXT UNIQUE NOT NULL,
       type TEXT NOT NULL CHECK (type IN ('percent', 'fixed')),
       value INTEGER NOT NULL,
+      max_discount_toman INTEGER NOT NULL DEFAULT 0,
       event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
       rep_id INTEGER REFERENCES sales_representatives(id) ON DELETE SET NULL,
       max_uses INTEGER NOT NULL DEFAULT 100,
@@ -1785,6 +1786,7 @@ function runNonDestructiveMigrations() {
   ensureColumn('events', 'archived_at', "TEXT DEFAULT ''");
 
   // PDF & Ticket Numbering Phase: Shared 8-digit purely numeric ticket number per order/batch + check-in log (lossless!)
+  ensureColumn('discounts', 'max_discount_toman', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('orders', 'ticket_number', "TEXT DEFAULT ''");
   ensureColumn('orders', 'pdf_generated_at', 'TEXT');
   ensureColumn('tickets', 'ticket_number', "TEXT DEFAULT ''");

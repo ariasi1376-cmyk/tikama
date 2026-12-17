@@ -389,6 +389,122 @@ function tikama_handle_admin_events_routes(
         tikama_json_response(200, ['events' => $events, 'categories' => $cats]);
     }
 
+    if ($method === 'POST' && $path === '/api/admin/events') {
+        $u = tikama_require_super_admin($authUser);
+        $b = tikama_json_body();
+        if (empty($b['title']) || empty($b['category_id']) || empty($b['venue_name']) || empty($b['city'])) {
+            tikama_json_response(400, ['error' => 'عنوان، دسته‌بندی، سالن و شهر رویداد الزامی هستند.']);
+        }
+        $slug = trim((string)($b['slug'] ?? '')) ?: (tikama_slugify((string)$b['title']) . '-' . bin2hex(random_bytes(2)));
+        $cover = (string)($b['cover_image'] ?? '/assets/aistudio/placeholder.jpg');
+        $hallMapId = !empty($b['hall_map_id']) ? (int)$b['hall_map_id'] : null;
+        $hallMap = $hallMapId ? $pdo->query("SELECT * FROM hall_maps WHERE id = {$hallMapId}")->fetch(PDO::FETCH_ASSOC) : null;
+        $hasSeatMap = !empty($b['has_seat_map']) || $hallMap ? 1 : 0;
+        $basePrice = (int)($b['base_price_toman'] ?? 350000);
+        $startDate = (string)($b['start_date'] ?? date('Y-m-d'));
+        $endDate = (string)($b['end_date'] ?? $startDate);
+        $jalaliLabel = (string)($b['jalali_date_label'] ?? tikama_to_jalali_date());
+
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare(
+                'INSERT INTO events (title, slug, category_id, organizer, director, artists, cover_image, poster_image, summary, description, hall_map_id, venue_source, venue_name, complex_name, province, city, district, address, postal_code, venue_phone, venue_description, neshan_code, neshan_url, geo_lat, geo_lng, start_date, end_date, jalali_date_label, duration_minutes, age_limit, rules, contact_info, total_capacity, base_price_toman, has_seat_map, sale_status, is_featured, is_bestseller, is_recommended, is_special_offer, seo_title, seo_description)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            )->execute([
+                trim((string)$b['title']),
+                $slug,
+                (int)$b['category_id'],
+                (string)($b['organizer'] ?? ''),
+                (string)($b['director'] ?? ''),
+                (string)($b['artists'] ?? ''),
+                $cover,
+                (string)($b['poster_image'] ?? $cover),
+                (string)($b['summary'] ?? ''),
+                (string)($b['description'] ?? ($b['summary'] ?? '')),
+                $hallMapId,
+                (string)($b['venue_source'] ?? 'saved'),
+                trim((string)$b['venue_name']),
+                (string)($b['complex_name'] ?? ''),
+                (string)($b['province'] ?? ''),
+                trim((string)$b['city']),
+                (string)($b['district'] ?? ''),
+                (string)($b['address'] ?? $b['venue_name']),
+                (string)($b['postal_code'] ?? ''),
+                (string)($b['venue_phone'] ?? ''),
+                (string)($b['venue_description'] ?? ''),
+                (string)($b['neshan_code'] ?? ''),
+                (string)($b['neshan_url'] ?? ''),
+                isset($b['geo_lat']) && $b['geo_lat'] !== '' ? (float)$b['geo_lat'] : null,
+                isset($b['geo_lng']) && $b['geo_lng'] !== '' ? (float)$b['geo_lng'] : null,
+                $startDate,
+                $endDate,
+                $jalaliLabel,
+                (int)($b['duration_minutes'] ?? 90),
+                (string)($b['age_limit'] ?? 'همه سنین'),
+                (string)($b['rules'] ?? '۳۰ دقیقه قبل از شروع در سالن حضور داشته باشید.'),
+                (string)($b['contact_info'] ?? ($b['venue_phone'] ?? '021-88901234')),
+                (int)($b['total_capacity'] ?? ($hallMap['total_seats'] ?? 60)),
+                $basePrice,
+                $hasSeatMap,
+                (string)($b['sale_status'] ?? 'on_sale'),
+                !empty($b['is_featured']) ? 1 : 0,
+                !empty($b['is_bestseller']) ? 1 : 0,
+                !empty($b['is_recommended']) ? 1 : 0,
+                !empty($b['is_special_offer']) ? 1 : 0,
+                (string)($b['seo_title'] ?? ((string)$b['title'] . ' | تیکاما')),
+                (string)($b['seo_description'] ?? ($b['summary'] ?? '')),
+            ]);
+            $eventId = (int)$pdo->lastInsertId();
+
+            $hallSeatsTpl = $hallMap ? tikama_extract_hall_seats($hallMap) : [];
+            $sType = $hasSeatMap ? 'seated' : 'capacity';
+            $cap = $hasSeatMap ? (!empty($hallSeatsTpl) ? count($hallSeatsTpl) : 60) : max(1, (int)($b['total_capacity'] ?? 100));
+            $pdo->prepare(
+                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, sale_type, hall_map_id, access_status, rep_access_enabled, online_sale_status, timer_enabled, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            )->execute([
+                $eventId,
+                (string)($b['first_session_title'] ?? 'سانس افتتاحیه'),
+                $startDate,
+                $jalaliLabel,
+                (string)($b['start_time'] ?? '20:00'),
+                $cap,
+                $basePrice,
+                $sType,
+                $hallMapId,
+                in_array(($b['access_status'] ?? ''), ['draft', 'reps_only', 'public'], true) ? $b['access_status'] : 'public',
+                isset($b['rep_access_enabled']) ? ((int)!empty($b['rep_access_enabled'])) : 1,
+                in_array(($b['online_sale_status'] ?? ''), ['disabled', 'scheduled', 'active', 'paused', 'sold_out'], true) ? $b['online_sale_status'] : 'active',
+                !empty($b['timer_enabled']) ? 1 : 0,
+                'on_sale',
+            ]);
+            $sid = (int)$pdo->lastInsertId();
+            if ($hasSeatMap) {
+                $insSeat = $pdo->prepare('INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation) VALUES (?, ?, ?, ?, ?, ?, \'available\', ?, ?, ?, ?, ?, ?, ?, ?)');
+                if (!empty($hallSeatsTpl)) {
+                    foreach ($hallSeatsTpl as $st) {
+                        $insSeat->execute([$sid, $st['section_name'], $st['row_label'], $st['seat_number'], $st['seat_code'], $basePrice, $st['pos_x'], $st['pos_y'], $st['section_color'], $st['is_guest_zone'], $st['row_id'], $st['section_id'], $st['seat_size'], $st['rotation']]);
+                    }
+                } else {
+                    $rowLabels = ['A', 'B', 'C', 'D', 'E', 'F'];
+                    foreach ($rowLabels as $rIdx => $rLbl) {
+                        for ($sn = 1; $sn <= 10; $sn++) {
+                            $insSeat->execute([$sid, 'همکف', $rLbl, $sn, "{$rLbl}-{$sn}", $basePrice, $sn * 42, ($rIdx + 1) * 44, '#7C3AED', 0, "row-{$rLbl}", 'sec-main', 32, 0]);
+                        }
+                    }
+                }
+            }
+            $pdo->commit();
+            tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'event_created', 'event', $eventId, ['title' => $b['title']]);
+            tikama_json_response(201, ['ok' => true, 'id' => $eventId]);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
     if ($method === 'GET' && $path === '/api/admin/event-drafts/latest') {
         $u = tikama_require_super_admin($authUser);
         $stmt = $pdo->prepare('SELECT * FROM event_drafts WHERE author_user_id = ? ORDER BY updated_at DESC LIMIT 1');
@@ -986,55 +1102,107 @@ function tikama_handle_admin_events_routes(
     if ($method === 'GET' && $path === '/api/admin/contacts') {
         tikama_require_permission($authUser, 'manage_contacts');
         $search = trim((string)($_GET['search'] ?? ''));
-        $dedup = (($_GET['deduplicate'] ?? '1') !== '0');
+        $dedupRaw = strtolower((string)($_GET['deduplicate'] ?? 'true'));
+        $dedup = ($dedupRaw !== 'false' && $dedupRaw !== '0');
+        $consentOnly = in_array(strtolower((string)($_GET['consentOnly'] ?? '')), ['true', '1'], true);
         $eventIds = array_values(array_filter(array_map('intval', explode(',', (string)($_GET['eventIds'] ?? $_GET['eventId'] ?? ''))), fn ($v) => $v > 0));
         $sessionIds = array_values(array_filter(array_map('intval', explode(',', (string)($_GET['sessionIds'] ?? $_GET['sessionId'] ?? ''))), fn ($v) => $v > 0));
+        $limit = max(1, min(50000, (int)($_GET['limit'] ?? 250)));
+        $offset = max(0, (int)($_GET['offset'] ?? 0));
 
         $where = ['c.deleted_at IS NULL'];
         $params = [];
+        if ($consentOnly) {
+            $where[] = 'c.sms_consent = 1';
+        }
         if ($search !== '') {
             $like = '%' . $search . '%';
-            $where[] = '(c.first_name LIKE ? OR c.last_name LIKE ? OR c.full_name LIKE ? OR c.mobile LIKE ? OR c.email LIKE ?)';
-            array_push($params, $like, $like, $like, $like, $like);
+            $ascii = '%' . tikama_digits_ascii($search) . '%';
+            $where[] = '(c.first_name LIKE ? OR c.last_name LIKE ? OR c.full_name LIKE ? OR c.mobile LIKE ? OR c.mobile LIKE ? OR c.email LIKE ?)';
+            array_push($params, $like, $like, $like, $like, $ascii, $like);
         }
-        $sql = 'SELECT c.* FROM contacts c WHERE ' . implode(' AND ', $where) . ' ORDER BY c.id DESC LIMIT 500';
+        $sql = 'SELECT c.* FROM contacts c WHERE ' . implode(' AND ', $where) . ' ORDER BY c.id DESC';
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
         $contacts = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $linkStmt = $pdo->prepare('SELECT cel.*, COALESCE(e.title, cel.event_title_snapshot) AS event_title, COALESCE(es.title, cel.session_title_snapshot) AS session_title, COALESCE(es.jalali_date, cel.session_jalali_snapshot) AS session_jalali_date FROM contact_event_links cel LEFT JOIN events e ON e.id = cel.event_id LEFT JOIN event_sessions es ON es.id = cel.session_id WHERE cel.contact_id = ? ORDER BY cel.id DESC');
-        $out = [];
+        $linkStmt = $pdo->prepare('SELECT cel.event_id, cel.session_id, cel.relation_type, COALESCE(e.title, cel.event_title_snapshot, "") AS event_title, COALESCE(es.title, cel.session_title_snapshot, "") AS session_title, COALESCE(es.jalali_date, cel.session_jalali_snapshot, "") AS jalali_date FROM contact_event_links cel LEFT JOIN events e ON e.id = cel.event_id LEFT JOIN event_sessions es ON es.id = cel.session_id WHERE cel.contact_id = ? ORDER BY cel.id DESC');
+        $matchedUnique = [];
+        $matchedRecordsCount = 0;
+        $nonDedupOut = [];
+        $uniqueMobileSet = [];
+
         foreach ($contacts as $c) {
             $linkStmt->execute([(int)$c['id']]);
-            $links = $linkStmt->fetchAll(PDO::FETCH_ASSOC);
-            if (!empty($eventIds) || !empty($sessionIds)) {
-                $links = array_values(array_filter($links, function ($l) use ($eventIds, $sessionIds) {
-                    if (!empty($sessionIds)) return in_array((int)$l['session_id'], $sessionIds, true);
-                    return in_array((int)$l['event_id'], $eventIds, true);
-                }));
-                if (empty($links)) continue;
+            $rawLinks = $linkStmt->fetchAll(PDO::FETCH_ASSOC);
+            $links = [];
+            $seenScope = [];
+            foreach ($rawLinks as $l) {
+                if (!empty($sessionIds) && !in_array((int)$l['session_id'], $sessionIds, true)) {
+                    continue;
+                }
+                if (!empty($eventIds) && empty($sessionIds) && !in_array((int)$l['event_id'], $eventIds, true)) {
+                    continue;
+                }
+                $key = ((int)($l['event_id'] ?? 0)) . ':' . ((int)($l['session_id'] ?? 0));
+                if (isset($seenScope[$key])) {
+                    continue;
+                }
+                $seenScope[$key] = true;
+                $links[] = [
+                    'event_id' => $l['event_id'] !== null ? (int)$l['event_id'] : null,
+                    'event_title' => (string)$l['event_title'],
+                    'session_id' => $l['session_id'] !== null ? (int)$l['session_id'] : null,
+                    'session_title' => (string)$l['session_title'],
+                    'jalali_date' => (string)$l['jalali_date'],
+                    'relation_type' => (string)($l['relation_type'] ?: 'purchase'),
+                ];
             }
+            if ((!empty($eventIds) || !empty($sessionIds)) && empty($links)) {
+                continue;
+            }
+            $uniqueMobileSet[(string)$c['mobile']] = true;
+            $matchedRecordsCount += max(1, count($links));
+            $c['events'] = $links;
             $c['links'] = $links;
-            $c['events_summary'] = $links;
-            $c['records_count'] = count($links);
+            $c['records_count'] = max(1, count($links));
+
             if ($dedup) {
-                $out[] = $c;
+                $matchedUnique[] = $c;
             } else {
                 if (empty($links)) {
-                    $out[] = $c;
+                    $clone = $c;
+                    $clone['records_count'] = 1;
+                    $clone['events'] = [];
+                    $nonDedupOut[] = $clone;
                 } else {
                     foreach ($links as $lk) {
                         $clone = $c;
-                        $clone['active_link'] = $lk;
+                        $clone['records_count'] = 1;
+                        $clone['event_id'] = $lk['event_id'];
                         $clone['event_title'] = $lk['event_title'];
+                        $clone['session_id'] = $lk['session_id'];
                         $clone['session_title'] = $lk['session_title'];
-                        $clone['jalali_date'] = $lk['session_jalali_date'];
-                        $out[] = $clone;
+                        $clone['jalali_date'] = $lk['jalali_date'];
+                        $clone['relation_type'] = $lk['relation_type'];
+                        $clone['events'] = [$lk];
+                        $nonDedupOut[] = $clone;
                     }
                 }
             }
         }
-        tikama_json_response(200, ['contacts' => $out, 'total' => count($out)]);
+
+        $finalList = $dedup ? $matchedUnique : $nonDedupOut;
+        $totalCount = count($finalList);
+        $paged = array_slice($finalList, $offset, $limit);
+        tikama_json_response(200, [
+            'contacts' => $paged,
+            'totalCount' => $totalCount,
+            'uniqueMobileCount' => count($uniqueMobileSet),
+            'filteredRecordCount' => $matchedRecordsCount,
+            'deduplicated' => $dedup,
+            'total' => $totalCount,
+        ]);
     }
 
     if ($method === 'POST' && $path === '/api/admin/contacts') {
@@ -1058,7 +1226,8 @@ function tikama_handle_admin_events_routes(
             'session_id' => !empty($b['session_id']) ? (int)$b['session_id'] : null,
         ]);
         tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'contact_created', 'contact', $cid ?: 0);
-        tikama_json_response(201, ['ok' => true, 'id' => $cid]);
+        $cRow = $cid ? $pdo->query("SELECT * FROM contacts WHERE id = {$cid} LIMIT 1")->fetch(PDO::FETCH_ASSOC) : null;
+        tikama_json_response(201, ['ok' => true, 'id' => $cid, 'contact' => $cRow]);
     }
 
     if (preg_match('#^/api/admin/contacts/(\d+)$#', $path, $m)) {
@@ -1074,7 +1243,8 @@ function tikama_handle_admin_events_routes(
             $sp = tikama_split_name((string)($b['full_name'] ?? ''), (string)($b['first_name'] ?? ''), (string)($b['last_name'] ?? ''));
             $pdo->prepare('UPDATE contacts SET first_name = COALESCE(NULLIF(?, ""), first_name), last_name = COALESCE(NULLIF(?, ""), last_name), full_name = COALESCE(NULLIF(?, ""), full_name), email = ?, sms_consent = ?, notes = ? WHERE id = ? AND deleted_at IS NULL')
                 ->execute([$sp['first_name'], $sp['last_name'], $sp['full_name'], trim((string)($b['email'] ?? '')), isset($b['sms_consent']) ? (int)(bool)$b['sms_consent'] : 1, trim((string)($b['notes'] ?? '')), $cid]);
-            tikama_json_response(200, ['ok' => true]);
+            $cRow = $pdo->query("SELECT * FROM contacts WHERE id = {$cid} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+            tikama_json_response(200, ['ok' => true, 'contact' => $cRow]);
         }
     }
 
@@ -1088,12 +1258,14 @@ function tikama_handle_admin_events_routes(
     if ($method === 'GET' && ($path === '/api/admin/contacts/export.xlsx' || $path === '/api/admin/contacts/export-xlsx')) {
         tikama_require_permission($authUser, 'export_contacts');
         $mode = (($_GET['mode'] ?? 'unique_numbers') === 'with_records') ? 'with_records' : 'unique_numbers';
+        $consentOnly = in_array(strtolower((string)($_GET['consentOnly'] ?? '')), ['true', '1'], true);
         $eventIds = array_values(array_filter(array_map('intval', explode(',', (string)($_GET['eventIds'] ?? $_GET['eventId'] ?? ''))), fn ($v) => $v > 0));
         $sessionIds = array_values(array_filter(array_map('intval', explode(',', (string)($_GET['sessionIds'] ?? $_GET['sessionId'] ?? ''))), fn ($v) => $v > 0));
 
+        $whereExtra = $consentOnly ? ' AND c.sms_consent = 1 ' : '';
         $rows = [];
         if ($mode === 'with_records') {
-            $sql = 'SELECT c.first_name, c.last_name, c.mobile, COALESCE(e.title, cel.event_title_snapshot, "") AS event_title, COALESCE(es.title, cel.session_title_snapshot, "") AS session_title, COALESCE(es.jalali_date, cel.session_jalali_snapshot, "") AS session_date, c.sms_consent, cel.event_id, cel.session_id FROM contacts c LEFT JOIN contact_event_links cel ON cel.contact_id = c.id LEFT JOIN events e ON e.id = cel.event_id LEFT JOIN event_sessions es ON es.id = cel.session_id WHERE c.deleted_at IS NULL ORDER BY c.id DESC, cel.id DESC';
+            $sql = 'SELECT c.first_name, c.last_name, c.mobile, COALESCE(e.title, cel.event_title_snapshot, "") AS event_title, COALESCE(es.title, cel.session_title_snapshot, "") AS session_title, COALESCE(es.jalali_date, cel.session_jalali_snapshot, "") AS session_date, c.sms_consent, cel.event_id, cel.session_id FROM contacts c LEFT JOIN contact_event_links cel ON cel.contact_id = c.id LEFT JOIN events e ON e.id = cel.event_id LEFT JOIN event_sessions es ON es.id = cel.session_id WHERE c.deleted_at IS NULL' . $whereExtra . ' ORDER BY c.id DESC, cel.id DESC';
             $all = $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
             $idx = 1;
             foreach ($all as $r) {
@@ -1111,7 +1283,7 @@ function tikama_handle_admin_events_routes(
                 ];
             }
         } else {
-            $all = $pdo->query('SELECT id, first_name, last_name, mobile, sms_consent FROM contacts WHERE deleted_at IS NULL ORDER BY id DESC')->fetchAll(PDO::FETCH_ASSOC);
+            $all = $pdo->query('SELECT id, first_name, last_name, mobile, sms_consent FROM contacts c WHERE c.deleted_at IS NULL' . $whereExtra . ' ORDER BY id DESC')->fetchAll(PDO::FETCH_ASSOC);
             $lkStmt = $pdo->prepare('SELECT cel.event_id, cel.session_id, COALESCE(e.title, cel.event_title_snapshot, "") AS event_title, COALESCE(es.title, cel.session_title_snapshot, "") AS session_title, COALESCE(es.jalali_date, cel.session_jalali_snapshot, "") AS session_date FROM contact_event_links cel LEFT JOIN events e ON e.id = cel.event_id LEFT JOIN event_sessions es ON es.id = cel.session_id WHERE cel.contact_id = ? ORDER BY cel.id DESC');
             $idx = 1;
             foreach ($all as $c) {
@@ -1151,29 +1323,74 @@ function tikama_handle_admin_events_routes(
         tikama_require_permission($authUser, 'send_bulk_sms');
         $b = tikama_json_body();
         $evId = (int)($b['eventId'] ?? $b['event_id'] ?? 0);
-        $sIds = array_values(array_filter(array_map('intval', (array)($b['sessionIds'] ?? $b['session_ids'] ?? [])), fn ($n) => $n > 0));
-        $respectConsent = !empty($b['respectConsent']) || !empty($b['respect_consent']);
         if ($evId <= 0) {
             tikama_json_response(400, ['error' => 'انتخاب رویداد الزامی است.']);
         }
-        $sql = 'SELECT DISTINCT c.id, c.full_name, c.mobile, c.sms_consent FROM contacts c JOIN contact_event_links cel ON cel.contact_id = c.id WHERE c.deleted_at IS NULL AND cel.event_id = ?';
+        $ev = $pdo->query("SELECT id, title, city, venue_name FROM events WHERE id = {$evId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if (!$ev) {
+            tikama_json_response(404, ['error' => 'رویداد انتخاب‌شده یافت نشد.']);
+        }
+        $sIdsRaw = array_values(array_filter(array_map('intval', (array)($b['sessionIds'] ?? $b['session_ids'] ?? [])), fn ($n) => $n > 0));
+        $sessions = $pdo->query("SELECT id, title, jalali_date, start_time, status FROM event_sessions WHERE event_id = {$evId} ORDER BY session_date ASC, start_time ASC")->fetchAll(PDO::FETCH_ASSOC);
+        $validSet = array_flip(array_map(fn ($s) => (int)$s['id'], $sessions));
+        $selectedSessionIds = array_values(array_filter($sIdsRaw, fn ($id) => isset($validSet[$id])));
+        $respectConsent = !array_key_exists('respectConsent', $b) || $b['respectConsent'] !== false;
+
+        $sql = 'SELECT c.id, c.first_name, c.last_name, c.full_name, c.mobile, c.sms_consent, cel.session_id, COALESCE(es.title, cel.session_title_snapshot, "") AS session_title, COALESCE(es.jalali_date, cel.session_jalali_snapshot, "") AS jalali_date
+                FROM contacts c
+                JOIN contact_event_links cel ON cel.contact_id = c.id
+                LEFT JOIN event_sessions es ON es.id = cel.session_id
+                WHERE c.deleted_at IS NULL AND cel.event_id = ?';
         $params = [$evId];
-        if (!empty($sIds)) {
-            $ph = implode(',', array_fill(0, count($sIds), '?'));
+        if (!empty($selectedSessionIds)) {
+            $ph = implode(',', array_fill(0, count($selectedSessionIds), '?'));
             $sql .= " AND cel.session_id IN ({$ph})";
-            $params = array_merge($params, $sIds);
+            $params = array_merge($params, $selectedSessionIds);
         }
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
-        $all = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        $eligible = array_values(array_filter($all, fn ($r) => (int)$r['sms_consent'] === 1));
-        $noConsent = count($all) - count($eligible);
+        $rawRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $byContact = [];
+        $rawScopeSeen = [];
+        foreach ($rawRows as $r) {
+            $cid = (int)$r['id'];
+            $sid = $r['session_id'] !== null ? (int)$r['session_id'] : null;
+            $rawScopeSeen[$cid . ':' . ($sid ?? 0)] = true;
+            if (!isset($byContact[$cid])) {
+                $byContact[$cid] = [
+                    'contact_id' => $cid,
+                    'full_name' => (string)($r['full_name'] ?: trim(($r['first_name'] ?? '') . ' ' . ($r['last_name'] ?? '')) ?: 'مخاطب'),
+                    'first_name' => (string)($r['first_name'] ?? ''),
+                    'last_name' => (string)($r['last_name'] ?? ''),
+                    'mobile' => (string)$r['mobile'],
+                    'sms_consent' => (int)$r['sms_consent'],
+                    'sessions' => [],
+                ];
+            }
+            if ($sid !== null || $r['session_title'] !== '') {
+                $byContact[$cid]['sessions'][] = [
+                    'session_id' => $sid,
+                    'session_title' => (string)$r['session_title'],
+                    'jalali_date' => (string)$r['jalali_date'],
+                ];
+            }
+        }
+        $uniqueMatched = array_values($byContact);
+        $eligible = array_values(array_filter($uniqueMatched, fn ($c) => !$respectConsent || $c['sms_consent'] === 1));
+        $skippedNoConsent = array_values(array_filter($uniqueMatched, fn ($c) => $respectConsent && $c['sms_consent'] !== 1));
+        $smsStats = tikama_calculate_sms_stats((string)($b['messageBody'] ?? $b['message_body'] ?? ''));
+
         tikama_json_response(200, [
-            'totalRecipients' => count($all),
+            'event' => $ev,
+            'sessions' => $sessions,
+            'selectedSessionIds' => $selectedSessionIds,
+            'rawRecordsCount' => count($rawScopeSeen),
+            'totalUniqueMatched' => count($uniqueMatched),
             'eligibleCount' => count($eligible),
-            'noConsentCount' => $noConsent,
-            'previewCount' => $respectConsent ? count($eligible) : count($all),
-            'sample' => array_slice($eligible, 0, 50),
+            'skippedNoConsentCount' => count($skippedNoConsent),
+            'recipientsPreview' => array_slice($eligible, 0, 500),
+            'smsStats' => $smsStats,
         ]);
     }
 
@@ -1181,79 +1398,148 @@ function tikama_handle_admin_events_routes(
         tikama_require_permission($authUser, 'send_bulk_sms');
         $b = tikama_json_body();
         $mob = tikama_normalize_mobile((string)($b['mobile'] ?? ''));
+        $sendingType = (($b['sendingType'] ?? $b['sending_type'] ?? 'webservice') === 'pattern') ? 'pattern' : 'webservice';
+        $patternCode = trim((string)($b['patternCode'] ?? $b['pattern_code'] ?? ''));
         $msg = trim((string)($b['messageBody'] ?? $b['message_body'] ?? ''));
-        if ($mob === '' || $msg === '') {
-            tikama_json_response(400, ['error' => 'شماره موبایل تست و متن پیامک الزامی است.']);
+        if ($mob === '') {
+            tikama_json_response(400, ['error' => 'شماره موبایل تست معتبر (۱۱ رقم با ۰۹) وارد کنید.']);
         }
-        $res = tikama_send_sms_event($pdo, $env, 'custom', $mob, [], $msg);
-        tikama_json_response($res['ok'] ? 200 : 400, [
-            'ok' => (bool)$res['ok'],
-            'message' => $res['ok'] ? 'پیامک تست با موفقیت ارسال شد.' : ((string)($res['error'] ?? 'خطا در ارسال پیامک تست')),
-            'detail' => $res,
+        if ($sendingType === 'pattern' && $patternCode === '') {
+            tikama_json_response(400, ['error' => 'کد پترن برای ارسال پترن الزامی است.']);
+        }
+        if ($sendingType === 'webservice' && $msg === '') {
+            tikama_json_response(400, ['error' => 'متن پیامک نمی‌تواند خالی باشد.']);
+        }
+        $evId = (int)($b['eventId'] ?? $b['event_id'] ?? 0);
+        $evTitle = 'رویداد تیکاما';
+        if ($evId > 0) {
+            $evTitle = (string)($pdo->query("SELECT title FROM events WHERE id = {$evId} LIMIT 1")->fetchColumn() ?: $evTitle);
+        }
+        $sp = tikama_split_name((string)$authUser['full_name']);
+        $vars = array_merge([
+            'first_name' => $sp['first_name'] ?: 'مخاطب',
+            'last_name' => $sp['last_name'],
+            'full_name' => (string)$authUser['full_name'],
+            'customer_name' => (string)$authUser['full_name'],
+            'event_title' => $evTitle,
+        ], is_array($b['patternParams'] ?? null) ? $b['patternParams'] : []);
+
+        $res = tikama_send_sms_event($pdo, $env, 'bulk_campaign_test', $mob, $vars, $msg, [
+            'gatewayId' => !empty($b['gatewayId']) ? (int)$b['gatewayId'] : null,
+            'forceActive' => true,
+            'sendingType' => $sendingType,
+            'patternCodeOverride' => $patternCode !== '' ? $patternCode : null,
+            'senderNumberOverride' => trim((string)($b['senderNumber'] ?? '')) ?: null,
         ]);
+        tikama_json_response(200, array_merge($res, [
+            'message' => !empty($res['liveSent'])
+                ? 'پیامک تست با موفقیت به شماره شما ارسال شد.'
+                : ((string)($res['providerResponse'] ?? $res['error'] ?? 'پیامک تست در صف / گزارش پنل ثبت شد.')),
+        ]));
     }
 
     if ($method === 'POST' && $path === '/api/admin/sms-campaigns') {
         tikama_require_permission($authUser, 'send_bulk_sms');
         $b = tikama_json_body();
+        if (($b['confirmed'] ?? false) !== true) {
+            tikama_json_response(400, ['error' => 'تایید نهایی مدیر برای آغاز ارسال گروهی پیامک الزامی است.']);
+        }
         $title = trim((string)($b['title'] ?? 'کمپین پیامکی تیکاما'));
         $evId = (int)($b['eventId'] ?? $b['event_id'] ?? 0);
         $sIds = array_values(array_filter(array_map('intval', (array)($b['sessionIds'] ?? $b['session_ids'] ?? [])), fn ($n) => $n > 0));
+        $sendingType = (($b['sendingType'] ?? $b['sending_type'] ?? 'webservice') === 'pattern') ? 'pattern' : 'webservice';
+        $patternCode = trim((string)($b['patternCode'] ?? $b['pattern_code'] ?? ''));
         $msg = trim((string)($b['messageBody'] ?? $b['message_body'] ?? ''));
         $gwId = (int)($b['gatewayId'] ?? $b['gateway_id'] ?? 0);
-        $respectConsent = !empty($b['respectConsent']) || !empty($b['respect_consent']);
-        if ($evId <= 0 || $msg === '') {
-            tikama_json_response(400, ['error' => 'انتخاب رویداد و متن پیامک الزامی است.']);
+        $respectConsent = !array_key_exists('respectConsent', $b) || $b['respectConsent'] !== false;
+        if ($evId <= 0) {
+            tikama_json_response(400, ['error' => 'انتخاب رویداد الزامی است.']);
+        }
+        if ($sendingType === 'pattern' && $patternCode === '') {
+            tikama_json_response(400, ['error' => 'کد پترن برای ارسال با الگو الزامی است.']);
+        }
+        if ($sendingType === 'webservice' && $msg === '') {
+            tikama_json_response(400, ['error' => 'متن پیامک نمی‌تواند خالی باشد.']);
         }
         if ($gwId <= 0) {
             $gwId = (int)($pdo->query("SELECT id FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC, id ASC LIMIT 1")->fetchColumn() ?: 0);
         }
-        $sql = 'SELECT DISTINCT c.id, c.full_name, c.mobile, c.sms_consent FROM contacts c JOIN contact_event_links cel ON cel.contact_id = c.id WHERE c.deleted_at IS NULL AND cel.event_id = ?';
+        if ($gwId <= 0) {
+            tikama_json_response(400, ['error' => 'هیچ پنل پیامکی فعالی در تنظیمات یافت نشد. ابتدا پنل پیامک را تنظیم کنید.']);
+        }
+        $sql = 'SELECT c.id, c.full_name, c.mobile, c.sms_consent, MAX(cel.session_id) AS session_id FROM contacts c JOIN contact_event_links cel ON cel.contact_id = c.id WHERE c.deleted_at IS NULL AND cel.event_id = ?';
         $params = [$evId];
         if (!empty($sIds)) {
             $ph = implode(',', array_fill(0, count($sIds), '?'));
             $sql .= " AND cel.session_id IN ({$ph})";
             $params = array_merge($params, $sIds);
         }
+        $sql .= ' GROUP BY c.id';
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
         $all = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $eligible = [];
+        $eligibleCount = 0;
         $skipped = 0;
         foreach ($all as $r) {
             if ($respectConsent && (int)$r['sms_consent'] !== 1) {
                 $skipped++;
             } else {
-                $eligible[] = $r;
+                $eligibleCount++;
             }
         }
 
         $pdo->beginTransaction();
         try {
-            $ins = $pdo->prepare('INSERT INTO sms_campaigns (title, event_id, session_ids_json, gateway_id, sending_type, pattern_code, pattern_params_json, message_body, total_recipients, queued_count, skipped_count, status, created_by_user_id, confirmed_by_user_id, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "queued", ?, ?, NOW())');
+            $ins = $pdo->prepare('INSERT INTO sms_campaigns (title, event_id, session_ids_json, gateway_id, sending_type, pattern_code, pattern_params_json, message_body, sender_number, total_recipients, queued_count, skipped_count, status, created_by_user_id, confirmed_by_user_id, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "queued", ?, ?, NOW())');
             $ins->execute([
-                $title, $evId, json_encode($sIds), $gwId ?: null,
-                (string)($b['sendingType'] ?? $b['sending_type'] ?? 'webservice'),
-                (string)($b['patternCode'] ?? $b['pattern_code'] ?? ''),
+                $title ?: 'کمپین پیامکی تیکاما',
+                $evId,
+                json_encode($sIds),
+                $gwId,
+                $sendingType,
+                $patternCode,
                 json_encode($b['patternParams'] ?? $b['pattern_params'] ?? new stdClass(), JSON_UNESCAPED_UNICODE),
-                $msg, count($all), count($eligible), $skipped,
-                (int)$authUser['id'], (int)$authUser['id']
+                $msg,
+                trim((string)($b['senderNumber'] ?? '')),
+                count($all),
+                $eligibleCount,
+                $skipped,
+                (int)$authUser['id'],
+                (int)$authUser['id'],
             ]);
             $campId = (int)$pdo->lastInsertId();
-            $insRec = $pdo->prepare('INSERT INTO sms_campaign_recipients (campaign_id, contact_id, mobile, full_name, event_id, status) VALUES (?, ?, ?, ?, ?, ?)');
+            $insRec = $pdo->prepare('INSERT INTO sms_campaign_recipients (campaign_id, contact_id, mobile, full_name, event_id, session_id, status) VALUES (?, ?, ?, ?, ?, ?, ?)');
             foreach ($all as $r) {
                 $st = ($respectConsent && (int)$r['sms_consent'] !== 1) ? 'skipped_no_consent' : 'queued';
-                $insRec->execute([$campId, (int)$r['id'], (string)$r['mobile'], (string)$r['full_name'], $evId, $st]);
+                $insRec->execute([$campId, (int)$r['id'], (string)$r['mobile'], (string)$r['full_name'], $evId, $r['session_id'] ? (int)$r['session_id'] : null, $st]);
             }
             $pdo->commit();
-            $cRow = $pdo->query("SELECT * FROM sms_campaigns WHERE id = {$campId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
-            tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'sms_campaign_created', 'sms_campaign', $campId);
-            tikama_json_response(201, ['ok' => true, 'campaign' => $cRow]);
         } catch (Throwable $e) {
-            $pdo->rollBack();
-            tikama_json_response(500, ['error' => 'خطا در ثبت صف ارسال پیامک: ' . $e->getMessage()]);
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $reqId = tikama_request_id();
+            tikama_write_error_log($pdo, [
+                'source' => 'php_admin',
+                'level' => 'error',
+                'request_id' => $reqId,
+                'status_code' => 500,
+                'user_id' => $authUser['id'] ?? null,
+                'user_role' => $authUser['role'] ?? '',
+                'message' => 'SMS campaign enqueue failed: ' . $e->getMessage(),
+                'stack' => $e->getTraceAsString(),
+            ]);
+            tikama_json_response(500, ['error' => 'خطا در ثبت صف ارسال پیامک. شناسه پیگیری: ' . $reqId, 'requestId' => $reqId]);
         }
+
+        // Dispatch initial batch synchronously in cPanel pure-PHP runtime
+        tikama_dispatch_sms_campaign_batch($pdo, $env, $campId, 200);
+
+        $cRow = $pdo->query("SELECT sc.*, COALESCE(e.title, '') AS event_title, COALESCE(sg.name, '') AS gateway_name FROM sms_campaigns sc LEFT JOIN events e ON e.id = sc.event_id LEFT JOIN sms_gateways sg ON sg.id = sc.gateway_id WHERE sc.id = {$campId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        $recRows = $pdo->query("SELECT * FROM sms_campaign_recipients WHERE campaign_id = {$campId} ORDER BY id ASC LIMIT 500")->fetchAll(PDO::FETCH_ASSOC);
+        tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'sms_campaign_created', 'sms_campaign', $campId);
+        tikama_json_response(201, ['ok' => true, 'campaign' => $cRow, 'recipients' => $recRows]);
     }
 
     if (preg_match('#^/api/admin/sms-campaigns/(\d+)$#', $path, $m) && $method === 'GET') {
@@ -1271,15 +1557,48 @@ function tikama_handle_admin_events_routes(
         tikama_require_permission($authUser, 'send_bulk_sms');
         $cId = (int)$m[1];
         $b = tikama_json_body();
-        $action = (string)($b['action'] ?? 'resume');
-        $newStatus = match ($action) {
-            'pause' => 'paused',
-            'cancel' => 'cancelled',
-            default => 'queued',
-        };
-        $pdo->prepare("UPDATE sms_campaigns SET status = ? WHERE id = ?")->execute([$newStatus, $cId]);
-        $cRow = $pdo->query("SELECT * FROM sms_campaigns WHERE id = {$cId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
-        tikama_json_response(200, ['ok' => true, 'campaign' => $cRow]);
+        $action = (($b['action'] ?? 'resume') === 'cancel') ? 'cancel' : 'resume';
+        $newStatus = $action === 'cancel' ? 'cancelled' : 'queued';
+        $pdo->prepare("UPDATE sms_campaigns SET status = ?, last_error = CASE WHEN ? = 'queued' THEN '' ELSE last_error END, next_retry_at = NULL WHERE id = ?")
+            ->execute([$newStatus, $newStatus, $cId]);
+        if ($action === 'resume') {
+            tikama_dispatch_sms_campaign_batch($pdo, $env, $cId, 200);
+        }
+        $cRow = $pdo->query("SELECT sc.*, COALESCE(e.title, '') AS event_title, COALESCE(sg.name, '') AS gateway_name FROM sms_campaigns sc LEFT JOIN events e ON e.id = sc.event_id LEFT JOIN sms_gateways sg ON sg.id = sc.gateway_id WHERE sc.id = {$cId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        $recRows = $pdo->query("SELECT * FROM sms_campaign_recipients WHERE campaign_id = {$cId} ORDER BY id ASC LIMIT 500")->fetchAll(PDO::FETCH_ASSOC);
+        tikama_json_response(200, ['ok' => true, 'campaign' => $cRow, 'recipients' => $recRows]);
+    }
+
+    if (preg_match('#^/api/admin/sms-campaigns/(\d+)/refresh-delivery$#', $path, $m) && $method === 'POST') {
+        tikama_require_permission($authUser, 'send_bulk_sms');
+        $cId = (int)$m[1];
+        $camp = $pdo->query("SELECT * FROM sms_campaigns WHERE id = {$cId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if (!$camp) {
+            tikama_json_response(404, ['error' => 'کمپین یافت نشد.']);
+        }
+        $gwRaw = !empty($camp['gateway_id']) ? $pdo->query('SELECT * FROM sms_gateways WHERE id = ' . (int)$camp['gateway_id'] . ' LIMIT 1')->fetch(PDO::FETCH_ASSOC) : null;
+        $updated = 0;
+        if ($gwRaw) {
+            $gw = tikama_hydrate_sms_gateway($gwRaw, $env);
+            $adapter = tikama_resolve_sms_adapter((string)$gw['provider_code']);
+            if ($adapter) {
+                $sentRecs = $pdo->query("SELECT * FROM sms_campaign_recipients WHERE campaign_id = {$cId} AND status = 'sent' AND provider_message_id != '' LIMIT 100")->fetchAll(PDO::FETCH_ASSOC);
+                $upd = $pdo->prepare("UPDATE sms_campaign_recipients SET status = ?, delivery_status = ?, delivered_at = CASE WHEN ? = 'delivered' THEN NOW() ELSE delivered_at END WHERE id = ?");
+                foreach ($sentRecs as $sr) {
+                    $stRes = $adapter->getDeliveryStatus($gw, (string)$sr['provider_message_id'], (string)($sr['bulk_id'] ?? ''));
+                    if (!empty($stRes['ok'])) {
+                        $ds = strtolower((string)($stRes['delivery_status'] ?? ''));
+                        $isDelivered = str_contains($ds, 'deliver') || $ds === '1' || $ds === 'sent_to_user';
+                        $upd->execute([$isDelivered ? 'delivered' : 'sent', (string)($stRes['delivery_status'] ?? ''), $isDelivered ? 'delivered' : 'sent', (int)$sr['id']]);
+                        $updated++;
+                    }
+                }
+                $delivCnt = (int)$pdo->query("SELECT COUNT(*) FROM sms_campaign_recipients WHERE campaign_id = {$cId} AND status = 'delivered'")->fetchColumn();
+                $pdo->prepare('UPDATE sms_campaigns SET delivered_count = ? WHERE id = ?')->execute([$delivCnt, $cId]);
+            }
+        }
+        $cRow = $pdo->query("SELECT sc.*, COALESCE(e.title, '') AS event_title, COALESCE(sg.name, '') AS gateway_name FROM sms_campaigns sc LEFT JOIN events e ON e.id = sc.event_id LEFT JOIN sms_gateways sg ON sg.id = sc.gateway_id WHERE sc.id = {$cId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        tikama_json_response(200, ['ok' => true, 'updated' => $updated, 'campaign' => $cRow]);
     }
 
     if (preg_match('#^/api/admin/sms-campaigns/(\d+)/recipients$#', $path, $m) && $method === 'GET') {
@@ -1312,12 +1631,13 @@ function tikama_handle_admin_events_routes(
     }
 
     // =========================================================================
-    // 13. ORDERS, DISCOUNTS, CMS, USERS & REPORTS
+    // 13. ORDERS, DISCOUNTS, CMS PAGES, USERS & REPORTS
     // =========================================================================
     if ($method === 'GET' && $path === '/api/admin/orders') {
         tikama_require_super_admin($authUser);
         $q = trim((string)($_GET['search'] ?? ''));
         $st = trim((string)($_GET['status'] ?? ''));
+        $ch = trim((string)($_GET['channel'] ?? ''));
         $evId = (int)($_GET['eventId'] ?? 0);
         $where = [];
         $params = [];
@@ -1328,6 +1648,10 @@ function tikama_handle_admin_events_routes(
         if ($st !== '' && $st !== 'all') {
             $where[] = 'o.status = ?';
             $params[] = $st;
+        }
+        if ($ch !== '' && $ch !== 'all') {
+            $where[] = 'o.channel = ?';
+            $params[] = $ch;
         }
         if ($evId > 0) {
             $where[] = 'o.event_id = ?';
@@ -1342,31 +1666,103 @@ function tikama_handle_admin_events_routes(
     if ($method === 'POST' && preg_match('#^/api/admin/orders/(\d+)/refund$#', $path, $m)) {
         tikama_require_super_admin($authUser);
         $oId = (int)$m[1];
+        $b = tikama_json_body();
+        $actionType = (($b['action'] ?? '') === 'cancel') ? 'cancelled' : 'refunded';
+        $note = trim((string)($b['note'] ?? ($actionType === 'refunded' ? 'استرداد وجه توسط مدیر اصلی' : 'لغو سفارش توسط مدیر اصلی')));
+
         $pdo->beginTransaction();
         try {
-            $pdo->prepare("UPDATE orders SET status = 'refunded', updated_at = NOW() WHERE id = ?")->execute([$oId]);
-            $pdo->prepare("UPDATE tickets SET status = 'cancelled', updated_at = NOW() WHERE order_id = ?")->execute([$oId]);
+            $oStmt = $pdo->prepare('SELECT id, order_number, status, session_id, ticket_count, buyer_mobile FROM orders WHERE id = ? FOR UPDATE');
+            $oStmt->execute([$oId]);
+            $order = $oStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$order) {
+                $pdo->rollBack();
+                tikama_json_response(404, ['error' => 'سفارش یافت نشد.']);
+            }
+            if ($order['status'] === 'refunded' || $order['status'] === 'cancelled') {
+                $pdo->rollBack();
+                tikama_json_response(409, ['error' => 'این سفارش قبلاً لغو یا مسترد شده است.']);
+            }
+
+            $pdo->prepare('UPDATE orders SET status = ? WHERE id = ?')->execute([$actionType, $oId]);
+            $pdo->prepare('INSERT INTO order_status_history (order_id, from_status, to_status, note, actor_user_id) VALUES (?, ?, ?, ?, ?)')
+                ->execute([$oId, (string)$order['status'], $actionType, $note, (int)$authUser['id']]);
+            $pdo->prepare('UPDATE tickets SET status = ? WHERE order_id = ?')->execute([$actionType, $oId]);
+            $pdo->prepare("UPDATE hall_seats SET status = 'available', order_id = NULL WHERE order_id = ?")->execute([$oId]);
+            if ($order['status'] === 'paid' || $order['status'] === 'completed') {
+                $pdo->prepare("UPDATE event_sessions SET sold_count = GREATEST(0, CAST(sold_count AS SIGNED) - ?), status = 'on_sale' WHERE id = ?")
+                    ->execute([(int)$order['ticket_count'], (int)$order['session_id']]);
+            }
             $pdo->commit();
-            tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'order_refunded', 'order', $oId);
+            tikama_send_sms_event($pdo, $env, 'order_refunded', (string)$order['buyer_mobile'], ['order_number' => (string)$order['order_number']]);
+            tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], "order_{$actionType}", 'order', $oId, ['note' => $note]);
             tikama_json_response(200, ['ok' => true]);
         } catch (Throwable $e) {
-            $pdo->rollBack();
-            tikama_json_response(500, ['error' => 'خطا در ثبت استرداد سفارش: ' . $e->getMessage()]);
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $reqId = tikama_request_id();
+            tikama_write_error_log($pdo, [
+                'source' => 'php_admin',
+                'level' => 'error',
+                'request_id' => $reqId,
+                'status_code' => 500,
+                'user_id' => $authUser['id'] ?? null,
+                'user_role' => $authUser['role'] ?? '',
+                'message' => 'Order refund failed: ' . $e->getMessage(),
+                'stack' => $e->getTraceAsString(),
+                'context' => ['order_id' => $oId],
+            ]);
+            tikama_json_response(500, ['error' => 'خطا در ثبت استرداد سفارش. شناسه پیگیری: ' . $reqId, 'requestId' => $reqId]);
         }
     }
 
     if ($method === 'GET' && $path === '/api/admin/discounts') {
         tikama_require_super_admin($authUser);
-        $rows = $pdo->query('SELECT * FROM discounts ORDER BY id DESC')->fetchAll(PDO::FETCH_ASSOC);
-        tikama_json_response(200, ['discounts' => $rows]);
+        $rows = $pdo->query(
+            'SELECT d.*, e.title AS event_title, sr.rep_code
+             FROM discounts d
+             LEFT JOIN events e ON e.id = d.event_id
+             LEFT JOIN sales_representatives sr ON sr.id = d.rep_id
+             ORDER BY d.id DESC'
+        )->fetchAll(PDO::FETCH_ASSOC);
+        $deRows = $pdo->query('SELECT de.discount_id, de.event_id, ev.title AS event_title FROM discount_events de JOIN events ev ON ev.id = de.event_id ORDER BY ev.id ASC')->fetchAll(PDO::FETCH_ASSOC);
+        $byDisc = [];
+        foreach ($deRows as $dr) {
+            $did = (int)$dr['discount_id'];
+            $byDisc[$did]['ids'][] = (int)$dr['event_id'];
+            $byDisc[$did]['titles'][] = (string)$dr['event_title'];
+        }
+        $discounts = array_map(static function (array $d) use ($byDisc): array {
+            $did = (int)$d['id'];
+            $mapped = $byDisc[$did] ?? null;
+            $appliesAll = (int)($d['applies_to_all_events'] ?? 1) === 1;
+            $evIds = $mapped ? $mapped['ids'] : (!empty($d['event_id']) && !$appliesAll ? [(int)$d['event_id']] : []);
+            $evTitles = $mapped ? $mapped['titles'] : (!empty($d['event_title']) && !$appliesAll ? [(string)$d['event_title']] : []);
+            $d['applies_to_all_events'] = $appliesAll ? 1 : 0;
+            $d['max_discount_toman'] = max(0, (int)($d['max_discount_toman'] ?? 0));
+            $d['event_ids'] = $appliesAll ? [] : $evIds;
+            $d['event_titles'] = $appliesAll ? [] : $evTitles;
+            return $d;
+        }, $rows);
+        tikama_json_response(200, ['discounts' => $discounts]);
     }
 
-    if ($method === 'POST' && $path === '/api/admin/discounts/generate-code') {
+    if (($method === 'GET' || $method === 'POST') && $path === '/api/admin/discounts/generate-code') {
         tikama_require_super_admin($authUser);
         $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        $code = '';
-        for ($i = 0; $i < 8; $i++) {
-            $code .= $alphabet[random_int(0, strlen($alphabet) - 1)];
+        $code = 'TKM';
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $cand = 'TKM';
+            for ($i = 0; $i < 8; $i++) {
+                $cand .= $alphabet[random_int(0, strlen($alphabet) - 1)];
+            }
+            $chk = $pdo->prepare('SELECT 1 FROM discounts WHERE code = ? LIMIT 1');
+            $chk->execute([$cand]);
+            if (!$chk->fetch()) {
+                $code = $cand;
+                break;
+            }
         }
         tikama_json_response(200, ['code' => $code]);
     }
@@ -1375,52 +1771,156 @@ function tikama_handle_admin_events_routes(
         tikama_require_super_admin($authUser);
         $b = tikama_json_body();
         $code = strtoupper(trim((string)($b['code'] ?? '')));
-        if ($code === '') {
-            tikama_json_response(400, ['error' => 'کد تخفیف الزامی است.']);
+        $discType = (($b['type'] ?? 'percent') === 'fixed') ? 'fixed' : 'percent';
+        $discVal = (int)round((float)($b['value'] ?? 0));
+        if (strlen($code) < 2 || $discVal <= 0) {
+            tikama_json_response(400, ['error' => 'کد تخفیف معتبر و مقدار مثبت الزامی است.']);
         }
-        $pdo->prepare('INSERT INTO discounts (code, type, value, max_discount_toman, min_order_toman, max_uses, event_id, starts_at, expires_at, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            ->execute([
-                $code,
-                (string)($b['type'] ?? 'percent'),
-                (int)($b['value'] ?? 0),
-                (int)($b['max_discount_toman'] ?? 0),
-                (int)($b['min_order_toman'] ?? 0),
-                (int)($b['max_uses'] ?? 0),
-                !empty($b['event_id']) ? (int)$b['event_id'] : null,
-                !empty($b['starts_at']) ? (string)$b['starts_at'] : null,
-                !empty($b['expires_at']) ? (string)$b['expires_at'] : null,
-                !empty($b['is_active']) ? 1 : 0,
+        if ($discType === 'percent' && $discVal > 100) {
+            tikama_json_response(400, ['error' => 'درصد تخفیف نمی‌تواند بیشتر از ۱۰۰ باشد.']);
+        }
+        $rawEvIds = is_array($b['event_ids'] ?? null)
+            ? array_values(array_unique(array_filter(array_map('intval', $b['event_ids']), fn ($n) => $n > 0)))
+            : (!empty($b['event_id']) ? [(int)$b['event_id']] : []);
+        $appliesAll = array_key_exists('applies_to_all_events', $b) ? (bool)$b['applies_to_all_events'] : empty($rawEvIds);
+        if (!$appliesAll && empty($rawEvIds)) {
+            tikama_json_response(400, ['error' => 'حداقل یک رویداد انتخاب کنید یا گزینه «همه رویدادها» را فعال نمایید.']);
+        }
+        $maxUses = max(0, (int)($b['max_uses'] ?? 0));
+        $maxDiscountToman = max(0, (int)($b['max_discount_toman'] ?? 0));
+        $perCustLimit = max(0, (int)($b['per_customer_limit'] ?? 0));
+        $isActive = (!array_key_exists('is_active', $b) || !empty($b['is_active'])) ? 1 : 0;
+        $endsAt = !empty($b['ends_at']) ? (string)$b['ends_at'] : (!empty($b['expires_at']) ? (string)$b['expires_at'] : null);
+
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare('INSERT INTO discounts (code, type, value, max_discount_toman, event_id, applies_to_all_events, rep_id, max_uses, per_customer_limit, starts_at, ends_at, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([
+                    $code,
+                    $discType,
+                    $discVal,
+                    $maxDiscountToman,
+                    (!$appliesAll && count($rawEvIds) === 1) ? $rawEvIds[0] : null,
+                    $appliesAll ? 1 : 0,
+                    !empty($b['rep_id']) ? (int)$b['rep_id'] : null,
+                    $maxUses,
+                    $perCustLimit,
+                    !empty($b['starts_at']) ? (string)$b['starts_at'] : null,
+                    $endsAt,
+                    $isActive,
+                ]);
+            $dId = (int)$pdo->lastInsertId();
+            if (!$appliesAll && !empty($rawEvIds)) {
+                $insDe = $pdo->prepare('INSERT IGNORE INTO discount_events (discount_id, event_id) VALUES (?, ?)');
+                foreach ($rawEvIds as $eid) {
+                    $insDe->execute([$dId, $eid]);
+                }
+            }
+            $pdo->commit();
+            tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'discount_created', 'discount', $dId);
+            tikama_json_response(201, ['ok' => true, 'id' => $dId]);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $sqlState = (string)$e->getCode();
+            if ($sqlState === '23000') {
+                tikama_json_response(409, ['error' => 'این کد تخفیف قبلاً ثبت شده است.']);
+            }
+            $reqId = tikama_request_id();
+            tikama_write_error_log($pdo, [
+                'source' => 'php_admin',
+                'level' => 'error',
+                'request_id' => $reqId,
+                'status_code' => 500,
+                'user_id' => $authUser['id'] ?? null,
+                'user_role' => $authUser['role'] ?? '',
+                'message' => 'Discount create failed: ' . $e->getMessage(),
+                'stack' => $e->getTraceAsString(),
             ]);
-        tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'discount_created', 'discount', (int)$pdo->lastInsertId());
-        tikama_json_response(201, ['ok' => true]);
+            tikama_json_response(500, ['error' => 'خطا در ثبت کد تخفیف. شناسه پیگیری: ' . $reqId, 'requestId' => $reqId]);
+        }
     }
 
     if (preg_match('#^/api/admin/discounts/(\d+)$#', $path, $m)) {
         tikama_require_super_admin($authUser);
         $dId = (int)$m[1];
         if ($method === 'DELETE') {
+            $pdo->prepare('DELETE FROM discount_events WHERE discount_id = ?')->execute([$dId]);
             $pdo->prepare('DELETE FROM discounts WHERE id = ?')->execute([$dId]);
             tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'discount_deleted', 'discount', $dId);
             tikama_json_response(200, ['ok' => true]);
         }
         if ($method === 'PUT') {
+            $existing = $pdo->query("SELECT * FROM discounts WHERE id = {$dId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+            if (!$existing) {
+                tikama_json_response(404, ['error' => 'کد تخفیف یافت نشد.']);
+            }
             $b = tikama_json_body();
-            $code = strtoupper(trim((string)($b['code'] ?? '')));
-            $pdo->prepare('UPDATE discounts SET code = ?, type = ?, value = ?, max_discount_toman = ?, min_order_toman = ?, max_uses = ?, event_id = ?, starts_at = ?, expires_at = ?, is_active = ? WHERE id = ?')
-                ->execute([
-                    $code,
-                    (string)($b['type'] ?? 'percent'),
-                    (int)($b['value'] ?? 0),
-                    (int)($b['max_discount_toman'] ?? 0),
-                    (int)($b['min_order_toman'] ?? 0),
-                    (int)($b['max_uses'] ?? 0),
-                    !empty($b['event_id']) ? (int)$b['event_id'] : null,
-                    !empty($b['starts_at']) ? (string)$b['starts_at'] : null,
-                    !empty($b['expires_at']) ? (string)$b['expires_at'] : null,
-                    !empty($b['is_active']) ? 1 : 0,
-                    $dId,
+            if (count($b) === 1 && array_key_exists('is_active', $b)) {
+                $nextActive = !empty($b['is_active']) ? 1 : 0;
+                $pdo->prepare('UPDATE discounts SET is_active = ? WHERE id = ?')->execute([$nextActive, $dId]);
+                tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'discount_toggle', 'discount', $dId, ['is_active' => $nextActive]);
+                tikama_json_response(200, ['ok' => true, 'is_active' => $nextActive]);
+            }
+            $code = array_key_exists('code', $b) ? strtoupper(trim((string)$b['code'])) : (string)$existing['code'];
+            $discType = array_key_exists('type', $b) ? (($b['type'] === 'fixed') ? 'fixed' : 'percent') : (string)$existing['type'];
+            $discVal = array_key_exists('value', $b) ? (int)round((float)$b['value']) : (int)$existing['value'];
+            $rawEvIds = is_array($b['event_ids'] ?? null)
+                ? array_values(array_unique(array_filter(array_map('intval', $b['event_ids']), fn ($n) => $n > 0)))
+                : $pdo->query("SELECT event_id FROM discount_events WHERE discount_id = {$dId}")->fetchAll(PDO::FETCH_COLUMN);
+            $appliesAll = array_key_exists('applies_to_all_events', $b) ? (bool)$b['applies_to_all_events'] : ((int)$existing['applies_to_all_events'] === 1);
+            $endsAt = array_key_exists('ends_at', $b) ? ($b['ends_at'] ?: null) : (array_key_exists('expires_at', $b) ? ($b['expires_at'] ?: null) : $existing['ends_at']);
+            $maxDiscountToman = array_key_exists('max_discount_toman', $b) ? max(0, (int)$b['max_discount_toman']) : max(0, (int)($existing['max_discount_toman'] ?? 0));
+            $pdo->beginTransaction();
+            try {
+                $pdo->prepare('UPDATE discounts SET code = ?, type = ?, value = ?, max_discount_toman = ?, event_id = ?, applies_to_all_events = ?, max_uses = ?, per_customer_limit = ?, starts_at = ?, ends_at = ?, is_active = ? WHERE id = ?')
+                    ->execute([
+                        $code,
+                        $discType,
+                        $discVal,
+                        $maxDiscountToman,
+                        (!$appliesAll && count($rawEvIds) === 1) ? (int)$rawEvIds[0] : null,
+                        $appliesAll ? 1 : 0,
+                        array_key_exists('max_uses', $b) ? max(0, (int)$b['max_uses']) : (int)$existing['max_uses'],
+                        array_key_exists('per_customer_limit', $b) ? max(0, (int)$b['per_customer_limit']) : (int)$existing['per_customer_limit'],
+                        array_key_exists('starts_at', $b) ? ($b['starts_at'] ?: null) : $existing['starts_at'],
+                        $endsAt,
+                        array_key_exists('is_active', $b) ? (!empty($b['is_active']) ? 1 : 0) : (int)$existing['is_active'],
+                        $dId,
+                    ]);
+                if (array_key_exists('applies_to_all_events', $b) || is_array($b['event_ids'] ?? null)) {
+                    $pdo->prepare('DELETE FROM discount_events WHERE discount_id = ?')->execute([$dId]);
+                    if (!$appliesAll && !empty($rawEvIds)) {
+                        $insDe = $pdo->prepare('INSERT IGNORE INTO discount_events (discount_id, event_id) VALUES (?, ?)');
+                        foreach ($rawEvIds as $eid) {
+                            $insDe->execute([$dId, (int)$eid]);
+                        }
+                    }
+                }
+                $pdo->commit();
+                tikama_json_response(200, ['ok' => true]);
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                $sqlState = (string)$e->getCode();
+                if ($sqlState === '23000') {
+                    tikama_json_response(409, ['error' => 'کد تخفیف تکراری است.']);
+                }
+                $reqId = tikama_request_id();
+                tikama_write_error_log($pdo, [
+                    'source' => 'php_admin',
+                    'level' => 'error',
+                    'request_id' => $reqId,
+                    'status_code' => 500,
+                    'user_id' => $authUser['id'] ?? null,
+                    'user_role' => $authUser['role'] ?? '',
+                    'message' => 'Discount update failed: ' . $e->getMessage(),
+                    'stack' => $e->getTraceAsString(),
                 ]);
-            tikama_json_response(200, ['ok' => true]);
+                tikama_json_response(500, ['error' => 'خطا در به‌روزرسانی کد تخفیف. شناسه پیگیری: ' . $reqId, 'requestId' => $reqId]);
+            }
         }
     }
 
@@ -1436,14 +1936,20 @@ function tikama_handle_admin_events_routes(
     if ($method === 'PUT' && preg_match('#^/api/admin/cms/pages/(\d+)$#', $path, $m)) {
         tikama_require_super_admin($authUser);
         $b = tikama_json_body();
-        $pdo->prepare('UPDATE cms_pages SET title = ?, body = ?, meta_description = ?, is_published = ?, updated_at = NOW() WHERE id = ?')
-            ->execute([(string)($b['title'] ?? ''), (string)($b['body'] ?? ''), (string)($b['meta_description'] ?? ''), !empty($b['is_published']) ? 1 : 0, (int)$m[1]]);
+        $pdo->prepare('UPDATE cms_pages SET title = ?, content = ?, seo_description = ?, is_published = ?, updated_at = NOW() WHERE id = ?')
+            ->execute([(string)($b['title'] ?? ''), tikama_sanitize_html((string)($b['content'] ?? $b['body'] ?? '')), (string)($b['seo_description'] ?? $b['meta_description'] ?? ''), !empty($b['is_published']) ? 1 : 0, (int)$m[1]]);
         tikama_json_response(200, ['ok' => true]);
     }
 
     if ($method === 'GET' && $path === '/api/admin/users') {
         tikama_require_super_admin($authUser);
-        $users = $pdo->query('SELECT id, full_name, first_name, last_name, username, mobile, email, role, is_active, last_login_at, created_at FROM users ORDER BY id DESC LIMIT 300')->fetchAll(PDO::FETCH_ASSOC);
+        $users = $pdo->query(
+            'SELECT u.id, u.full_name, u.first_name, u.last_name, u.username, u.mobile, u.email, u.role, u.is_active, u.last_login_at, u.created_at,
+                    (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS order_count
+             FROM users u
+             WHERE NOT EXISTS (SELECT 1 FROM sales_representatives sr WHERE sr.user_id = u.id AND sr.deleted_at IS NOT NULL)
+             ORDER BY u.id DESC LIMIT 300'
+        )->fetchAll(PDO::FETCH_ASSOC);
         tikama_json_response(200, ['users' => $users]);
     }
 
@@ -1451,11 +1957,25 @@ function tikama_handle_admin_events_routes(
         tikama_require_super_admin($authUser);
         $uId = (int)$m[1];
         if ($uId === (int)$authUser['id']) {
-            tikama_json_response(400, ['error' => 'امکان تغییر وضعیت حساب کاربری فعلی وجود ندارد.']);
+            tikama_json_response(400, ['error' => 'امکان غیرفعال کردن حساب مدیر اصلی فعلی وجود ندارد.']);
         }
-        $pdo->prepare('UPDATE users SET is_active = 1 - is_active WHERE id = ?')->execute([$uId]);
-        tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'user_status_toggled', 'user', $uId);
-        tikama_json_response(200, ['ok' => true]);
+        $uRow = $pdo->query("SELECT id, role, is_active FROM users WHERE id = {$uId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if (!$uRow) {
+            tikama_json_response(404, ['error' => 'کاربر یافت نشد.']);
+        }
+        if ($uRow['role'] === 'sales_rep') {
+            $delRep = $pdo->query("SELECT id FROM sales_representatives WHERE user_id = {$uId} AND deleted_at IS NOT NULL LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+            if ($delRep) {
+                tikama_json_response(400, ['error' => 'این حساب نماینده به‌صورت دائمی حذف شده و قابل فعال‌سازی مجدد نیست.']);
+            }
+        }
+        $next = (int)$uRow['is_active'] ? 0 : 1;
+        $pdo->prepare('UPDATE users SET is_active = ? WHERE id = ?')->execute([$next, $uId]);
+        if ($uRow['role'] === 'sales_rep') {
+            $pdo->prepare('UPDATE sales_representatives SET is_active = ? WHERE user_id = ? AND deleted_at IS NULL')->execute([$next, $uId]);
+        }
+        tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'user_status_toggled', 'user', $uId, ['is_active' => $next]);
+        tikama_json_response(200, ['ok' => true, 'is_active' => $next]);
     }
 
     if ($method === 'GET' && $path === '/api/admin/reports') {
@@ -1476,38 +1996,15 @@ function tikama_handle_admin_events_routes(
     if ($method === 'GET' && $path === '/api/admin/system/release') {
         tikama_require_super_admin($authUser);
         $cfg = tikama_get_system_config($pdo);
+        $backups = $pdo->query('SELECT * FROM system_backups ORDER BY id DESC LIMIT 20')->fetchAll(PDO::FETCH_ASSOC);
         $zipFile = tikama_root_dir() . '/release/TIKAMA-INSTALLER.zip';
         tikama_json_response(200, [
             'version' => $cfg['app_version'] ?? TIKAMA_APP_VERSION,
             'schemaVersion' => $cfg['schema_version'] ?? TIKAMA_SCHEMA_VERSION,
-            'backups' => [],
+            'backups' => $backups,
             'zipExists' => is_file($zipFile),
             'zipSize' => is_file($zipFile) ? (int)filesize($zipFile) : 0,
         ]);
-    }
-
-    if ($method === 'GET' && $path === '/api/support/unread-count') {
-        $c = 0;
-        if ($authUser && $authUser['role'] === 'super_admin') {
-            $c = (int)$pdo->query("SELECT COUNT(*) FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'")->fetchColumn();
-        }
-        tikama_json_response(200, ['unreadCount' => $c]);
-    }
-
-    if ($method === 'GET' && $path === '/api/admin/integrations') {
-        tikama_require_super_admin($authUser);
-        $pgs = $pdo->query("SELECT * FROM payment_gateways ORDER BY sort_order ASC, is_default DESC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
-        $sgs = $pdo->query("SELECT * FROM sms_gateways ORDER BY sort_order ASC, is_default DESC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
-        $spatterns = $pdo->query("SELECT * FROM sms_provider_patterns ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
-        foreach ($pgs as &$pg) {
-            $pg['api_key_masked'] = !empty($pg['api_key_enc']) ? '••••••••' : '';
-            unset($pg['api_key_enc'], $pg['password_enc']);
-        }
-        foreach ($sgs as &$sg) {
-            $sg['api_key_masked'] = !empty($sg['api_key_enc']) ? '••••••••' : '';
-            unset($sg['api_key_enc'], $sg['password_enc']);
-        }
-        tikama_json_response(200, ['paymentGateways' => $pgs, 'smsGateways' => $sgs, 'smsPatterns' => $spatterns]);
     }
 
     return false;

@@ -5,7 +5,7 @@
 declare(strict_types=1);
 
 const TIKAMA_APP_VERSION = '4.0.0';
-const TIKAMA_SCHEMA_VERSION = '2026.12.12-v2';
+const TIKAMA_SCHEMA_VERSION = '2026.12.17-v3';
 
 function tikama_root_dir(): string
 {
@@ -127,6 +127,36 @@ function tikama_write_error_log(?PDO $pdo, array $entry): void
     $status = (int)($entry['status_code'] ?? 500);
     $uid = isset($entry['user_id']) && $entry['user_id'] ? (int)$entry['user_id'] : null;
     $role = substr((string)($entry['user_role'] ?? ''), 0, 32);
+
+    // Automatically recover authenticated user context even in global exception / shutdown handlers
+    if ($uid === null && is_array($GLOBALS['TIKAMA_AUTH_USER'] ?? null) && !empty($GLOBALS['TIKAMA_AUTH_USER']['id'])) {
+        $uid = (int)$GLOBALS['TIKAMA_AUTH_USER']['id'];
+        if ($role === '') {
+            $role = substr((string)($GLOBALS['TIKAMA_AUTH_USER']['role'] ?? ''), 0, 32);
+        }
+    }
+    if ($uid === null) {
+        try {
+            $tokInfo = tikama_extract_token_with_source();
+            if (($tokInfo['token'] ?? '') !== '') {
+                $claims = tikama_verify_token($tokInfo['token'], tikama_session_secret(tikama_load_env()));
+                if ($claims && !empty($claims['uid'])) {
+                    $uid = (int)$claims['uid'];
+                    if ($role === '' && !empty($claims['role'])) {
+                        $role = substr((string)$claims['role'], 0, 32);
+                    }
+                    if ($role === '' && $pdo instanceof PDO) {
+                        $rStmt = $pdo->prepare('SELECT role FROM users WHERE id = ? LIMIT 1');
+                        $rStmt->execute([$uid]);
+                        $role = substr((string)($rStmt->fetchColumn() ?: ''), 0, 32);
+                    }
+                }
+            }
+        } catch (Throwable) {
+            // Never fail inside error logger token fallback
+        }
+    }
+
     $msg = (string)tikama_redact_sensitive((string)($entry['message'] ?? 'Unknown error'));
     $stack = isset($entry['stack']) && $entry['stack'] !== null ? (string)tikama_redact_sensitive((string)$entry['stack']) : null;
     $ctx = isset($entry['context']) ? json_encode(tikama_redact_sensitive($entry['context']), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null;
@@ -141,6 +171,7 @@ function tikama_write_error_log(?PDO $pdo, array $entry): void
         'path' => $path,
         'status_code' => $status,
         'user_id' => $uid,
+        'user_role' => $role,
         'message' => $msg,
     ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL;
 
@@ -228,156 +259,1154 @@ function tikama_pdo(?array $env = null): PDO
 
 function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
 {
+    static $doneInRequest = false;
+    if ($doneInRequest) {
+        return;
+    }
+    $doneInRequest = true;
+
+    $dbName = '';
+    try {
+        $dbName = trim((string)($pdo->query('SELECT DATABASE()')->fetchColumn() ?: ''));
+    } catch (Throwable) {
+    }
+    if ($dbName === '') {
+        $dbName = trim((string)($env['DB_DATABASE'] ?? ''));
+    }
+    if ($dbName === '') {
+        return;
+    }
+
     try {
         $verStmt = $pdo->prepare("SELECT config_value FROM system_config WHERE config_key = 'schema_version' LIMIT 1");
         $verStmt->execute();
         $cur = (string)$verStmt->fetchColumn();
         if ($cur === TIKAMA_SCHEMA_VERSION) {
-            return;
+            $sentinelStmt = $pdo->prepare(
+                "SELECT COUNT(DISTINCT CONCAT(TABLE_NAME, '.', COLUMN_NAME))
+                 FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = ?
+                   AND CONCAT(TABLE_NAME, '.', COLUMN_NAME) IN (
+                       'payment_gateways.sort_order',
+                       'hall_maps.complex_name',
+                       'media_library.title',
+                       'events.summary_html',
+                       'discounts.max_discount_toman',
+                       'cms_pages.draft_title'
+                   )"
+            );
+            $sentinelStmt->execute([$dbName]);
+            if ((int)$sentinelStmt->fetchColumn() === 6) {
+                return;
+            }
         }
     } catch (Throwable) {
         // Table may not exist yet or partial install
     }
 
-    $dbName = (string)($env['DB_DATABASE'] ?? '');
-    if ($dbName === '') {
-        return;
+    try {
+        $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+    } catch (Throwable) {
     }
 
-    // Ensure non-destructive parity tables exist
-    $pdo->exec(
-        "CREATE TABLE IF NOT EXISTS error_logs (
-            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            source VARCHAR(32) NOT NULL DEFAULT 'php',
-            level VARCHAR(24) NOT NULL DEFAULT 'error',
-            request_id VARCHAR(64) DEFAULT '',
-            method VARCHAR(16) DEFAULT '',
-            path VARCHAR(320) DEFAULT '',
-            status_code INT NOT NULL DEFAULT 500,
-            user_id BIGINT UNSIGNED NULL,
-            user_role VARCHAR(32) DEFAULT '',
-            message TEXT NOT NULL,
-            stack LONGTEXT,
-            context_json LONGTEXT,
-            ip_address VARCHAR(64) DEFAULT '',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            INDEX idx_error_logs_created (created_at),
-            INDEX idx_error_logs_source_level (source, level)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
-    );
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS error_logs (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  source VARCHAR(32) NOT NULL DEFAULT 'php',\n  level VARCHAR(24) NOT NULL DEFAULT 'error',\n  request_id VARCHAR(64) DEFAULT '',\n  method VARCHAR(16) DEFAULT '',\n  path VARCHAR(320) DEFAULT '',\n  status_code INT NOT NULL DEFAULT 500,\n  user_id BIGINT UNSIGNED NULL,\n  user_role VARCHAR(32) DEFAULT '',\n  message TEXT NOT NULL,\n  stack LONGTEXT,\n  context_json LONGTEXT,\n  ip_address VARCHAR(64) DEFAULT '',\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  INDEX idx_error_logs_created (created_at),\n  INDEX idx_error_logs_source_level (source, level)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table error_logs failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS user_favorites (\n  user_id BIGINT UNSIGNED NOT NULL,\n  event_id BIGINT UNSIGNED NOT NULL,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY (user_id, event_id),\n  CONSTRAINT fk_fav_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,\n  CONSTRAINT fk_fav_event FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table user_favorites failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS system_backups (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  version VARCHAR(40) NOT NULL,\n  filename VARCHAR(255) NOT NULL,\n  size_bytes BIGINT NOT NULL DEFAULT 0,\n  note TEXT,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table system_backups failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS site_terms_versions (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  version_number INT NOT NULL,\n  title VARCHAR(255) NOT NULL,\n  content LONGTEXT NOT NULL,\n  is_active TINYINT(1) NOT NULL DEFAULT 1,\n  created_by_user_id BIGINT UNSIGNED NULL,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table site_terms_versions failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS cms_pages (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  slug VARCHAR(120) NOT NULL UNIQUE,\n  title VARCHAR(255) NOT NULL,\n  page_type VARCHAR(40) NOT NULL DEFAULT 'page',\n  content LONGTEXT NOT NULL,\n  draft_title VARCHAR(255) DEFAULT '',\n  draft_content LONGTEXT,\n  content_style_json JSON,\n  contact_info_json JSON,\n  about_sections_json JSON,\n  seo_title VARCHAR(255) DEFAULT '',\n  seo_description TEXT,\n  is_published TINYINT(1) NOT NULL DEFAULT 1,\n  current_version INT NOT NULL DEFAULT 1,\n  published_at DATETIME NULL,\n  published_by_user_id BIGINT UNSIGNED NULL,\n  published_by_name VARCHAR(180) DEFAULT '',\n  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table cms_pages failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS cms_page_versions (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  page_id BIGINT UNSIGNED NULL,\n  page_slug VARCHAR(120) NOT NULL,\n  version_number INT NOT NULL,\n  title VARCHAR(255) NOT NULL,\n  content LONGTEXT NOT NULL,\n  meta_json JSON,\n  status VARCHAR(32) NOT NULL DEFAULT 'published',\n  change_note TEXT,\n  created_by_user_id BIGINT UNSIGNED NULL,\n  created_by_name VARCHAR(180) DEFAULT '',\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  published_at DATETIME NULL,\n  INDEX idx_cms_ver_slug (page_slug, version_number)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table cms_page_versions failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS faq_items (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  question TEXT NOT NULL,\n  answer_html LONGTEXT NOT NULL,\n  sort_order INT NOT NULL DEFAULT 0,\n  is_active TINYINT(1) NOT NULL DEFAULT 1,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table faq_items failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS support_tickets (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  ticket_code VARCHAR(40) NOT NULL UNIQUE,\n  user_id BIGINT UNSIGNED NOT NULL,\n  sender_role ENUM('customer','sales_rep') NOT NULL DEFAULT 'customer',\n  rep_id BIGINT UNSIGNED NULL,\n  category VARCHAR(64) NOT NULL DEFAULT 'general',\n  topic VARCHAR(120) DEFAULT '',\n  subject VARCHAR(255) NOT NULL,\n  message LONGTEXT NOT NULL,\n  status ENUM('new','in_progress','waiting_user','answered','closed') NOT NULL DEFAULT 'new',\n  assigned_admin_id BIGINT UNSIGNED NULL,\n  admin_reply LONGTEXT,\n  unread_by_admin TINYINT(1) NOT NULL DEFAULT 1,\n  unread_by_user TINYINT(1) NOT NULL DEFAULT 0,\n  last_message_at DATETIME NULL,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,\n  closed_at DATETIME NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table support_tickets failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS support_messages (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  ticket_id BIGINT UNSIGNED NOT NULL,\n  sender_user_id BIGINT UNSIGNED NULL,\n  sender_role ENUM('customer','sales_rep','super_admin') NOT NULL,\n  sender_name VARCHAR(180) NOT NULL DEFAULT '',\n  body LONGTEXT NOT NULL,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  CONSTRAINT fk_sm_ticket FOREIGN KEY (ticket_id) REFERENCES support_tickets(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table support_messages failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS support_attachments (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  ticket_id BIGINT UNSIGNED NOT NULL,\n  message_id BIGINT UNSIGNED NOT NULL,\n  stored_filename VARCHAR(255) NOT NULL,\n  original_name VARCHAR(255) NOT NULL,\n  mime_type VARCHAR(120) NOT NULL,\n  size_bytes BIGINT NOT NULL DEFAULT 0,\n  uploaded_by_user_id BIGINT UNSIGNED NULL,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  CONSTRAINT fk_sa_ticket FOREIGN KEY (ticket_id) REFERENCES support_tickets(id) ON DELETE CASCADE,\n  CONSTRAINT fk_sa_msg FOREIGN KEY (message_id) REFERENCES support_messages(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table support_attachments failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS support_status_history (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  ticket_id BIGINT UNSIGNED NOT NULL,\n  from_status VARCHAR(40) DEFAULT '',\n  to_status VARCHAR(40) NOT NULL,\n  changed_by_user_id BIGINT UNSIGNED NULL,\n  changed_by_name VARCHAR(180) DEFAULT '',\n  note TEXT,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  CONSTRAINT fk_ssh_ticket FOREIGN KEY (ticket_id) REFERENCES support_tickets(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table support_status_history failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS media_library (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  title VARCHAR(255) DEFAULT '',\n  filename VARCHAR(255) NOT NULL DEFAULT '',\n  original_name VARCHAR(255) NOT NULL DEFAULT '',\n  url VARCHAR(255) NOT NULL,\n  mime_type VARCHAR(120) DEFAULT '',\n  size_bytes BIGINT NOT NULL DEFAULT 0,\n  uploaded_by_user_id BIGINT UNSIGNED NULL,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table media_library failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS discount_events (\n  discount_id BIGINT UNSIGNED NOT NULL,\n  event_id BIGINT UNSIGNED NOT NULL,\n  PRIMARY KEY (discount_id, event_id),\n  CONSTRAINT fk_de_disc FOREIGN KEY (discount_id) REFERENCES discounts(id) ON DELETE CASCADE,\n  CONSTRAINT fk_de_ev FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table discount_events failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS ticket_number_registry (\n  ticket_number CHAR(8) PRIMARY KEY,\n  order_id BIGINT UNSIGNED NULL,\n  rep_batch_key VARCHAR(64) DEFAULT '',\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table ticket_number_registry failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS ticket_checkins (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  ticket_number VARCHAR(16) NOT NULL,\n  order_id BIGINT UNSIGNED NULL,\n  session_id BIGINT UNSIGNED NOT NULL,\n  tickets_count INT NOT NULL DEFAULT 1,\n  operator_user_id BIGINT UNSIGNED NULL,\n  operator_name VARCHAR(180) NOT NULL DEFAULT '',\n  method VARCHAR(32) NOT NULL DEFAULT 'manual',\n  checked_in_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  INDEX idx_checkin_number (ticket_number),\n  CONSTRAINT fk_checkin_session FOREIGN KEY (session_id) REFERENCES event_sessions(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table ticket_checkins failed: ' . $e->getMessage()]);
+    }
 
-    $pdo->exec(
-        "CREATE TABLE IF NOT EXISTS user_favorites (
-            user_id BIGINT UNSIGNED NOT NULL,
-            event_id BIGINT UNSIGNED NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (user_id, event_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
-    );
-
-    $pdo->exec(
-        "CREATE TABLE IF NOT EXISTS system_backups (
-            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            version VARCHAR(40) NOT NULL,
-            filename VARCHAR(255) NOT NULL,
-            size_bytes BIGINT NOT NULL DEFAULT 0,
-            note TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
-    );
-
-    $pdo->exec(
-        "CREATE TABLE IF NOT EXISTS site_terms_versions (
-            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-            version_number INT NOT NULL,
-            title VARCHAR(255) NOT NULL,
-            content LONGTEXT NOT NULL,
-            is_active TINYINT(1) NOT NULL DEFAULT 1,
-            created_by_user_id BIGINT UNSIGNED NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
-    );
-
-    // Safe column additions checked via information_schema.COLUMNS (works cleanly on both MySQL 8.0 and MariaDB 10.6)
     $columnSpecs = [
+        'system_config' => [
+            'config_value' => 'TEXT NULL',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'brand_settings' => [
+            'brand_name' => 'VARCHAR(180) NOT NULL DEFAULT \'TIKAMA | تیکاما\'',
+            'slogan' => 'VARCHAR(255) NOT NULL DEFAULT \'تیکاما؛ بلیت تجربه‌های تازه\'',
+            'domain' => 'VARCHAR(255) DEFAULT \'\'',
+            'contact_phone' => 'VARCHAR(60) DEFAULT \'\'',
+            'contact_email' => 'VARCHAR(160) DEFAULT \'\'',
+            'contact_address' => 'TEXT NULL',
+            'primary_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#3B6BFF\'',
+            'secondary_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#2754E6\'',
+            'accent_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#E6A23C\'',
+            'bg_dark' => 'VARCHAR(20) NOT NULL DEFAULT \'#090B10\'',
+            'surface_dark' => 'VARCHAR(20) NOT NULL DEFAULT \'#121620\'',
+            'text_dark' => 'VARCHAR(20) NOT NULL DEFAULT \'#F4F6FA\'',
+            'button_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#3B6BFF\'',
+            'font_family' => 'VARCHAR(80) NOT NULL DEFAULT \'Vazirmatn\'',
+            'custom_font_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'default_theme' => 'ENUM(\'dark\',\'light\') NOT NULL DEFAULT \'dark\'',
+            'logo_main' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_header' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_dark' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_light' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_admin' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_rep' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_ticket' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_pdf' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_footer' => 'VARCHAR(255) DEFAULT \'\'',
+            'favicon' => 'VARCHAR(255) DEFAULT \'\'',
+            'browser_icon' => 'VARCHAR(255) DEFAULT \'\'',
+            'pwa_icon' => 'VARCHAR(255) DEFAULT \'\'',
+            'android_icon' => 'VARCHAR(255) DEFAULT \'\'',
+            'ios_icon' => 'VARCHAR(255) DEFAULT \'\'',
+            'shortcut_icon' => 'VARCHAR(255) DEFAULT \'\'',
+            'header_logo_height' => 'INT NOT NULL DEFAULT 36',
+            'asset_version' => 'INT NOT NULL DEFAULT 1',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'users' => [
+            'full_name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'first_name' => 'VARCHAR(100) DEFAULT \'\'',
+            'last_name' => 'VARCHAR(100) DEFAULT \'\'',
+            'username' => 'VARCHAR(120)',
+            'mobile' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'email' => 'VARCHAR(180)',
+            'password_hash' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'role' => 'ENUM(\'super_admin\',\'sales_rep\',\'scanner\',\'customer\') NOT NULL DEFAULT \'customer\'',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'last_login_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'permission_groups' => [
+            'name' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'slug' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'description' => 'TEXT NULL',
+            'permissions_json' => 'JSON NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
         'sales_representatives' => [
+            'user_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'rep_code' => 'VARCHAR(40) NOT NULL DEFAULT \'\'',
+            'permission_group_id' => 'INT UNSIGNED NULL',
+            'custom_permissions_json' => 'JSON NULL',
+            'allowed_event_ids_json' => 'JSON NULL',
+            'commission_type' => 'ENUM(\'percent\',\'fixed_per_ticket\',\'tiered\') NOT NULL DEFAULT \'percent\'',
+            'commission_rate' => 'DECIMAL(5,2) NOT NULL DEFAULT 8.00',
             'fixed_amount_toman' => 'BIGINT NOT NULL DEFAULT 0',
             'tiered_rules_json' => 'LONGTEXT NULL',
-            'original_username' => "VARCHAR(120) DEFAULT ''",
+            'settlement_iban' => 'VARCHAR(64) DEFAULT \'\'',
+            'settlement_bank' => 'VARCHAR(100) DEFAULT \'\'',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'notes' => 'TEXT NULL',
+            'original_username' => 'VARCHAR(120) DEFAULT \'\'',
             'deleted_at' => 'DATETIME NULL',
             'deleted_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'started_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'categories' => [
+            'name' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'slug' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'icon' => 'VARCHAR(64) DEFAULT \'Ticket\'',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+        ],
+        'hall_maps' => [
+            'name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'venue_name' => 'VARCHAR(200) NOT NULL DEFAULT \'\'',
+            'complex_name' => 'VARCHAR(200) DEFAULT \'\'',
+            'province' => 'VARCHAR(100) DEFAULT \'\'',
+            'city' => 'VARCHAR(100) NOT NULL DEFAULT \'تهران\'',
+            'district' => 'VARCHAR(100) DEFAULT \'\'',
+            'address' => 'TEXT NULL',
+            'postal_code' => 'VARCHAR(32) DEFAULT \'\'',
+            'phone' => 'VARCHAR(60) DEFAULT \'\'',
+            'venue_description' => 'TEXT NULL',
+            'neshan_code' => 'VARCHAR(80) DEFAULT \'\'',
+            'neshan_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'geo_lat' => 'DOUBLE NULL',
+            'geo_lng' => 'DOUBLE NULL',
+            'stage_label' => 'VARCHAR(120) NOT NULL DEFAULT \'صحنه اجرا / استیج\'',
+            'stage_position' => 'VARCHAR(24) NOT NULL DEFAULT \'top\'',
+            'canvas_width' => 'INT NOT NULL DEFAULT 880',
+            'canvas_height' => 'INT NOT NULL DEFAULT 540',
+            'sections_json' => 'LONGTEXT NULL',
+            'rows_json' => 'LONGTEXT NULL',
+            'seats_json' => 'LONGTEXT NULL',
+            'aisles_json' => 'LONGTEXT NULL',
+            'disabled_seats_json' => 'LONGTEXT NULL',
+            'custom_seats_json' => 'LONGTEXT NULL',
+            'total_seats' => 'INT NOT NULL DEFAULT 0',
+            'version' => 'INT NOT NULL DEFAULT 1',
+            'parent_map_id' => 'BIGINT UNSIGNED NULL',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
         ],
         'events' => [
-            'exclude_from_bestsellers' => 'TINYINT(1) NOT NULL DEFAULT 0',
-            'is_archived' => 'TINYINT(1) NOT NULL DEFAULT 0',
-            'archive_override' => "ENUM('auto','archived','active') NOT NULL DEFAULT 'auto'",
-            'archived_at' => "VARCHAR(64) DEFAULT ''",
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'slug' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'category_id' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+            'organizer' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'director' => 'VARCHAR(180) DEFAULT \'\'',
+            'artists' => 'TEXT NULL',
+            'cover_image' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'poster_image' => 'VARCHAR(255) DEFAULT \'\'',
+            'gallery_json' => 'LONGTEXT NULL',
+            'promo_video_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'summary' => 'TEXT NULL',
+            'description' => 'LONGTEXT NULL',
+            'summary_html' => 'LONGTEXT NULL',
+            'description_html' => 'LONGTEXT NULL',
+            'summary_style_json' => 'TEXT NULL',
+            'description_style_json' => 'TEXT NULL',
             'pre_show_notice_html' => 'LONGTEXT NULL',
             'pre_show_notice_style_json' => 'TEXT NULL',
+            'hall_map_id' => 'BIGINT UNSIGNED NULL',
+            'hall_map_snapshot_json' => 'LONGTEXT NULL',
+            'pricing_locked' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'ticket_template_id' => 'BIGINT UNSIGNED NULL',
+            'venue_name' => 'VARCHAR(200) NOT NULL DEFAULT \'\'',
+            'complex_name' => 'VARCHAR(200) DEFAULT \'\'',
+            'province' => 'VARCHAR(100) DEFAULT \'\'',
+            'city' => 'VARCHAR(100) NOT NULL DEFAULT \'\'',
+            'district' => 'VARCHAR(100) DEFAULT \'\'',
+            'address' => 'TEXT NULL',
+            'postal_code' => 'VARCHAR(32) DEFAULT \'\'',
+            'venue_phone' => 'VARCHAR(60) DEFAULT \'\'',
+            'venue_description' => 'TEXT NULL',
+            'neshan_code' => 'VARCHAR(80) DEFAULT \'\'',
+            'neshan_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'geo_lat' => 'DOUBLE NULL',
+            'geo_lng' => 'DOUBLE NULL',
+            'venue_snapshot_json' => 'LONGTEXT NULL',
+            'venue_source' => 'VARCHAR(40) DEFAULT \'saved\'',
+            'start_date' => 'DATE NULL',
+            'end_date' => 'DATE NULL',
+            'jalali_date_label' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'duration_minutes' => 'INT NOT NULL DEFAULT 120',
+            'age_limit' => 'VARCHAR(80) DEFAULT \'همه سنین\'',
+            'rules' => 'TEXT NULL',
+            'contact_info' => 'VARCHAR(180) DEFAULT \'\'',
+            'total_capacity' => 'INT NOT NULL DEFAULT 100',
+            'base_price_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'commission_override_percent' => 'DECIMAL(5,2) NULL',
+            'has_seat_map' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'sale_status' => 'ENUM(\'draft\',\'on_sale\',\'paused\',\'sold_out\',\'ended\') NOT NULL DEFAULT \'on_sale\'',
+            'is_featured' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'is_bestseller' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'is_recommended' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'is_special_offer' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'exclude_from_bestsellers' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'seo_title' => 'VARCHAR(255) DEFAULT \'\'',
+            'seo_description' => 'TEXT NULL',
+            'is_archived' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'archive_override' => 'ENUM(\'auto\',\'archived\',\'active\') NOT NULL DEFAULT \'auto\'',
+            'archived_at' => 'VARCHAR(64) DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'event_drafts' => [
+            'author_user_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'current_step' => 'INT NOT NULL DEFAULT 1',
+            'payload_json' => 'LONGTEXT NULL',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
         ],
         'event_sessions' => [
-            'sale_type' => "VARCHAR(24) NOT NULL DEFAULT 'seated'",
-            'access_status' => "ENUM('draft','reps_only','public') NOT NULL DEFAULT 'public'",
-            'rep_access_enabled' => 'TINYINT(1) NOT NULL DEFAULT 1',
-            'online_sale_status' => "ENUM('disabled','scheduled','active','paused','sold_out') NOT NULL DEFAULT 'active'",
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'title' => 'VARCHAR(200) NOT NULL DEFAULT \'\'',
+            'session_date' => 'DATE NULL',
+            'jalali_date' => 'VARCHAR(20) NOT NULL DEFAULT \'\'',
+            'start_time' => 'VARCHAR(10) NOT NULL DEFAULT \'\'',
+            'end_time' => 'VARCHAR(10) DEFAULT \'\'',
+            'capacity' => 'INT NOT NULL DEFAULT 60',
+            'sold_count' => 'INT NOT NULL DEFAULT 0',
+            'guest_count' => 'INT NOT NULL DEFAULT 0',
+            'price_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'sale_type' => 'VARCHAR(24) NOT NULL DEFAULT \'seated\'',
+            'hall_map_id' => 'BIGINT UNSIGNED NULL',
+            'hall_map_snapshot_json' => 'LONGTEXT NULL',
+            'site_commission_percent' => 'DECIMAL(5,2) NOT NULL DEFAULT 5.00',
+            'sale_starts_at' => 'DATETIME NULL',
+            'sale_ends_at' => 'DATETIME NULL',
+            'badge_text' => 'VARCHAR(64) DEFAULT \'\'',
+            'badge_color' => 'VARCHAR(32) DEFAULT \'violet\'',
+            'badge_active' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'allow_late_rep_sale' => 'TINYINT(1) NOT NULL DEFAULT 0',
             'pricing_locked' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'access_status' => 'ENUM(\'draft\',\'reps_only\',\'public\') NOT NULL DEFAULT \'public\'',
+            'rep_access_enabled' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'online_sale_status' => 'ENUM(\'disabled\',\'scheduled\',\'active\',\'paused\',\'sold_out\') NOT NULL DEFAULT \'active\'',
+            'timer_enabled' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'status' => 'ENUM(\'on_sale\',\'paused\',\'sold_out\',\'cancelled\',\'scheduled\',\'closed\') NOT NULL DEFAULT \'on_sale\'',
         ],
-        'payment_gateways' => [
-            'config_json' => 'JSON NULL',
-            'capabilities_json' => 'JSON NULL',
-            'sort_order' => 'INT NOT NULL DEFAULT 10',
+        'hall_seats' => [
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'section_name' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'row_label' => 'VARCHAR(16) NOT NULL DEFAULT \'\'',
+            'seat_number' => 'INT NOT NULL DEFAULT 0',
+            'seat_code' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'price_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'status' => 'ENUM(\'available\',\'sold\',\'blocked\',\'guest\',\'permanent_locked\') NOT NULL DEFAULT \'available\'',
+            'order_id' => 'BIGINT UNSIGNED NULL',
+            'pos_x' => 'INT NOT NULL DEFAULT 0',
+            'pos_y' => 'INT NOT NULL DEFAULT 0',
+            'section_color' => 'VARCHAR(24) DEFAULT \'#7C3AED\'',
+            'is_guest_zone' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'guest_ticket_id' => 'BIGINT UNSIGNED NULL',
+            'issued_by_rep_id' => 'BIGINT UNSIGNED NULL',
+            'row_id' => 'VARCHAR(64) DEFAULT \'\'',
+            'section_id' => 'VARCHAR(64) DEFAULT \'\'',
+            'seat_size' => 'INT NOT NULL DEFAULT 32',
+            'rotation' => 'DOUBLE NOT NULL DEFAULT 0',
+            'permanent_lock_reason' => 'VARCHAR(200) DEFAULT \'\'',
+            'rep_username_snapshot' => 'VARCHAR(120) DEFAULT \'\'',
         ],
-        'sms_gateways' => [
-            'api_variant' => "VARCHAR(40) NOT NULL DEFAULT 'default'",
-            'config_json' => 'JSON NULL',
-            'capabilities_json' => 'JSON NULL',
-            'last_credit_amount' => 'DECIMAL(18,2) NULL',
-            'last_credit_checked_at' => 'DATETIME NULL',
+        'discounts' => [
+            'code' => 'VARCHAR(80) NOT NULL DEFAULT \'\'',
+            'type' => 'ENUM(\'percent\',\'fixed\') NOT NULL DEFAULT \'percent\'',
+            'value' => 'BIGINT NOT NULL DEFAULT 0',
+            'max_discount_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'event_id' => 'BIGINT UNSIGNED NULL',
+            'rep_id' => 'BIGINT UNSIGNED NULL',
+            'max_uses' => 'INT NOT NULL DEFAULT 100',
+            'used_count' => 'INT NOT NULL DEFAULT 0',
+            'per_customer_limit' => 'INT NOT NULL DEFAULT 1',
+            'applies_to_all_events' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'starts_at' => 'DATETIME NULL',
+            'ends_at' => 'DATETIME NULL',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'discount_events' => [
+            'discount_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
         ],
         'orders' => [
-            'ticket_number' => "VARCHAR(16) DEFAULT ''",
-            'rep_username_snapshot' => "VARCHAR(120) DEFAULT ''",
+            'order_number' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'ticket_number' => 'VARCHAR(16) DEFAULT \'\'',
+            'idempotency_key' => 'VARCHAR(120)',
+            'user_id' => 'BIGINT UNSIGNED NULL',
+            'rep_id' => 'BIGINT UNSIGNED NULL',
+            'rep_username_snapshot' => 'VARCHAR(120) DEFAULT \'\'',
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'buyer_name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'buyer_first_name' => 'VARCHAR(100) DEFAULT \'\'',
+            'buyer_last_name' => 'VARCHAR(100) DEFAULT \'\'',
+            'buyer_mobile' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'buyer_email' => 'VARCHAR(180) DEFAULT \'\'',
+            'channel' => 'ENUM(\'online\',\'representative\',\'box_office\',\'guest\') NOT NULL DEFAULT \'online\'',
+            'payment_method' => 'ENUM(\'online_gateway\',\'cash\',\'pos_terminal\',\'rep_credit\',\'complimentary\') NOT NULL DEFAULT \'online_gateway\'',
+            'gateway_id' => 'INT UNSIGNED NULL',
+            'subtotal_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'discount_code' => 'VARCHAR(80) DEFAULT \'\'',
+            'discount_toman' => 'BIGINT NOT NULL DEFAULT 0',
             'site_fee_toman' => 'BIGINT NOT NULL DEFAULT 0',
             'site_fee_percent' => 'DECIMAL(5,2) NOT NULL DEFAULT 5.00',
+            'total_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'currency' => 'VARCHAR(16) NOT NULL DEFAULT \'TOMAN\'',
+            'ticket_count' => 'INT NOT NULL DEFAULT 1',
+            'is_guest' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'terms_version_id' => 'BIGINT UNSIGNED NULL',
+            'terms_version_number' => 'INT NOT NULL DEFAULT 1',
+            'status' => 'ENUM(\'pending_payment\',\'paid\',\'failed\',\'cancelled\',\'refunded\',\'completed\') NOT NULL DEFAULT \'pending_payment\'',
+            'payment_authority' => 'VARCHAR(120) DEFAULT \'\'',
+            'payment_ref' => 'VARCHAR(120) DEFAULT \'\'',
+            'pdf_generated_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            'paid_at' => 'DATETIME NULL',
+        ],
+        'order_items' => [
+            'order_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'seat_id' => 'BIGINT UNSIGNED NULL',
+            'seat_label' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'section_name' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'unit_price_toman' => 'BIGINT NOT NULL DEFAULT 0',
+        ],
+        'order_status_history' => [
+            'order_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'from_status' => 'VARCHAR(40) DEFAULT \'\'',
+            'to_status' => 'VARCHAR(40) NOT NULL DEFAULT \'\'',
+            'note' => 'TEXT NULL',
+            'actor_user_id' => 'BIGINT UNSIGNED NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
         ],
         'tickets' => [
-            'ticket_number' => "VARCHAR(16) DEFAULT ''",
-            'sale_type' => "VARCHAR(24) DEFAULT 'seated'",
-            'rep_batch_key' => "VARCHAR(64) DEFAULT ''",
-            'rep_username_snapshot' => "VARCHAR(120) DEFAULT ''",
+            'ticket_code' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'ticket_number' => 'VARCHAR(16) DEFAULT \'\'',
+            'reservation_code' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'rep_batch_key' => 'VARCHAR(64) DEFAULT \'\'',
+            'qr_token' => 'VARCHAR(128) NOT NULL DEFAULT \'\'',
+            'order_id' => 'BIGINT UNSIGNED NULL',
+            'user_id' => 'BIGINT UNSIGNED NULL',
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'seat_label' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'section_name' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'row_label' => 'VARCHAR(16) DEFAULT \'\'',
+            'seat_number' => 'VARCHAR(16) DEFAULT \'\'',
+            'sale_type' => 'VARCHAR(24) DEFAULT \'seated\'',
+            'buyer_name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'buyer_mobile' => 'VARCHAR(32) DEFAULT \'\'',
+            'price_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'is_guest' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'issued_by_rep_id' => 'BIGINT UNSIGNED NULL',
+            'rep_username_snapshot' => 'VARCHAR(120) DEFAULT \'\'',
+            'template_version' => 'INT NOT NULL DEFAULT 1',
+            'template_snapshot_json' => 'LONGTEXT NULL',
+            'status' => 'ENUM(\'valid\',\'used\',\'cancelled\',\'refunded\') NOT NULL DEFAULT \'valid\'',
+            'used_at' => 'DATETIME NULL',
+            'scanned_by_user_id' => 'BIGINT UNSIGNED NULL',
             'deleted_at' => 'DATETIME NULL',
+            'deleted_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'deleted_by_rep_id' => 'BIGINT UNSIGNED NULL',
+            'delete_reason' => 'TEXT NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'ticket_number_registry' => [
+            'order_id' => 'BIGINT UNSIGNED NULL',
+            'rep_batch_key' => 'VARCHAR(64) DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'ticket_checkins' => [
+            'ticket_number' => 'VARCHAR(16) NOT NULL DEFAULT \'\'',
+            'order_id' => 'BIGINT UNSIGNED NULL',
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'tickets_count' => 'INT NOT NULL DEFAULT 1',
+            'operator_user_id' => 'BIGINT UNSIGNED NULL',
+            'operator_name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'method' => 'VARCHAR(32) NOT NULL DEFAULT \'manual\'',
+            'checked_in_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'ticket_deletion_logs' => [
+            'ticket_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'ticket_code' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'rep_id' => 'BIGINT UNSIGNED NULL',
+            'rep_username_snapshot' => 'VARCHAR(120) DEFAULT \'\'',
+            'deleted_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'row_label' => 'VARCHAR(16) DEFAULT \'\'',
+            'seat_number' => 'VARCHAR(16) DEFAULT \'\'',
+            'seat_label' => 'VARCHAR(64) DEFAULT \'\'',
+            'buyer_name' => 'VARCHAR(180) DEFAULT \'\'',
+            'reason' => 'TEXT NULL',
+            'deleted_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'seat_status_history' => [
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'seat_id' => 'BIGINT UNSIGNED NULL',
+            'seat_code' => 'VARCHAR(32) DEFAULT \'\'',
+            'from_status' => 'VARCHAR(32) DEFAULT \'\'',
+            'to_status' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'actor_user_id' => 'BIGINT UNSIGNED NULL',
+            'note' => 'TEXT NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'capacity_change_history' => [
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'delta' => 'INT NOT NULL DEFAULT 0',
+            'reason' => 'TEXT NULL',
+            'actor_user_id' => 'BIGINT UNSIGNED NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'payment_gateways' => [
+            'name' => 'VARCHAR(140) NOT NULL DEFAULT \'\'',
+            'provider_code' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'adapter_type' => 'ENUM(\'direct_api\',\'wp_bridge\') NOT NULL DEFAULT \'direct_api\'',
+            'mode' => 'ENUM(\'live\',\'sandbox\') NOT NULL DEFAULT \'live\'',
+            'currency_mode' => 'ENUM(\'IRT\',\'IRR\') NOT NULL DEFAULT \'IRT\'',
+            'merchant_id' => 'VARCHAR(255) DEFAULT \'\'',
+            'api_key_enc' => 'TEXT NULL',
+            'terminal_id' => 'VARCHAR(255) DEFAULT \'\'',
+            'username' => 'VARCHAR(140) DEFAULT \'\'',
+            'password_enc' => 'TEXT NULL',
+            'callback_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'endpoint_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'config_json' => 'JSON NULL',
+            'capabilities_json' => 'JSON NULL',
+            'is_verified_adapter' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'sort_order' => 'INT NOT NULL DEFAULT 10',
+            'last_status' => 'VARCHAR(64) DEFAULT \'\'',
+            'last_checked_at' => 'DATETIME NULL',
+            'is_default' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'payment_transactions' => [
+            'order_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'gateway_id' => 'INT UNSIGNED NULL',
+            'provider_code' => 'VARCHAR(64) DEFAULT \'\'',
+            'amount_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'paid_amount_rial' => 'BIGINT NULL',
+            'fee_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'authority' => 'VARCHAR(160) DEFAULT \'\'',
+            'res_num' => 'VARCHAR(120) DEFAULT \'\'',
+            'callback_token' => 'VARCHAR(120) DEFAULT \'\'',
+            'idempotency_key' => 'VARCHAR(160) DEFAULT \'\'',
+            'ref_id' => 'VARCHAR(160) DEFAULT \'\'',
+            'rrn' => 'VARCHAR(160) DEFAULT \'\'',
+            'trace_no' => 'VARCHAR(80) DEFAULT \'\'',
+            'masked_pan' => 'VARCHAR(64) DEFAULT \'\'',
+            'hashed_pan' => 'VARCHAR(160) DEFAULT \'\'',
+            'status' => 'ENUM(\'initiated\',\'verifying\',\'verified\',\'failed\',\'cancelled\',\'reversed\',\'refunded\') NOT NULL DEFAULT \'initiated\'',
+            'gateway_state' => 'VARCHAR(64) DEFAULT \'pending\'',
+            'gateway_receipt_sig' => 'VARCHAR(255) DEFAULT \'\'',
+            'raw_callback_json' => 'LONGTEXT NULL',
+            'raw_verify_json' => 'LONGTEXT NULL',
+            'error_message' => 'TEXT NULL',
+            'verified_at' => 'DATETIME NULL',
+            'reversed_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'sms_gateways' => [
+            'name' => 'VARCHAR(140) NOT NULL DEFAULT \'\'',
+            'provider_code' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'adapter_type' => 'ENUM(\'direct_api\',\'wp_bridge\') NOT NULL DEFAULT \'direct_api\'',
+            'api_variant' => 'VARCHAR(40) NOT NULL DEFAULT \'default\'',
+            'api_key_enc' => 'TEXT NULL',
+            'username' => 'VARCHAR(140) DEFAULT \'\'',
+            'password_enc' => 'TEXT NULL',
+            'sender_number' => 'VARCHAR(64) DEFAULT \'\'',
+            'endpoint_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'config_json' => 'JSON NULL',
+            'capabilities_json' => 'JSON NULL',
+            'last_status' => 'VARCHAR(64) DEFAULT \'\'',
+            'last_checked_at' => 'DATETIME NULL',
+            'last_credit_amount' => 'DECIMAL(18,2) NULL',
+            'last_credit_checked_at' => 'DATETIME NULL',
+            'is_default' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'sms_templates' => [
+            'event_key' => 'VARCHAR(80) NOT NULL DEFAULT \'\'',
+            'title' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'body' => 'TEXT NULL',
+            'provider_pattern_code' => 'VARCHAR(120) DEFAULT \'\'',
+            'pattern_params_json' => 'JSON NULL',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+        ],
+        'sms_provider_patterns' => [
+            'provider_code' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'gateway_id' => 'INT UNSIGNED NULL',
+            'event_key' => 'VARCHAR(80) NOT NULL DEFAULT \'\'',
+            'template_code' => 'VARCHAR(120) DEFAULT \'\'',
+            'param_names_json' => 'JSON NULL',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'sms_logs' => [
+            'gateway_id' => 'INT UNSIGNED NULL',
+            'recipient_mobile' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'event_key' => 'VARCHAR(80) NOT NULL DEFAULT \'\'',
+            'message_body' => 'TEXT NULL',
+            'sending_type' => 'VARCHAR(24) DEFAULT \'webservice\'',
+            'pattern_code' => 'VARCHAR(120) DEFAULT \'\'',
+            'client_ref' => 'VARCHAR(120) DEFAULT \'\'',
+            'provider_message_id' => 'VARCHAR(120) DEFAULT \'\'',
+            'bulk_id' => 'VARCHAR(120) DEFAULT \'\'',
+            'delivery_status' => 'VARCHAR(64) DEFAULT \'\'',
+            'retry_after_seconds' => 'INT NULL',
+            'charge_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'status' => 'ENUM(\'queued\',\'sent\',\'failed\') NOT NULL DEFAULT \'queued\'',
+            'provider_response' => 'TEXT NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'contacts' => [
+            'first_name' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'last_name' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'full_name' => 'VARCHAR(200) NOT NULL DEFAULT \'\'',
+            'mobile' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'email' => 'VARCHAR(180) DEFAULT \'\'',
+            'sms_consent' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'consent_source' => 'VARCHAR(40) NOT NULL DEFAULT \'purchase\'',
+            'consent_updated_at' => 'DATETIME NULL',
+            'source' => 'VARCHAR(40) NOT NULL DEFAULT \'purchase\'',
+            'notes' => 'TEXT NULL',
+            'deleted_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'contact_event_links' => [
+            'contact_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'event_id' => 'BIGINT UNSIGNED NULL',
+            'session_id' => 'BIGINT UNSIGNED NULL',
+            'order_id' => 'BIGINT UNSIGNED NULL',
+            'ticket_id' => 'BIGINT UNSIGNED NULL',
+            'relation_type' => 'ENUM(\'purchase\',\'guest_ticket\',\'rep_sale\',\'manual\') NOT NULL DEFAULT \'purchase\'',
+            'event_title_snapshot' => 'VARCHAR(255) DEFAULT \'\'',
+            'session_title_snapshot' => 'VARCHAR(255) DEFAULT \'\'',
+            'session_jalali_snapshot' => 'VARCHAR(32) DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'sms_campaigns' => [
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'event_id' => 'BIGINT UNSIGNED NULL',
+            'session_ids_json' => 'JSON NULL',
+            'gateway_id' => 'INT UNSIGNED NULL',
+            'sending_type' => 'ENUM(\'webservice\',\'pattern\') NOT NULL DEFAULT \'webservice\'',
+            'pattern_code' => 'VARCHAR(120) DEFAULT \'\'',
+            'pattern_params_json' => 'JSON NULL',
+            'message_body' => 'TEXT NULL',
+            'sender_number' => 'VARCHAR(64) DEFAULT \'\'',
+            'total_recipients' => 'INT NOT NULL DEFAULT 0',
+            'queued_count' => 'INT NOT NULL DEFAULT 0',
+            'sent_count' => 'INT NOT NULL DEFAULT 0',
+            'delivered_count' => 'INT NOT NULL DEFAULT 0',
+            'failed_count' => 'INT NOT NULL DEFAULT 0',
+            'skipped_count' => 'INT NOT NULL DEFAULT 0',
+            'status' => 'ENUM(\'draft\',\'queued\',\'running\',\'paused_rate_limit\',\'paused_credit\',\'completed\',\'failed\',\'cancelled\') NOT NULL DEFAULT \'draft\'',
+            'last_error' => 'TEXT NULL',
+            'charge_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'next_retry_at' => 'DATETIME NULL',
+            'created_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'confirmed_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'confirmed_at' => 'DATETIME NULL',
+            'started_at' => 'DATETIME NULL',
+            'completed_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'sms_campaign_recipients' => [
+            'campaign_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'contact_id' => 'BIGINT UNSIGNED NULL',
+            'mobile' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'full_name' => 'VARCHAR(200) DEFAULT \'\'',
+            'event_id' => 'BIGINT UNSIGNED NULL',
+            'session_id' => 'BIGINT UNSIGNED NULL',
+            'sms_log_id' => 'BIGINT UNSIGNED NULL',
+            'provider_message_id' => 'VARCHAR(120) DEFAULT \'\'',
+            'bulk_id' => 'VARCHAR(120) DEFAULT \'\'',
+            'status' => 'ENUM(\'queued\',\'sending\',\'sent\',\'delivered\',\'failed\',\'skipped_no_consent\') NOT NULL DEFAULT \'queued\'',
+            'delivery_status' => 'VARCHAR(64) DEFAULT \'\'',
+            'error_message' => 'TEXT NULL',
+            'attempts' => 'INT NOT NULL DEFAULT 0',
+            'sent_at' => 'DATETIME NULL',
+            'delivered_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'otp_codes' => [
+            'mobile' => 'VARCHAR(32) NOT NULL DEFAULT \'\'',
+            'code_hash' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'expires_at' => 'DATETIME NULL',
+            'attempts' => 'INT NOT NULL DEFAULT 0',
+            'used' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'wp_bridge_config' => [
+            'is_enabled' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'bridge_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'api_key_enc' => 'TEXT NULL',
+            'signing_secret_enc' => 'TEXT NULL',
+            'allowed_plugins_json' => 'JSON NULL',
+            'last_ping_status' => 'VARCHAR(64) DEFAULT \'disabled\'',
+            'last_ping_at' => 'DATETIME NULL',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'plugin_inspector_reports' => [
+            'filename' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'size_bytes' => 'BIGINT NOT NULL DEFAULT 0',
+            'detected_kind' => 'VARCHAR(64) DEFAULT \'\'',
+            'detected_provider' => 'VARCHAR(64) DEFAULT \'\'',
+            'findings_json' => 'LONGTEXT NULL',
+            'endpoints_json' => 'JSON NULL',
+            'hooks_json' => 'JSON NULL',
+            'warnings_json' => 'JSON NULL',
+            'uploaded_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'audit_logs' => [
+            'actor_user_id' => 'BIGINT UNSIGNED NULL',
+            'actor_name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'action' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'entity_type' => 'VARCHAR(80) NOT NULL DEFAULT \'\'',
+            'entity_id' => 'VARCHAR(64) DEFAULT \'\'',
+            'details_json' => 'JSON NULL',
+            'ip_address' => 'VARCHAR(64) DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'event_pricing_rules' => [
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'base_price_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'section_prices_json' => 'JSON NULL',
+            'row_prices_json' => 'JSON NULL',
+            'seat_prices_json' => 'JSON NULL',
+            'permanent_locked_seats_json' => 'JSON NULL',
+            'permanent_lock_reasons_json' => 'JSON NULL',
+            'is_locked' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'event_announcements' => [
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'body' => 'TEXT NULL',
+            'text_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#F8FAFC\'',
+            'bg_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#1E1B4B\'',
+            'font_size' => 'VARCHAR(20) NOT NULL DEFAULT \'14px\'',
+            'font_weight' => 'VARCHAR(20) NOT NULL DEFAULT \'600\'',
+            'icon' => 'VARCHAR(40) NOT NULL DEFAULT \'megaphone\'',
+            'border_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#7C3AED\'',
+            'border_width' => 'INT NOT NULL DEFAULT 1',
+            'border_radius' => 'INT NOT NULL DEFAULT 14',
+            'layout_mode' => 'ENUM(\'full\',\'inline\') NOT NULL DEFAULT \'full\'',
+            'style_json' => 'JSON NULL',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'event_content_blocks' => [
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'body' => 'LONGTEXT NULL',
+            'text_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#E2E8F0\'',
+            'bg_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#121524\'',
+            'font_family' => 'VARCHAR(80) NOT NULL DEFAULT \'Vazirmatn\'',
+            'font_size' => 'VARCHAR(20) NOT NULL DEFAULT \'14px\'',
+            'font_weight' => 'VARCHAR(20) NOT NULL DEFAULT \'400\'',
+            'padding_px' => 'INT NOT NULL DEFAULT 20',
+            'border_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#272C44\'',
+            'border_radius' => 'INT NOT NULL DEFAULT 16',
+            'icon' => 'VARCHAR(40) NOT NULL DEFAULT \'file-text\'',
+            'image_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'style_json' => 'JSON NULL',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'hero_banners' => [
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'subtitle' => 'TEXT NULL',
+            'button_text' => 'VARCHAR(120) DEFAULT \'مشاهده جزئیات\'',
+            'target_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'desktop_image_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'mobile_image_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'display_duration_ms' => 'INT NOT NULL DEFAULT 5000',
+            'desktop_image' => 'VARCHAR(255) DEFAULT \'\'',
+            'mobile_image' => 'VARCHAR(255) DEFAULT \'\'',
+            'link_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'cta_text' => 'VARCHAR(120) DEFAULT \'\'',
+            'duration_ms' => 'INT NOT NULL DEFAULT 6000',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'starts_at' => 'DATETIME NULL',
+            'ends_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'ticket_templates' => [
+            'event_id' => 'BIGINT UNSIGNED NULL',
+            'name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'layout_style' => 'VARCHAR(40) NOT NULL DEFAULT \'poster_hero\'',
+            'poster_image' => 'VARCHAR(255) DEFAULT \'\'',
+            'logo_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'bg_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#0F172A\'',
+            'card_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#1E293B\'',
+            'primary_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#3B6BFF\'',
+            'secondary_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#0F172A\'',
+            'accent_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#38BDF8\'',
+            'text_color' => 'VARCHAR(20) NOT NULL DEFAULT \'#F8FAFC\'',
+            'font_family' => 'VARCHAR(80) NOT NULL DEFAULT \'Vazirmatn\'',
+            'header_note' => 'TEXT NULL',
+            'footer_note' => 'TEXT NULL',
+            'show_poster' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'show_logo' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'version' => 'INT NOT NULL DEFAULT 1',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'homepage_intro_settings' => [
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'تیکاما؛ بلیت تجربه‌های تازه\'',
+            'description' => 'TEXT NULL',
+            'title_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#0f172a\'',
+            'text_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#475569\'',
+            'title_size' => 'INT NOT NULL DEFAULT 36',
+            'text_size' => 'INT NOT NULL DEFAULT 16',
+            'font_family' => 'VARCHAR(120) NOT NULL DEFAULT \'Vazirmatn, sans-serif\'',
+            'text_align' => 'VARCHAR(20) NOT NULL DEFAULT \'right\'',
+            'bg_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#090B10\'',
+            'bg_image_url' => 'VARCHAR(255) DEFAULT \'\'',
+            'use_adaptive_theme' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'padding_y' => 'INT NOT NULL DEFAULT 44',
+            'min_height' => 'INT NOT NULL DEFAULT 0',
+            'search_enabled' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'search_placeholder' => 'VARCHAR(255) NOT NULL DEFAULT \'جست‌وجوی نام رویداد، سالن یا شهر...\'',
+            'search_bg_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#ffffff\'',
+            'search_text_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#0f172a\'',
+            'search_font_size' => 'INT NOT NULL DEFAULT 14',
+            'search_button_text' => 'VARCHAR(80) NOT NULL DEFAULT \'جست‌وجو\'',
+            'search_button_bg' => 'VARCHAR(32) NOT NULL DEFAULT \'#3B6BFF\'',
+            'search_button_text_color' => 'VARCHAR(32) NOT NULL DEFAULT \'#ffffff\'',
+            'search_radius' => 'INT NOT NULL DEFAULT 14',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'header_menus' => [
+            'label' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'target_type' => 'VARCHAR(40) NOT NULL DEFAULT \'view\'',
+            'target_value' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+        ],
+        'homepage_sections' => [
+            'section_key' => 'VARCHAR(80) NOT NULL DEFAULT \'\'',
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'subtitle' => 'TEXT NULL',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+        ],
+        'cms_pages' => [
+            'slug' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'page_type' => 'VARCHAR(40) NOT NULL DEFAULT \'page\'',
+            'content' => 'LONGTEXT NULL',
+            'draft_title' => 'VARCHAR(255) DEFAULT \'\'',
+            'draft_content' => 'LONGTEXT NULL',
+            'content_style_json' => 'JSON NULL',
+            'contact_info_json' => 'JSON NULL',
+            'about_sections_json' => 'JSON NULL',
+            'seo_title' => 'VARCHAR(255) DEFAULT \'\'',
+            'seo_description' => 'TEXT NULL',
+            'is_published' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'current_version' => 'INT NOT NULL DEFAULT 1',
+            'published_at' => 'DATETIME NULL',
+            'published_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'published_by_name' => 'VARCHAR(180) DEFAULT \'\'',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'cms_page_versions' => [
+            'page_id' => 'BIGINT UNSIGNED NULL',
+            'page_slug' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'version_number' => 'INT NOT NULL DEFAULT 0',
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'content' => 'LONGTEXT NULL',
+            'meta_json' => 'JSON NULL',
+            'status' => 'VARCHAR(32) NOT NULL DEFAULT \'published\'',
+            'change_note' => 'TEXT NULL',
+            'created_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'created_by_name' => 'VARCHAR(180) DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            'published_at' => 'DATETIME NULL',
+        ],
+        'faq_items' => [
+            'question' => 'TEXT NULL',
+            'answer_html' => 'LONGTEXT NULL',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'support_tickets' => [
+            'ticket_code' => 'VARCHAR(40) NOT NULL DEFAULT \'\'',
+            'user_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'sender_role' => 'ENUM(\'customer\',\'sales_rep\') NOT NULL DEFAULT \'customer\'',
+            'rep_id' => 'BIGINT UNSIGNED NULL',
+            'category' => 'VARCHAR(64) NOT NULL DEFAULT \'general\'',
+            'topic' => 'VARCHAR(120) DEFAULT \'\'',
+            'subject' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'message' => 'LONGTEXT NULL',
+            'status' => 'ENUM(\'new\',\'in_progress\',\'waiting_user\',\'answered\',\'closed\') NOT NULL DEFAULT \'new\'',
+            'assigned_admin_id' => 'BIGINT UNSIGNED NULL',
+            'admin_reply' => 'LONGTEXT NULL',
+            'unread_by_admin' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'unread_by_user' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'last_message_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+            'closed_at' => 'DATETIME NULL',
+        ],
+        'support_messages' => [
+            'ticket_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'sender_user_id' => 'BIGINT UNSIGNED NULL',
+            'sender_role' => 'ENUM(\'customer\',\'sales_rep\',\'super_admin\') NOT NULL DEFAULT \'customer\'',
+            'sender_name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'body' => 'LONGTEXT NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'support_attachments' => [
+            'ticket_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'message_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'stored_filename' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'original_name' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'mime_type' => 'VARCHAR(120) NOT NULL DEFAULT \'\'',
+            'size_bytes' => 'BIGINT NOT NULL DEFAULT 0',
+            'uploaded_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'support_status_history' => [
+            'ticket_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'from_status' => 'VARCHAR(40) DEFAULT \'\'',
+            'to_status' => 'VARCHAR(40) NOT NULL DEFAULT \'\'',
+            'changed_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'changed_by_name' => 'VARCHAR(180) DEFAULT \'\'',
+            'note' => 'TEXT NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'media_library' => [
+            'title' => 'VARCHAR(255) DEFAULT \'\'',
+            'filename' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'original_name' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'url' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'mime_type' => 'VARCHAR(120) DEFAULT \'\'',
+            'size_bytes' => 'BIGINT NOT NULL DEFAULT 0',
+            'uploaded_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'user_favorites' => [
+            'user_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'system_backups' => [
+            'version' => 'VARCHAR(40) NOT NULL DEFAULT \'\'',
+            'filename' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'size_bytes' => 'BIGINT NOT NULL DEFAULT 0',
+            'note' => 'TEXT NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'error_logs' => [
+            'source' => 'VARCHAR(32) NOT NULL DEFAULT \'php\'',
+            'level' => 'VARCHAR(24) NOT NULL DEFAULT \'error\'',
+            'request_id' => 'VARCHAR(64) DEFAULT \'\'',
+            'method' => 'VARCHAR(16) DEFAULT \'\'',
+            'path' => 'VARCHAR(320) DEFAULT \'\'',
+            'status_code' => 'INT NOT NULL DEFAULT 500',
+            'user_id' => 'BIGINT UNSIGNED NULL',
+            'user_role' => 'VARCHAR(32) DEFAULT \'\'',
+            'message' => 'TEXT NULL',
+            'stack' => 'LONGTEXT NULL',
+            'context_json' => 'LONGTEXT NULL',
+            'ip_address' => 'VARCHAR(64) DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'event_reviews' => [
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'user_id' => 'BIGINT UNSIGNED NULL',
+            'author_name' => 'VARCHAR(180) NOT NULL DEFAULT \'\'',
+            'rating' => 'TINYINT NOT NULL DEFAULT 5',
+            'comment' => 'TEXT NULL',
+            'status' => 'ENUM(\'pending\',\'approved\',\'rejected\') NOT NULL DEFAULT \'pending\'',
+            'rejection_reason' => 'TEXT NULL',
+            'is_verified_buyer' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'moderated_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'moderated_at' => 'DATETIME NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'site_terms_versions' => [
+            'version_number' => 'INT NOT NULL DEFAULT 0',
+            'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
+            'content' => 'LONGTEXT NULL',
+            'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'created_by_user_id' => 'BIGINT UNSIGNED NULL',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'newsletter_subscribers' => [
+            'email' => 'VARCHAR(190) NOT NULL DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        ],
+        'schema_migrations' => [
+            'migration_name' => 'VARCHAR(190) NOT NULL DEFAULT \'\'',
+            'checksum' => 'CHAR(64) NOT NULL DEFAULT \'\'',
+            'status' => 'ENUM(\'running\',\'applied\',\'failed\') NOT NULL DEFAULT \'running\'',
+            'statements_total' => 'INT NOT NULL DEFAULT 0',
+            'statements_executed' => 'INT NOT NULL DEFAULT 0',
+            'error_message' => 'TEXT NULL',
+            'started_at' => 'DATETIME NULL',
+            'finished_at' => 'DATETIME NULL',
         ],
     ];
 
-    $chkCol = $pdo->prepare(
-        'SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?'
-    );
-    $chkTbl = $pdo->prepare(
-        'SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?'
-    );
+    $indexSpecs = [
+        'event_sessions' => [
+            'idx_es_event_access' => 'event_id, access_status, session_date',
+        ],
+        'hall_seats' => [
+            'idx_seat_lock' => 'session_id, status',
+        ],
+        'orders' => [
+            'idx_orders_ticket_number' => 'ticket_number',
+            'idx_orders_bestsellers' => 'channel, payment_method, status, is_guest, event_id',
+        ],
+        'tickets' => [
+            'idx_ticket_number' => 'ticket_number',
+            'idx_ticket_res_code' => 'reservation_code',
+        ],
+        'ticket_checkins' => [
+            'idx_checkin_number' => 'ticket_number',
+        ],
+        'payment_transactions' => [
+            'idx_pt_order' => 'order_id',
+            'idx_pt_authority' => 'authority',
+            'idx_pt_res_num' => 'res_num',
+            'idx_pt_idemp' => 'idempotency_key',
+        ],
+        'sms_logs' => [
+            'idx_sms_logs_msg' => 'provider_message_id',
+        ],
+        'contacts' => [
+            'idx_contacts_mobile_active' => 'mobile, deleted_at',
+            'idx_contacts_name' => 'last_name, first_name',
+        ],
+        'contact_event_links' => [
+            'idx_cel_contact' => 'contact_id',
+            'idx_cel_event_session' => 'event_id, session_id',
+        ],
+        'sms_campaigns' => [
+            'idx_sms_campaigns_status' => 'status, next_retry_at',
+        ],
+        'sms_campaign_recipients' => [
+            'idx_camp_rec_status' => 'campaign_id, status',
+        ],
+        'otp_codes' => [
+            'idx_otp_mobile' => 'mobile',
+        ],
+        'cms_page_versions' => [
+            'idx_cms_ver_slug' => 'page_slug, version_number',
+        ],
+        'error_logs' => [
+            'idx_error_logs_created' => 'created_at',
+            'idx_error_logs_source_level' => 'source, level',
+        ],
+    ];
+
+    $existingTables = [];
+    $existingCols = [];
+    try {
+        $tblRows = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+        foreach ($tblRows as $tName) {
+            $existingTables[(string)$tName] = true;
+        }
+        $colStmt = $pdo->prepare('SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ?');
+        $colStmt->execute([$dbName]);
+        while ($row = $colStmt->fetch(PDO::FETCH_ASSOC)) {
+            $existingCols[(string)$row['TABLE_NAME']][(string)$row['COLUMN_NAME']] = true;
+        }
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'error', 'message' => 'Schema metadata query failed: ' . $e->getMessage()]);
+    }
 
     foreach ($columnSpecs as $table => $cols) {
-        $chkTbl->execute([$dbName, $table]);
-        if ((int)$chkTbl->fetchColumn() === 0) {
+        if (empty($existingTables[$table])) {
             continue;
         }
         foreach ($cols as $colName => $colDef) {
-            $chkCol->execute([$dbName, $table, $colName]);
-            if ((int)$chkCol->fetchColumn() === 0) {
-                try {
-                    $pdo->exec("ALTER TABLE `{$table}` ADD COLUMN `{$colName}` {$colDef}");
-                } catch (Throwable) {
-                    // Ignore concurrent alteration
-                }
+            if (!empty($existingCols[$table][$colName])) {
+                continue;
+            }
+            try {
+                $pdo->exec("ALTER TABLE `{$table}` ADD COLUMN `{$colName}` {$colDef}");
+                $existingCols[$table][$colName] = true;
+            } catch (Throwable $e) {
+                tikama_write_error_log($pdo, [
+                    'source' => 'schema_sync',
+                    'level' => 'error',
+                    'message' => "ADD COLUMN {$table}.{$colName} failed: " . $e->getMessage(),
+                ]);
             }
         }
+    }
+
+    $existingIdx = [];
+    try {
+        $idxStmt = $pdo->prepare('SELECT DISTINCT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ?');
+        $idxStmt->execute([$dbName]);
+        while ($row = $idxStmt->fetch(PDO::FETCH_ASSOC)) {
+            $existingIdx[(string)$row['TABLE_NAME']][(string)$row['INDEX_NAME']] = true;
+        }
+    } catch (Throwable) {
+    }
+
+    foreach ($indexSpecs as $table => $idxs) {
+        if (empty($existingTables[$table])) {
+            continue;
+        }
+        foreach ($idxs as $idxName => $idxCols) {
+            if (!empty($existingIdx[$table][$idxName])) {
+                continue;
+            }
+            try {
+                $pdo->exec("ALTER TABLE `{$table}` ADD INDEX `{$idxName}` ({$idxCols})");
+                $existingIdx[$table][$idxName] = true;
+            } catch (Throwable $e) {
+                tikama_write_error_log($pdo, [
+                    'source' => 'schema_sync',
+                    'level' => 'warning',
+                    'message' => "ADD INDEX {$table}.{$idxName} failed: " . $e->getMessage(),
+                ]);
+            }
+        }
+    }
+
+    try {
+        $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+    } catch (Throwable) {
     }
 
     try {
         $pdo->prepare(
             'INSERT INTO system_config (config_key, config_value) VALUES (\'schema_version\', ?) ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)'
         )->execute([TIKAMA_SCHEMA_VERSION]);
-    } catch (Throwable) {
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Schema version update failed: ' . $e->getMessage()]);
     }
 }
 
@@ -583,7 +1612,7 @@ function tikama_verify_token(string $token, string $secret): ?array
 
 function tikama_extract_token_with_source(): array
 {
-    $hdr = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+    $hdr = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_REDIRECT_HTTP_AUTHORIZATION'] ?? '');
     if ($hdr === '' && function_exists('apache_request_headers')) {
         $all = apache_request_headers();
         if (is_array($all)) {

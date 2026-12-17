@@ -1096,6 +1096,7 @@ app.post('/api/discounts/validate', (req, res) => {
         code: string;
         type: 'percent' | 'fixed';
         value: number;
+        max_discount_toman?: number | null;
         event_id: number | null;
         applies_to_all_events: number | null;
         max_uses: number;
@@ -1140,14 +1141,17 @@ app.post('/api/discounts/validate', (req, res) => {
     return;
   }
 
-  const discountToman =
+  const rawDiscountToman =
     d.type === 'percent' ? Math.round((authoritativeSubtotal * d.value) / 100) : Math.min(authoritativeSubtotal, d.value);
+  const maxDiscToman = Math.max(0, Number(d.max_discount_toman || 0));
+  const discountToman = d.type === 'percent' && maxDiscToman > 0 ? Math.min(rawDiscountToman, maxDiscToman) : rawDiscountToman;
   const finalTotalToman = Math.max(0, authoritativeSubtotal - discountToman);
   res.json({
     valid: true,
     code: d.code,
     type: d.type,
     value: d.value,
+    max_discount_toman: maxDiscToman,
     subtotalToman: authoritativeSubtotal,
     discountToman,
     finalTotalToman,
@@ -1322,6 +1326,7 @@ app.post('/api/orders', async (req, res) => {
               code: string;
               type: 'percent' | 'fixed';
               value: number;
+              max_discount_toman?: number | null;
               event_id: number | null;
               applies_to_all_events: number | null;
               max_uses: number;
@@ -1335,7 +1340,9 @@ app.post('/api/orders', async (req, res) => {
         if (!disc) throw new Error('کد تخفیف واردشده نامعتبر است.');
         const check = validateDiscountRecord(disc, event.id, cleanMobile);
         if (!check.valid) throw new Error(check.error);
-        discountToman = disc.type === 'percent' ? Math.round((subtotal * disc.value) / 100) : Math.min(subtotal, disc.value);
+        const rawDiscAmt = disc.type === 'percent' ? Math.round((subtotal * disc.value) / 100) : Math.min(subtotal, disc.value);
+        const maxDiscCap = Math.max(0, Number(disc.max_discount_toman || 0));
+        discountToman = disc.type === 'percent' && maxDiscCap > 0 ? Math.min(rawDiscAmt, maxDiscCap) : rawDiscAmt;
         db.prepare(`UPDATE discounts SET used_count = used_count + 1 WHERE id = ?`).run(disc.id);
       }
 
@@ -4006,6 +4013,7 @@ app.post('/api/admin/discounts', requireSuperAdmin, (req, res) => {
   }
 
   const maxUses = Math.max(0, Number(b.max_uses ?? 0));
+  const maxDiscountToman = Math.max(0, Number(b.max_discount_toman ?? 0));
   const perCustomerLimit = Math.max(0, Number(b.per_customer_limit ?? 0));
   const isActive = b.is_active === false || b.is_active === 0 ? 0 : 1;
 
@@ -4014,14 +4022,15 @@ app.post('/api/admin/discounts', requireSuperAdmin, (req, res) => {
       const info = db
         .prepare(
           `INSERT INTO discounts (
-            code, type, value, event_id, applies_to_all_events, rep_id,
+            code, type, value, max_discount_toman, event_id, applies_to_all_events, rep_id,
             max_uses, per_customer_limit, starts_at, ends_at, is_active
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           cleanCode,
           discType,
           Math.round(discValue),
+          maxDiscountToman,
           !appliesAll && rawEventIds.length === 1 ? rawEventIds[0] : null,
           appliesAll ? 1 : 0,
           b.rep_id ? Number(b.rep_id) : null,
@@ -4106,6 +4115,8 @@ app.put('/api/admin/discounts/:id', requireSuperAdmin, (req, res) => {
   }
 
   const maxUses = b.max_uses !== undefined ? Math.max(0, Number(b.max_uses)) : Number(existing.max_uses ?? 0);
+  const maxDiscountToman =
+    b.max_discount_toman !== undefined ? Math.max(0, Number(b.max_discount_toman)) : Math.max(0, Number(existing.max_discount_toman ?? 0));
   const perCustomerLimit =
     b.per_customer_limit !== undefined ? Math.max(0, Number(b.per_customer_limit)) : Number(existing.per_customer_limit ?? 0);
   const startsAt = b.starts_at !== undefined ? b.starts_at || null : existing.starts_at;
@@ -4116,7 +4127,7 @@ app.put('/api/admin/discounts/:id', requireSuperAdmin, (req, res) => {
     const updTx = db.transaction(() => {
       db.prepare(
         `UPDATE discounts SET
-          code = ?, type = ?, value = ?,
+          code = ?, type = ?, value = ?, max_discount_toman = ?,
           event_id = ?, applies_to_all_events = ?,
           max_uses = ?, per_customer_limit = ?,
           starts_at = ?, ends_at = ?, is_active = ?
@@ -4125,6 +4136,7 @@ app.put('/api/admin/discounts/:id', requireSuperAdmin, (req, res) => {
         cleanCode,
         discType,
         Math.round(discValue),
+        maxDiscountToman,
         !appliesAll && rawEventIds.length === 1 ? rawEventIds[0] : null,
         appliesAll ? 1 : 0,
         maxUses,

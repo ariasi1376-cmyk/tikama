@@ -789,18 +789,76 @@ function tikama_handle_auth_customer_routes(
     }
 
     // 5. Support Tickets
+    $loadSupportDetail = static function (int $ticketId) use ($pdo): ?array {
+        $tStmt = $pdo->prepare(
+            'SELECT st.*,
+                    u.full_name AS user_full_name, u.username AS user_username, u.mobile AS user_mobile, u.role AS user_role,
+                    au.full_name AS assigned_admin_name,
+                    sr.rep_code AS rep_code
+             FROM support_tickets st
+             LEFT JOIN users u ON u.id = st.user_id
+             LEFT JOIN users au ON au.id = st.assigned_admin_id
+             LEFT JOIN sales_representatives sr ON sr.id = st.rep_id
+             WHERE st.id = ? LIMIT 1'
+        );
+        $tStmt->execute([$ticketId]);
+        $ticket = $tStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$ticket) {
+            return null;
+        }
+        $mStmt = $pdo->prepare('SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY created_at ASC, id ASC');
+        $mStmt->execute([$ticketId]);
+        $rawMessages = $mStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $aStmt = $pdo->prepare(
+            'SELECT id, ticket_id, message_id, original_name AS original_filename, mime_type, size_bytes, uploaded_by_user_id, created_at
+             FROM support_attachments WHERE ticket_id = ? ORDER BY id ASC'
+        );
+        $aStmt->execute([$ticketId]);
+        $attByMsg = [];
+        foreach ($aStmt->fetchAll(PDO::FETCH_ASSOC) as $att) {
+            $mid = (int)($att['message_id'] ?? 0);
+            $attByMsg[$mid][] = $att;
+        }
+        $messages = array_map(static function (array $m) use ($attByMsg): array {
+            $m['attachments'] = $attByMsg[(int)$m['id']] ?? [];
+            return $m;
+        }, $rawMessages);
+
+        $hStmt = $pdo->prepare(
+            'SELECT id, ticket_id, from_status AS old_status, to_status AS new_status, changed_by_user_id, changed_by_name, note, created_at
+             FROM support_status_history WHERE ticket_id = ? ORDER BY created_at DESC, id DESC'
+        );
+        $hStmt->execute([$ticketId]);
+        $statusHistory = $hStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        return ['ticket' => $ticket, 'messages' => $messages, 'statusHistory' => $statusHistory];
+    };
+
     if ($method === 'GET' && $path === '/api/support/unread-count') {
         $u = tikama_require_auth($authUser);
         $cnt = $u['role'] === 'super_admin'
-            ? (int)$pdo->query('SELECT COUNT(*) FROM support_tickets WHERE unread_by_admin = 1')->fetchColumn()
+            ? (int)$pdo->query("SELECT COUNT(*) FROM support_tickets WHERE unread_by_admin = 1 AND status != 'closed'")->fetchColumn()
             : (int)$pdo->query('SELECT COUNT(*) FROM support_tickets WHERE user_id = ' . (int)$u['id'] . ' AND unread_by_user = 1')->fetchColumn();
         tikama_json_response(200, ['unreadCount' => $cnt]);
     }
 
     if ($method === 'GET' && $path === '/api/support/tickets') {
         $u = tikama_require_auth($authUser);
-        $stmt = $pdo->prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY updated_at DESC, id DESC');
-        $stmt->execute([(int)$u['id']]);
+        $statusFilter = trim((string)($_GET['status'] ?? ''));
+        $allowedStatuses = ['new', 'in_progress', 'waiting_user', 'answered', 'closed'];
+        $sql = 'SELECT st.*,
+                       (SELECT COUNT(*) FROM support_messages sm WHERE sm.ticket_id = st.id) AS messages_count,
+                       (SELECT COUNT(*) FROM support_attachments sa WHERE sa.ticket_id = st.id) AS attachments_count
+                FROM support_tickets st WHERE st.user_id = ?';
+        $params = [(int)$u['id']];
+        if ($statusFilter !== '' && in_array($statusFilter, $allowedStatuses, true)) {
+            $sql .= ' AND st.status = ?';
+            $params[] = $statusFilter;
+        }
+        $sql .= ' ORDER BY COALESCE(st.last_message_at, st.created_at) DESC, st.id DESC';
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
         $tickets = $stmt->fetchAll(PDO::FETCH_ASSOC);
         $unread = (int)$pdo->query('SELECT COUNT(*) FROM support_tickets WHERE user_id = ' . (int)$u['id'] . ' AND unread_by_user = 1')->fetchColumn();
         tikama_json_response(200, ['tickets' => $tickets, 'unreadCount' => $unread]);
@@ -811,32 +869,37 @@ function tikama_handle_auth_customer_routes(
         $body = tikama_json_body();
         $subject = trim((string)($body['subject'] ?? $_POST['subject'] ?? ''));
         $message = trim((string)($body['message'] ?? $_POST['message'] ?? ''));
-        $category = trim((string)($body['category'] ?? $_POST['category'] ?? 'general'));
-        if ($subject === '' || $message === '') {
-            tikama_json_response(400, ['error' => 'موضوع و متن پیام الزامی است.']);
+        $category = trim((string)($body['category'] ?? $_POST['category'] ?? 'general')) ?: 'general';
+        $topic = trim((string)($body['topic'] ?? $_POST['topic'] ?? ''));
+        if (mb_strlen($subject, 'UTF-8') < 3 || mb_strlen($message, 'UTF-8') < 3) {
+            tikama_json_response(400, ['error' => 'عنوان تیکت و متن پیام پشتیبانی الزامی است.']);
         }
         $code = 'SUP-' . strtoupper(bin2hex(random_bytes(3)));
         $senderRole = $u['role'] === 'sales_rep' ? 'sales_rep' : 'customer';
-        $pdo->prepare('INSERT INTO support_tickets (ticket_code, user_id, sender_role, rep_id, category, subject, message, status, unread_by_admin, unread_by_user, last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, \'new\', 1, 0, NOW())')
-            ->execute([$code, (int)$u['id'], $senderRole, $u['rep_id'], $category, $subject, $message]);
+        $senderName = $u['role'] === 'sales_rep' ? ((string)$u['username'] ?: (string)$u['full_name']) : ((string)$u['full_name'] ?: (string)$u['mobile']);
+        $pdo->prepare('INSERT INTO support_tickets (ticket_code, user_id, sender_role, rep_id, category, topic, subject, message, status, unread_by_admin, unread_by_user, last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'new\', 1, 0, NOW())')
+            ->execute([$code, (int)$u['id'], $senderRole, $u['rep_id'], $category, $topic, $subject, $message]);
         $tid = (int)$pdo->lastInsertId();
         $pdo->prepare('INSERT INTO support_messages (ticket_id, sender_user_id, sender_role, sender_name, body) VALUES (?, ?, ?, ?, ?)')
-            ->execute([$tid, (int)$u['id'], $senderRole, (string)$u['full_name'], $message]);
+            ->execute([$tid, (int)$u['id'], $senderRole, $senderName, $message]);
         $mid = (int)$pdo->lastInsertId();
         tikama_handle_support_file_upload($pdo, $tid, $mid, (int)$u['id']);
-        tikama_json_response(201, ['ok' => true, 'id' => $tid, 'ticket_code' => $code]);
+        $pdo->prepare("INSERT INTO support_status_history (ticket_id, from_status, to_status, changed_by_user_id, changed_by_name, note) VALUES (?, '', 'new', ?, ?, 'ایجاد تیکت توسط کاربر')")
+            ->execute([$tid, (int)$u['id'], $senderName]);
+        $detail = $loadSupportDetail($tid) ?? [];
+        tikama_json_response(201, array_merge(['ok' => true, 'id' => $tid, 'ticket_code' => $code], $detail));
     }
 
     if ($method === 'GET' && preg_match('#^/api/support/tickets/(\d+)$#', $path, $m)) {
         $u = tikama_require_auth($authUser);
         $tid = (int)$m[1];
-        $stmt = $pdo->prepare('SELECT * FROM support_tickets WHERE id = ? LIMIT 1');
+        $stmt = $pdo->prepare('SELECT id, user_id FROM support_tickets WHERE id = ? LIMIT 1');
         $stmt->execute([$tid]);
-        $t = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$t) {
+        $base = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$base) {
             tikama_json_response(404, ['error' => 'تیکت یافت نشد.']);
         }
-        if ($u['role'] !== 'super_admin' && (int)$t['user_id'] !== (int)$u['id']) {
+        if ($u['role'] !== 'super_admin' && (int)$base['user_id'] !== (int)$u['id']) {
             tikama_json_response(403, ['error' => 'دسترسی غیرمجاز به این تیکت.']);
         }
         if ($u['role'] === 'super_admin') {
@@ -844,46 +907,65 @@ function tikama_handle_auth_customer_routes(
         } else {
             $pdo->prepare('UPDATE support_tickets SET unread_by_user = 0 WHERE id = ?')->execute([$tid]);
         }
-        $msgs = $pdo->prepare('SELECT * FROM support_messages WHERE ticket_id = ? ORDER BY id ASC');
-        $msgs->execute([$tid]);
-        $messages = $msgs->fetchAll(PDO::FETCH_ASSOC);
-        $attStmt = $pdo->prepare('SELECT id, message_id, original_name, mime_type, size_bytes FROM support_attachments WHERE ticket_id = ?');
-        $attStmt->execute([$tid]);
-        $atts = $attStmt->fetchAll(PDO::FETCH_ASSOC);
-        tikama_json_response(200, ['ticket' => $t, 'messages' => $messages, 'attachments' => $atts]);
+        $detail = $loadSupportDetail($tid);
+        tikama_json_response(200, $detail ?? ['ticket' => null, 'messages' => [], 'statusHistory' => []]);
     }
 
     if ($method === 'POST' && preg_match('#^/api/support/tickets/(\d+)/messages$#', $path, $m)) {
         $u = tikama_require_auth($authUser);
         $tid = (int)$m[1];
-        $stmt = $pdo->prepare('SELECT * FROM support_tickets WHERE id = ? LIMIT 1');
+        $stmt = $pdo->prepare('SELECT st.*, u.mobile AS owner_mobile FROM support_tickets st LEFT JOIN users u ON u.id = st.user_id WHERE st.id = ? LIMIT 1');
         $stmt->execute([$tid]);
         $t = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$t) {
             tikama_json_response(404, ['error' => 'تیکت یافت نشد.']);
         }
-        if ($u['role'] !== 'super_admin' && (int)$t['user_id'] !== (int)$u['id']) {
+        $isAdmin = $u['role'] === 'super_admin';
+        if (!$isAdmin && (int)$t['user_id'] !== (int)$u['id']) {
             tikama_json_response(403, ['error' => 'دسترسی غیرمجاز است.']);
+        }
+        if (!$isAdmin && $t['status'] === 'closed') {
+            tikama_json_response(400, ['error' => 'این تیکت بسته شده است و امکان ارسال پاسخ جدید وجود ندارد.']);
         }
         $body = tikama_json_body();
         $msgText = trim((string)($body['body'] ?? $body['message'] ?? $_POST['body'] ?? $_POST['message'] ?? ''));
-        if ($msgText === '') {
-            tikama_json_response(400, ['error' => 'متن پیام الزامی است.']);
+        $hasFile = (!empty($_FILES['attachment']) && ($_FILES['attachment']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK)
+            || (!empty($_FILES['file']) && ($_FILES['file']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK);
+        if ($msgText === '' && !$hasFile) {
+            tikama_json_response(400, ['error' => 'لطفاً متن پاسخ یا فایل پیوست را وارد کنید.']);
         }
-        $senderRole = $u['role'] === 'super_admin' ? 'super_admin' : ($u['role'] === 'sales_rep' ? 'sales_rep' : 'customer');
+        $allowedStatuses = ['new', 'in_progress', 'waiting_user', 'answered', 'closed'];
+        $reqStatus = trim((string)($body['status'] ?? $_POST['status'] ?? ''));
+        $nextStatus = $isAdmin
+            ? (in_array($reqStatus, $allowedStatuses, true) ? $reqStatus : 'answered')
+            : ($t['status'] === 'new' ? 'new' : 'in_progress');
+        $senderRole = $isAdmin ? 'super_admin' : ($u['role'] === 'sales_rep' ? 'sales_rep' : 'customer');
+        $senderName = $isAdmin ? ((string)$u['full_name'] ?: 'پشتیبانی تیکاما') : ($u['role'] === 'sales_rep' ? ((string)$u['username'] ?: (string)$u['full_name']) : ((string)$u['full_name'] ?: (string)$u['mobile']));
+
         $pdo->prepare('INSERT INTO support_messages (ticket_id, sender_user_id, sender_role, sender_name, body) VALUES (?, ?, ?, ?, ?)')
-            ->execute([$tid, (int)$u['id'], $senderRole, (string)$u['full_name'], $msgText]);
+            ->execute([$tid, (int)$u['id'], $senderRole, $senderName, $msgText !== '' ? $msgText : '(فایل پیوست ارسال شد)']);
         $mid = (int)$pdo->lastInsertId();
         tikama_handle_support_file_upload($pdo, $tid, $mid, (int)$u['id']);
 
-        if ($senderRole === 'super_admin') {
-            $pdo->prepare('UPDATE support_tickets SET status = \'answered\', admin_reply = ?, unread_by_user = 1, unread_by_admin = 0, last_message_at = NOW() WHERE id = ?')
-                ->execute([$msgText, $tid]);
+        if ($isAdmin) {
+            $pdo->prepare("UPDATE support_tickets SET status = ?, admin_reply = ?, unread_by_user = 1, unread_by_admin = 0, closed_at = CASE WHEN ? = 'closed' THEN NOW() ELSE NULL END, last_message_at = NOW() WHERE id = ?")
+                ->execute([$nextStatus, $msgText !== '' ? $msgText : (string)($t['admin_reply'] ?? ''), $nextStatus, $tid]);
         } else {
-            $pdo->prepare('UPDATE support_tickets SET status = \'in_progress\', unread_by_admin = 1, unread_by_user = 0, last_message_at = NOW() WHERE id = ?')
-                ->execute([$tid]);
+            $pdo->prepare('UPDATE support_tickets SET status = ?, unread_by_admin = 1, unread_by_user = 0, last_message_at = NOW() WHERE id = ?')
+                ->execute([$nextStatus, $tid]);
         }
-        tikama_json_response(201, ['ok' => true, 'messageId' => $mid]);
+        if ($t['status'] !== $nextStatus) {
+            $pdo->prepare('INSERT INTO support_status_history (ticket_id, from_status, to_status, changed_by_user_id, changed_by_name, note) VALUES (?, ?, ?, ?, ?, ?)')
+                ->execute([$tid, (string)$t['status'], $nextStatus, (int)$u['id'], $senderName, $isAdmin ? 'پاسخ مدیر پشتیبانی' : 'پاسخ کاربر']);
+        }
+        if ($isAdmin && !empty($t['owner_mobile'])) {
+            tikama_send_sms_event($pdo, $env, 'support_reply', (string)$t['owner_mobile'], [
+                'ticket_code' => (string)($t['ticket_code'] ?? "#{$tid}"),
+                'subject' => (string)($t['subject'] ?? ''),
+            ]);
+        }
+        $detail = $loadSupportDetail($tid) ?? [];
+        tikama_json_response(201, array_merge(['ok' => true, 'messageId' => $mid], $detail));
     }
 
     if ($method === 'GET' && preg_match('#^/api/support/attachments/(\d+)$#', $path, $m)) {
@@ -910,8 +992,10 @@ function tikama_handle_auth_customer_routes(
         while (ob_get_level() > 0) {
             @ob_end_clean();
         }
-        header('Content-Type: ' . (string)$att['mime_type']);
-        header('Content-Disposition: inline; filename="' . basename((string)$att['original_name']) . '"');
+        $safeDisplayName = preg_replace('/[\r\n"\\\\]/', '_', (string)($att['original_name'] ?: 'attachment')) ?? 'attachment';
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Type: ' . ((string)$att['mime_type'] ?: 'application/octet-stream'));
+        header("Content-Disposition: attachment; filename=\"{$safeDisplayName}\"; filename*=UTF-8''" . rawurlencode($safeDisplayName));
         header('Content-Length: ' . filesize($fullPath));
         readfile($fullPath);
         exit;

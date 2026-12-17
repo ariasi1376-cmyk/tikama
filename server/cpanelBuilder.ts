@@ -282,6 +282,7 @@ CREATE TABLE IF NOT EXISTS discounts (
   code VARCHAR(80) NOT NULL UNIQUE,
   type ENUM('percent','fixed') NOT NULL,
   value BIGINT NOT NULL,
+  max_discount_toman BIGINT NOT NULL DEFAULT 0,
   event_id BIGINT UNSIGNED NULL,
   rep_id BIGINT UNSIGNED NULL,
   max_uses INT NOT NULL DEFAULT 100,
@@ -1069,7 +1070,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
   ('app_version', '4.0.0'),
-  ('schema_version', '2026.12.12'),
+  ('schema_version', '2026.12.17-v3'),
   ('timezone', 'Asia/Tehran'),
   ('default_site_fee_percent', '5');
 
@@ -1201,6 +1202,146 @@ INSERT IGNORE INTO system_config (config_key, config_value) VALUES
   ('pre_payment_warning_text', 'بعد از پرداخت امکان کنسلی و جابجایی نیست.\n\n● قبل از پرداخت VPN را خاموش کنید.');
 `;
 
+function toSafeMysqlAddColumnDef(rawDef: string): string {
+  let def = rawDef.trim().replace(/,$/, '');
+  def = def.replace(/\bAUTO_INCREMENT\s+PRIMARY\s+KEY\b/gi, '');
+  def = def.replace(/\bPRIMARY\s+KEY\b/gi, '');
+  def = def.replace(/\bUNIQUE\s+KEY\b/gi, '');
+  def = def.replace(/\bUNIQUE\b/gi, '');
+  def = def.replace(/\s+/g, ' ').trim();
+
+  if (/\bNOT\s+NULL\b/i.test(def) && !/\bDEFAULT\b/i.test(def)) {
+    if (/^(?:TEXT|LONGTEXT|MEDIUMTEXT|TINYTEXT|JSON|BLOB|LONGBLOB|DATE|DATETIME|TIMESTAMP)\b/i.test(def)) {
+      def = def.replace(/\bNOT\s+NULL\b/gi, 'NULL');
+    } else if (/^(?:VARCHAR|CHAR)\b/i.test(def)) {
+      def += " DEFAULT ''";
+    } else if (/^(?:BIGINT|INT|TINYINT|SMALLINT|MEDIUMINT|DECIMAL|DOUBLE|FLOAT)\b/i.test(def)) {
+      def += ' DEFAULT 0';
+    } else {
+      const enumMatch = def.match(/^ENUM\s*\(\s*'([^']+)'/i);
+      if (enumMatch) {
+        def += ` DEFAULT '${enumMatch[1]}'`;
+      } else {
+        def = def.replace(/\bNOT\s+NULL\b/gi, 'NULL');
+      }
+    }
+  }
+
+  return def.replace(/\s+/g, ' ').trim();
+}
+
+function escapeSqlLiteral(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "''");
+}
+
+function buildFullSchemaSyncSql(): string {
+  const parityTables = new Set([
+    'error_logs', 'user_favorites', 'system_backups', 'site_terms_versions',
+    'cms_pages', 'cms_page_versions', 'faq_items', 'support_tickets',
+    'support_messages', 'support_attachments', 'support_status_history',
+    'media_library', 'discount_events', 'ticket_number_registry', 'ticket_checkins',
+  ]);
+
+  const lines: string[] = [
+    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.17-v3)',
+    '-- Idempotent upgrade across all 59 tables, columns, and indexes (MySQL 8.0+ / MariaDB 10.6+)',
+    'SET NAMES utf8mb4;',
+    'SET FOREIGN_KEY_CHECKS = 0;',
+    '',
+  ];
+
+  const colBlocks: string[] = [];
+  const idxBlocks: string[] = [];
+
+  const tableRegex = /CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+`?([a-zA-Z0-9_]+)`?\s*\(\n([\s\S]*?)\n\)\s*ENGINE=InnoDB[^;]*;/g;
+  const sources = [MYSQL_MIGRATION_SQL, MYSQL_MIGRATION_002_SQL];
+  const seenTables = new Set<string>();
+  const seenCols = new Set<string>();
+  const seenIdxs = new Set<string>();
+
+  for (const srcSql of sources) {
+    let m: RegExpExecArray | null;
+    tableRegex.lastIndex = 0;
+    while ((m = tableRegex.exec(srcSql)) !== null) {
+      const fullCreate = m[0];
+      const tableName = m[1];
+      const body = m[2];
+
+      if (!seenTables.has(tableName) && parityTables.has(tableName)) {
+        lines.push(fullCreate);
+        lines.push('');
+      }
+      seenTables.add(tableName);
+
+      for (const rawLine of body.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+
+        if (/^(?:INDEX|KEY)\s+/i.test(line)) {
+          const idxMatch = line.match(/^(?:INDEX|KEY)\s+`?([a-zA-Z0-9_]+)`?\s*\(([^)]+)\)/i);
+          if (idxMatch) {
+            const idxName = idxMatch[1];
+            const idxCols = idxMatch[2].trim();
+            const key = `${tableName}.${idxName}`;
+            if (!seenIdxs.has(key)) {
+              seenIdxs.add(key);
+              const ddl = `ALTER TABLE \`${tableName}\` ADD INDEX \`${idxName}\` (${idxCols})`;
+              idxBlocks.push(
+                `SET @tkm_sql = IF((SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = @tkm_db AND TABLE_NAME = '${tableName}') = 1 AND (SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = @tkm_db AND TABLE_NAME = '${tableName}' AND INDEX_NAME = '${idxName}') = 0, '${escapeSqlLiteral(ddl)}', 'DO 0');\n` +
+                'PREPARE _tkm_stmt FROM @tkm_sql;\n' +
+                'EXECUTE _tkm_stmt;\n' +
+                'DEALLOCATE PREPARE _tkm_stmt;'
+              );
+            }
+          }
+          continue;
+        }
+
+        if (/^(?:PRIMARY\s+KEY|UNIQUE\s+KEY|UNIQUE\s+INDEX|CONSTRAINT|FULLTEXT)\b/i.test(line)) {
+          continue;
+        }
+
+        const colMatch = line.match(/^`?([a-zA-Z0-9_]+)`?\s+(.+?)\s*,?$/);
+        if (!colMatch) continue;
+        const colName = colMatch[1];
+        const rawDef = colMatch[2];
+        if (/\bAUTO_INCREMENT\b/i.test(rawDef) || /\bPRIMARY\s+KEY\b/i.test(rawDef)) {
+          continue;
+        }
+
+        const colKey = `${tableName}.${colName}`;
+        if (seenCols.has(colKey)) continue;
+        seenCols.add(colKey);
+
+        const safeDef = toSafeMysqlAddColumnDef(rawDef);
+        const ddl = `ALTER TABLE \`${tableName}\` ADD COLUMN \`${colName}\` ${safeDef}`;
+        colBlocks.push(
+          `SET @tkm_sql = IF((SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = @tkm_db AND TABLE_NAME = '${tableName}') = 1 AND (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = @tkm_db AND TABLE_NAME = '${tableName}' AND COLUMN_NAME = '${colName}') = 0, '${escapeSqlLiteral(ddl)}', 'DO 0');\n` +
+          'PREPARE _tkm_stmt FROM @tkm_sql;\n' +
+          'EXECUTE _tkm_stmt;\n' +
+          'DEALLOCATE PREPARE _tkm_stmt;'
+        );
+      }
+    }
+  }
+
+  lines.push('SET @tkm_db = DATABASE();');
+  lines.push("SET @tkm_sql = 'DO 0';");
+  lines.push('');
+  lines.push(...colBlocks);
+  lines.push('');
+  lines.push(...idxBlocks);
+  lines.push('');
+  lines.push(
+    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.17-v3') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
+  );
+  lines.push('SET FOREIGN_KEY_CHECKS = 1;');
+
+  return lines.join('\n') + '\n';
+}
+
+const MYSQL_MIGRATION_003_SQL = buildFullSchemaSyncSql();
+
 const PHP_INSTALLER_INDEX = `<?php
 /**
  * TIKAMA | تیکاما — Hardened 6-Stage cPanel Self-Installer (PHP 8.2+ / MariaDB & MySQL)
@@ -1218,7 +1359,7 @@ error_reporting(E_ALL);
 @ini_set('mysql.connect_timeout', '6');
 @ini_set('default_socket_timeout', '10');
 if (function_exists('set_time_limit')) {
-    @set_time_limit(90);
+    @set_time_limit(180);
 }
 
 $rootDir = dirname(__DIR__);
@@ -1612,7 +1753,7 @@ function split_sql_statements(string $sql): array
         if ($cleanSt === '') {
             continue;
         }
-        if (!preg_match('/^(?:(?:SET|CREATE|ALTER|INSERT|UPDATE|DELETE|DROP|REPLACE|TRUNCATE|USE|START|COMMIT|LOCK|UNLOCK|ANALYZE|OPTIMIZE)\\b|\\/\\*!)/i', $cleanSt)) {
+        if (!preg_match('/^(?:(?:SET|CREATE|ALTER|INSERT|UPDATE|DELETE|DROP|REPLACE|TRUNCATE|USE|START|COMMIT|LOCK|UNLOCK|ANALYZE|OPTIMIZE|PREPARE|EXECUTE|DEALLOCATE|SELECT|DO)\\b|\\/\\*!)/i', $cleanSt)) {
             $preview = tikama_substr($cleanSt, 0, 120);
             throw new RuntimeException("دستور نامعتبر یا غیرSQL در فایل Migration شناسایی شد: {$preview}");
         }
@@ -1809,13 +1950,45 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $requiredTables = [
                 'system_config', 'brand_settings', 'users', 'permission_groups', 'sales_representatives',
-                'categories', 'hall_maps', 'events', 'event_sessions', 'hall_seats', 'orders', 'tickets',
-                'ticket_number_registry', 'ticket_checkins', 'payment_gateways', 'payment_transactions',
-                'sms_gateways', 'sms_templates', 'contacts', 'contact_event_links',
-                'sms_campaigns', 'sms_campaign_recipients', 'newsletter_subscribers', 'schema_migrations',
+                'categories', 'hall_maps', 'events', 'event_drafts', 'event_sessions', 'hall_seats',
+                'discounts', 'discount_events', 'orders', 'order_items', 'order_status_history',
+                'tickets', 'ticket_number_registry', 'ticket_checkins', 'ticket_deletion_logs',
+                'seat_status_history', 'capacity_change_history', 'payment_gateways', 'payment_transactions',
+                'sms_gateways', 'sms_templates', 'sms_provider_patterns', 'sms_logs', 'contacts',
+                'contact_event_links', 'sms_campaigns', 'sms_campaign_recipients', 'otp_codes',
+                'wp_bridge_config', 'plugin_inspector_reports', 'audit_logs', 'event_pricing_rules',
+                'event_announcements', 'event_content_blocks', 'hero_banners', 'ticket_templates',
+                'homepage_intro_settings', 'header_menus', 'homepage_sections', 'cms_pages',
+                'cms_page_versions', 'faq_items', 'support_tickets', 'support_messages',
+                'support_attachments', 'support_status_history', 'media_library', 'user_favorites',
+                'system_backups', 'error_logs', 'event_reviews', 'site_terms_versions',
+                'newsletter_subscribers', 'schema_migrations',
+            ];
+            $sentinelColumns = [
+                'payment_gateways.sort_order',
+                'hall_maps.complex_name',
+                'media_library.title',
+                'events.summary_html',
+                'discounts.max_discount_toman',
+                'cms_pages.draft_title',
             ];
             $existingBefore = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
             $hasAllCoreBefore = empty(array_diff($requiredTables, $existingBefore));
+            $sentBeforeStmt = $pdo->prepare(
+                "SELECT COUNT(DISTINCT CONCAT(TABLE_NAME, '.', COLUMN_NAME))
+                 FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = ?
+                   AND CONCAT(TABLE_NAME, '.', COLUMN_NAME) IN (
+                       'payment_gateways.sort_order',
+                       'hall_maps.complex_name',
+                       'media_library.title',
+                       'events.summary_html',
+                       'discounts.max_discount_toman',
+                       'cms_pages.draft_title'
+                   )"
+            );
+            $sentBeforeStmt->execute([(string)$c['name']]);
+            $hasAllSentinelsBefore = ((int)$sentBeforeStmt->fetchColumn() === count($sentinelColumns));
 
             $appliedMigrations = [];
             $skippedMigrations = [];
@@ -1830,7 +2003,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $chkMig->execute([$migName]);
                 $prevMig = $chkMig->fetch();
 
-                if ($prevMig && $prevMig['status'] === 'applied' && $prevMig['checksum'] === $checksum && $hasAllCoreBefore) {
+                if ($prevMig && $prevMig['status'] === 'applied' && $prevMig['checksum'] === $checksum && $hasAllCoreBefore && $hasAllSentinelsBefore) {
                     $skippedMigrations[] = $migName;
                     continue;
                 }
@@ -1869,6 +2042,26 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $missing = array_values(array_diff($requiredTables, $existingTables));
             if (!empty($missing)) {
                 tikama_json(500, ['ok' => false, 'error' => 'برخی جداول کلیدی ایجاد نشدند: ' . implode(', ', $missing)]);
+            }
+
+            $sentAfterStmt = $pdo->prepare(
+                "SELECT DISTINCT CONCAT(TABLE_NAME, '.', COLUMN_NAME)
+                 FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = ?
+                   AND CONCAT(TABLE_NAME, '.', COLUMN_NAME) IN (
+                       'payment_gateways.sort_order',
+                       'hall_maps.complex_name',
+                       'media_library.title',
+                       'events.summary_html',
+                       'discounts.max_discount_toman',
+                       'cms_pages.draft_title'
+                   )"
+            );
+            $sentAfterStmt->execute([(string)$c['name']]);
+            $presentSentinels = $sentAfterStmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
+            $missingSentinels = array_values(array_diff($sentinelColumns, $presentSentinels));
+            if (!empty($missingSentinels)) {
+                tikama_json(500, ['ok' => false, 'error' => 'برخی ستون‌های کلیدی پس از Migration در دیتابیس یافت نشدند: ' . implode(', ', $missingSentinels)]);
             }
 
             // Verify indexes exist on critical tables
@@ -2499,7 +2692,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
   document.getElementById('btnRunMigrations').addEventListener('click', async function(){
     clearAlerts();
     try {
-      var data = await postAction({action: 'run_migrations'}, this, 60000);
+      var data = await postAction({action: 'run_migrations'}, this, 120000);
       if (!data) return;
       document.getElementById('migrationSummary').innerHTML =
         '<div class="row"><span>تعداد جداول تأییدشده</span><strong class="ok">' + data.tables_count + ' جدول</strong></div>' +
@@ -2685,6 +2878,10 @@ DirectoryIndex index.php public/index.html index.html
     Header always set X-Content-Type-Options "nosniff"
     Header always set X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+<IfModule mod_setenvif.c>
+    SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
 </IfModule>
 
 <IfModule mod_rewrite.c>
@@ -2990,9 +3187,11 @@ const INSTALLATION_REPORT_TXT = `===============================================
     آداپتورهای مستقیم زرین‌پال، پی‌پینگ، سامان/سپ، پی‌استار، کاوه‌نگار، پینو،
     IPPanel/فراز، SMS.ir، ملی‌پیامک و فراپیامک.
 - database/migrations/001_tikama_schema.sql
-    اسکیمای کامل InnoDB (utf8mb4_unicode_ci) شامل جداول جدید contacts،
-    contact_event_links، sms_campaigns، sms_campaign_recipients،
-    ticket_number_registry و ticket_checkins بدون داده‌های دمو.
+    اسکیمای کامل InnoDB (utf8mb4_unicode_ci) شامل تمام ۵۹ جدول پایه و جدید بدون داده‌های دمو.
+- database/migrations/002_tikama_parity_and_errors.sql
+    به‌روزرسانی غیرمخرب جداول user_favorites، system_backups، error_logs و صفحات پایه CMS.
+- database/migrations/003_tikama_full_schema_sync.sql
+    همگام‌سازی کامل و Idempotent تمام ۵۹ جدول، ۷۶۹ ستون و ۲۲ ایندکس از طریق information_schema برای ارتقای بی‌دردسر نسخه‌های قبلی بدون حذف داده.
 - .htaccess
     سازگار با سرورهای سخت‌گیرانه cPanel/WHM (بدون +FollowSymLinks و RewriteBase)،
     محافظت از .env و پوشه‌های داخلی و جداسازی مسیر /install/*.
@@ -3152,6 +3351,7 @@ export async function buildCpanelInstallerZip(): Promise<{ path: string; size: n
     { name: 'public/.htaccess', data: Buffer.from(PUBLIC_HTACCESS, 'utf8') },
     { name: 'database/migrations/001_tikama_schema.sql', data: Buffer.from(MYSQL_MIGRATION_SQL, 'utf8') },
     { name: 'database/migrations/002_tikama_parity_and_errors.sql', data: Buffer.from(MYSQL_MIGRATION_002_SQL, 'utf8') },
+    { name: 'database/migrations/003_tikama_full_schema_sync.sql', data: Buffer.from(MYSQL_MIGRATION_003_SQL, 'utf8') },
     { name: 'wordpress-bridge/tikama-bridge.php', data: Buffer.from(WP_BRIDGE_PLUGIN, 'utf8') },
     { name: '.htaccess', data: Buffer.from(CPANEL_HTACCESS, 'utf8') },
     { name: 'cron/sync_archive_states.php', data: Buffer.from(CPANEL_CRON_PHP, 'utf8') },

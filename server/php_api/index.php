@@ -17,6 +17,7 @@ require_once __DIR__ . '/routes_public.php';
 require_once __DIR__ . '/routes_auth_customer.php';
 require_once __DIR__ . '/routes_orders_payments.php';
 require_once __DIR__ . '/routes_admin_events.php';
+require_once __DIR__ . '/routes_admin_operations.php';
 
 // Global uncaught exception and shutdown error handlers
 set_exception_handler(static function (Throwable $e): void {
@@ -142,6 +143,7 @@ tikama_ensure_mysql_schema($pdo, $env);
 // Authenticate session & CSRF origin validation
 $secret = tikama_session_secret($env);
 [$authUser, $authSource] = tikama_authenticate_request($pdo, $secret);
+$GLOBALS['TIKAMA_AUTH_USER'] = $authUser;
 tikama_check_csrf_origin($path, $method, $authSource);
 
 // 1. Dispatch Public & Storefront Routes
@@ -159,8 +161,13 @@ if (tikama_handle_orders_payments_routes($pdo, $env, $method, $path, $authUser))
     exit;
 }
 
-// 4. Dispatch Super Admin & Operations Routes
+// 4. Dispatch Super Admin Events, Contacts, Campaigns & Discounts Routes
 if (tikama_handle_admin_events_routes($pdo, $env, $method, $path, $authUser)) {
+    exit;
+}
+
+// 5. Dispatch Super Admin Operations, Gateways, SMS, CMS, Support & System Routes
+if (tikama_handle_admin_operations_routes($pdo, $env, $method, $path, $authUser)) {
     exit;
 }
 

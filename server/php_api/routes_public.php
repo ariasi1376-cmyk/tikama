@@ -512,11 +512,16 @@ function tikama_handle_public_routes(
         $discountAmount = $disc['type'] === 'percent'
             ? (int)floor($subtotal * min(100, (int)$disc['value']) / 100)
             : min($subtotal, (int)$disc['value']);
+        $maxDisc = max(0, (int)($disc['max_discount_toman'] ?? 0));
+        if ($disc['type'] === 'percent' && $maxDisc > 0) {
+            $discountAmount = min($discountAmount, $maxDisc);
+        }
         tikama_json_response(200, [
             'ok' => true,
             'code' => (string)$disc['code'],
             'type' => (string)$disc['type'],
             'value' => (int)$disc['value'],
+            'max_discount_toman' => $maxDisc,
             'discount_toman' => $discountAmount,
             'final_toman' => max(0, $subtotal - $discountAmount),
         ]);

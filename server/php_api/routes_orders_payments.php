@@ -157,6 +157,10 @@ function tikama_handle_orders_payments_routes(
                 $discountToman = $disc['type'] === 'percent'
                     ? (int)floor($subtotal * min(100, (int)$disc['value']) / 100)
                     : min($subtotal, (int)$disc['value']);
+                $maxDisc = max(0, (int)($disc['max_discount_toman'] ?? 0));
+                if ($disc['type'] === 'percent' && $maxDisc > 0) {
+                    $discountToman = min($discountToman, $maxDisc);
+                }
             }
         }
         $total = max(0, $subtotal - $discountToman);

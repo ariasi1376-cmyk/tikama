@@ -42,14 +42,59 @@ function tikama_resolve_payment_adapter(string $code): ?PaymentGatewayInterface
 
 function tikama_resolve_sms_adapter(string $code): ?SmsProviderInterface
 {
-    return match (strtolower(trim($code))) {
+    $c = strtolower(trim($code));
+    return match ($c) {
         'kavenegar' => new KavenegarAdapter(),
         'pino', 'pinosms' => new PinoSmsAdapter(),
         'ippanel', 'farazsms' => new IpPanelAdapter(),
         'smsir' => new SmsIrAdapter(),
-        'melipayamak', 'farapayamak', 'payamak_panel' => new PayamakPanelAdapter(),
+        'melipayamak', 'payamak_panel' => new PayamakPanelAdapter('melipayamak'),
+        'farapayamak' => new PayamakPanelAdapter('farapayamak'),
         default => null,
     };
+}
+
+function tikama_calculate_sms_stats(string $text): array
+{
+    $s = (string)$text;
+    $gsmBasic = "@£\$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1BÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+    $gsmExt = "^{}\\[~]|€";
+    $isUnicode = false;
+    $gsmUnits = 0;
+    $chars = preg_split('//u', $s, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    foreach ($chars as $ch) {
+        if (str_contains($gsmBasic, $ch)) {
+            $gsmUnits += 1;
+        } elseif (str_contains($gsmExt, $ch)) {
+            $gsmUnits += 2;
+        } else {
+            $isUnicode = true;
+            break;
+        }
+    }
+    $charCount = $isUnicode ? count($chars) : $gsmUnits;
+    $singleLimit = $isUnicode ? 70 : 160;
+    $multipartLimit = $isUnicode ? 67 : 153;
+    if ($charCount === 0) {
+        return [
+            'isUnicode' => $isUnicode,
+            'charCount' => 0,
+            'singleLimit' => $singleLimit,
+            'multipartLimit' => $multipartLimit,
+            'segments' => 0,
+            'remainingInSegment' => $singleLimit,
+        ];
+    }
+    $segments = $charCount <= $singleLimit ? 1 : (int)ceil($charCount / $multipartLimit);
+    $maxForCurrent = $segments === 1 ? $singleLimit : $segments * $multipartLimit;
+    return [
+        'isUnicode' => $isUnicode,
+        'charCount' => $charCount,
+        'singleLimit' => $singleLimit,
+        'multipartLimit' => $multipartLimit,
+        'segments' => $segments,
+        'remainingInSegment' => max(0, $maxForCurrent - $charCount),
+    ];
 }
 
 function tikama_send_sms_event(
@@ -58,19 +103,21 @@ function tikama_send_sms_event(
     string $eventKey,
     string $mobileRaw,
     array $vars = [],
-    string $fallbackMessage = ''
+    string $fallbackMessage = '',
+    array $options = []
 ): array {
     $mobile = tikama_normalize_mobile($mobileRaw);
     if ($mobile === '') {
-        return ['ok' => false, 'status' => 'failed', 'error' => 'شماره موبایل نامعتبر است.'];
+        return ['ok' => false, 'status' => 'failed', 'liveSent' => false, 'error' => 'شماره موبایل نامعتبر است.', 'providerResponse' => 'شماره موبایل نامعتبر است.'];
     }
 
     $tplStmt = $pdo->prepare('SELECT * FROM sms_templates WHERE event_key = ? LIMIT 1');
     $tplStmt->execute([$eventKey]);
     $tpl = $tplStmt->fetch(PDO::FETCH_ASSOC);
 
-    if ($tpl && !(int)$tpl['is_active']) {
-        return ['ok' => true, 'status' => 'skipped', 'message' => 'قالب پیامک غیرفعال است.'];
+    $forceActive = !empty($options['forceActive']);
+    if (!$forceActive && $tpl && !(int)$tpl['is_active']) {
+        return ['ok' => true, 'status' => 'skipped', 'liveSent' => false, 'message' => 'قالب پیامک غیرفعال است.'];
     }
 
     $body = $fallbackMessage !== '' ? $fallbackMessage : (string)($tpl['body'] ?? '');
@@ -78,29 +125,42 @@ function tikama_send_sms_event(
         $body = str_replace('{' . $k . '}', (string)$v, $body);
     }
     if ($body === '') {
-        $body = "تیکاما: " . implode(' · ', array_values($vars));
+        $body = 'تیکاما: ' . implode(' · ', array_values(array_map('strval', $vars)));
     }
 
-    $gw = $pdo->query('SELECT * FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC, id ASC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
+    $gwIdOverride = !empty($options['gatewayId']) ? (int)$options['gatewayId'] : 0;
+    if ($gwIdOverride > 0) {
+        $gwStmt = $pdo->prepare('SELECT * FROM sms_gateways WHERE id = ? LIMIT 1');
+        $gwStmt->execute([$gwIdOverride]);
+        $gw = $gwStmt->fetch(PDO::FETCH_ASSOC);
+    } else {
+        $gw = $pdo->query('SELECT * FROM sms_gateways WHERE is_active = 1 ORDER BY is_default DESC, id ASC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
+    }
     if (!$gw) {
         $pdo->prepare('INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, sending_type, status, provider_response) VALUES (NULL, ?, ?, ?, \'webservice\', \'queued\', \'no_active_gateway\')')
             ->execute([$mobile, $eventKey, $body]);
-        return ['ok' => false, 'status' => 'queued', 'message' => 'درگاه پیامکی فعال تنظیم نشده است.'];
+        return ['ok' => false, 'status' => 'queued', 'liveSent' => false, 'message' => 'درگاه پیامکی فعال تنظیم نشده است.', 'providerResponse' => 'درگاه پیامکی فعال تنظیم نشده است.'];
     }
 
     $gw = tikama_hydrate_sms_gateway($gw, $env);
+    if (!empty($options['senderNumberOverride'])) {
+        $gw['sender_number'] = (string)$options['senderNumberOverride'];
+    }
     $adapter = tikama_resolve_sms_adapter((string)$gw['provider_code']);
     if (!$adapter) {
         $pdo->prepare('INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, sending_type, status, provider_response) VALUES (?, ?, ?, ?, \'webservice\', \'failed\', \'unsupported_provider\')')
             ->execute([(int)$gw['id'], $mobile, $eventKey, $body]);
-        return ['ok' => false, 'status' => 'failed', 'message' => 'آداپتور پیامک پشتیبانی نمی‌شود.'];
+        return ['ok' => false, 'status' => 'failed', 'liveSent' => false, 'message' => 'آداپتور پیامک پشتیبانی نمی‌شود.', 'providerResponse' => 'آداپتور پیامک پشتیبانی نمی‌شود.'];
     }
 
     $patStmt = $pdo->prepare('SELECT * FROM sms_provider_patterns WHERE provider_code = ? AND event_key = ? AND is_active = 1 LIMIT 1');
     $patStmt->execute([(string)$gw['provider_code'], $eventKey]);
     $pattern = $patStmt->fetch(PDO::FETCH_ASSOC);
-    $patternCode = (string)($pattern['template_code'] ?? $tpl['provider_pattern_code'] ?? '');
-    $sendingType = $patternCode !== '' ? 'pattern' : 'webservice';
+    $patternCode = trim((string)($options['patternCodeOverride'] ?? $pattern['template_code'] ?? $tpl['provider_pattern_code'] ?? ''));
+    $sendingType = (string)($options['sendingType'] ?? ($patternCode !== '' ? 'pattern' : 'webservice'));
+    if ($sendingType !== 'pattern') {
+        $sendingType = 'webservice';
+    }
 
     try {
         $res = $adapter->sendSms($gw, [
@@ -108,12 +168,15 @@ function tikama_send_sms_event(
             'message' => $body,
             'sending_type' => $sendingType,
             'pattern_code' => $patternCode,
+            'pattern_params' => $vars,
             'params' => $vars,
+            'sender_number' => (string)($gw['sender_number'] ?? ''),
         ]);
         $status = !empty($res['ok']) ? 'sent' : 'failed';
+        $provResp = (string)($res['provider_response'] ?? '');
         $pdo->prepare(
-            'INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, sending_type, pattern_code, provider_message_id, bulk_id, status, provider_response)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            'INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, sending_type, pattern_code, provider_message_id, bulk_id, retry_after_seconds, charge_url, status, provider_response)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
             (int)$gw['id'],
             $mobile,
@@ -123,14 +186,181 @@ function tikama_send_sms_event(
             $patternCode,
             (string)($res['provider_message_id'] ?? ''),
             (string)($res['bulk_id'] ?? ''),
+            isset($res['retry_after']) && $res['retry_after'] !== null ? (int)$res['retry_after'] : null,
+            (string)($res['charge_url'] ?? ''),
             $status,
-            (string)($res['provider_response'] ?? ''),
+            $provResp,
         ]);
-        return $res + ['log_status' => $status];
+        $logId = (int)$pdo->lastInsertId();
+        return $res + [
+            'log_id' => $logId,
+            'log_status' => $status,
+            'liveSent' => !empty($res['ok']),
+            'providerResponse' => $provResp,
+        ];
     } catch (Throwable $e) {
         tikama_write_error_log($pdo, ['source' => 'php_sms', 'level' => 'warning', 'message' => 'SMS send failed: ' . $e->getMessage()]);
-        return ['ok' => false, 'status' => 'failed', 'error' => $e->getMessage()];
+        return ['ok' => false, 'status' => 'failed', 'liveSent' => false, 'error' => $e->getMessage(), 'providerResponse' => $e->getMessage()];
     }
+}
+
+function tikama_dispatch_sms_campaign_batch(PDO $pdo, array $env, int $campaignId, int $limit = 150): void
+{
+    $cStmt = $pdo->prepare('SELECT * FROM sms_campaigns WHERE id = ? LIMIT 1');
+    $cStmt->execute([$campaignId]);
+    $camp = $cStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$camp || !in_array((string)$camp['status'], ['queued', 'running'], true)) {
+        return;
+    }
+
+    $gwStmt = $pdo->prepare('SELECT * FROM sms_gateways WHERE id = ? LIMIT 1');
+    $gwStmt->execute([(int)($camp['gateway_id'] ?? 0)]);
+    $gwRaw = $gwStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$gwRaw) {
+        $pdo->prepare("UPDATE sms_campaigns SET status = 'failed', last_error = 'درگاه پیامکی یافت نشد.' WHERE id = ?")->execute([$campaignId]);
+        return;
+    }
+    $gw = tikama_hydrate_sms_gateway($gwRaw, $env);
+    if (!empty($camp['sender_number'])) {
+        $gw['sender_number'] = (string)$camp['sender_number'];
+    }
+    $adapter = tikama_resolve_sms_adapter((string)$gw['provider_code']);
+    if (!$adapter) {
+        $pdo->prepare("UPDATE sms_campaigns SET status = 'failed', last_error = 'آداپتور پیامک پشتیبانی نمی‌شود.' WHERE id = ?")->execute([$campaignId]);
+        return;
+    }
+
+    $pdo->prepare("UPDATE sms_campaigns SET status = 'running', started_at = COALESCE(started_at, NOW()) WHERE id = ?")->execute([$campaignId]);
+
+    $evTitle = '';
+    if (!empty($camp['event_id'])) {
+        $evRow = $pdo->prepare('SELECT title FROM events WHERE id = ? LIMIT 1');
+        $evRow->execute([(int)$camp['event_id']]);
+        $evTitle = (string)($evRow->fetchColumn() ?: '');
+    }
+
+    $recStmt = $pdo->prepare("SELECT * FROM sms_campaign_recipients WHERE campaign_id = ? AND status = 'queued' ORDER BY id ASC LIMIT ?");
+    $recStmt->execute([$campaignId, max(1, min(500, $limit))]);
+    $recs = $recStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $baseParams = json_decode((string)($camp['pattern_params_json'] ?? '{}'), true);
+    if (!is_array($baseParams)) {
+        $baseParams = [];
+    }
+
+    $updRec = $pdo->prepare("UPDATE sms_campaign_recipients SET status = ?, sms_log_id = ?, provider_message_id = ?, bulk_id = ?, error_message = ?, attempts = attempts + 1, sent_at = CASE WHEN ? = 'sent' THEN NOW() ELSE sent_at END WHERE id = ?");
+    $insLog = $pdo->prepare('INSERT INTO sms_logs (gateway_id, recipient_mobile, event_key, message_body, sending_type, pattern_code, provider_message_id, bulk_id, retry_after_seconds, charge_url, status, provider_response) VALUES (?, ?, \'bulk_campaign\', ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+
+    $pausedStatus = '';
+    $pauseErr = '';
+    $pauseCharge = '';
+    $pauseRetryAt = null;
+
+    foreach ($recs as $r) {
+        $fullName = trim((string)($r['full_name'] ?? 'مخاطب گرامی'));
+        $sp = tikama_split_name($fullName);
+        $vars = array_merge([
+            'first_name' => $sp['first_name'] ?: 'مخاطب',
+            'last_name' => $sp['last_name'],
+            'full_name' => $fullName,
+            'customer_name' => $fullName,
+            'event_title' => $evTitle,
+        ], $baseParams);
+
+        $msgBody = (string)$camp['message_body'];
+        foreach ($vars as $k => $v) {
+            $msgBody = str_replace('{' . $k . '}', (string)$v, $msgBody);
+        }
+
+        $res = $adapter->sendSms($gw, [
+            'recipient_mobile' => (string)$r['mobile'],
+            'message' => $msgBody,
+            'sending_type' => (string)$camp['sending_type'],
+            'pattern_code' => (string)($camp['pattern_code'] ?? ''),
+            'pattern_params' => $vars,
+            'params' => $vars,
+            'sender_number' => (string)($gw['sender_number'] ?? ''),
+        ]);
+
+        $st = !empty($res['ok']) ? 'sent' : 'failed';
+        $provResp = (string)($res['provider_response'] ?? '');
+        $chargeUrl = (string)($res['charge_url'] ?? '');
+        $retryAfter = isset($res['retry_after']) && $res['retry_after'] !== null ? (int)$res['retry_after'] : null;
+
+        $insLog->execute([
+            (int)$gw['id'],
+            (string)$r['mobile'],
+            $msgBody,
+            (string)$camp['sending_type'],
+            (string)($camp['pattern_code'] ?? ''),
+            (string)($res['provider_message_id'] ?? ''),
+            (string)($res['bulk_id'] ?? ''),
+            $retryAfter,
+            $chargeUrl,
+            $st,
+            $provResp,
+        ]);
+        $logId = (int)$pdo->lastInsertId();
+
+        if (!$res['ok'] && $chargeUrl !== '') {
+            $pausedStatus = 'paused_credit';
+            $pauseErr = $provResp ?: 'کمبود اعتبار پنل پیامکی';
+            $pauseCharge = $chargeUrl;
+            break;
+        }
+        if (!$res['ok'] && $retryAfter !== null && $retryAfter > 0) {
+            $pausedStatus = 'paused_rate_limit';
+            $pauseErr = $provResp ?: 'محدودیت نرخ ارسال سرویس‌دهنده پیامک';
+            $pauseRetryAt = gmdate('Y-m-d H:i:s', time() + $retryAfter);
+            break;
+        }
+
+        $updRec->execute([
+            $st,
+            $logId,
+            (string)($res['provider_message_id'] ?? ''),
+            (string)($res['bulk_id'] ?? ''),
+            $st === 'failed' ? $provResp : '',
+            $st,
+            (int)$r['id'],
+        ]);
+    }
+
+    // Recompute campaign counters accurately
+    $statsStmt = $pdo->prepare("SELECT status, COUNT(*) AS c FROM sms_campaign_recipients WHERE campaign_id = ? GROUP BY status");
+    $statsStmt->execute([$campaignId]);
+    $counts = ['queued' => 0, 'sent' => 0, 'delivered' => 0, 'failed' => 0, 'skipped_no_consent' => 0];
+    foreach ($statsStmt->fetchAll(PDO::FETCH_ASSOC) as $sr) {
+        $counts[(string)$sr['status']] = (int)$sr['c'];
+    }
+
+    $finalStatus = $pausedStatus !== '' ? $pausedStatus : ($counts['queued'] === 0 ? 'completed' : 'queued');
+    $pdo->prepare(
+        "UPDATE sms_campaigns SET
+            queued_count = ?,
+            sent_count = ?,
+            delivered_count = ?,
+            failed_count = ?,
+            skipped_count = ?,
+            status = ?,
+            last_error = ?,
+            charge_url = COALESCE(NULLIF(?, ''), charge_url),
+            next_retry_at = ?,
+            completed_at = CASE WHEN ? = 'completed' THEN NOW() ELSE completed_at END
+         WHERE id = ?"
+    )->execute([
+        $counts['queued'],
+        $counts['sent'] + $counts['delivered'],
+        $counts['delivered'],
+        $counts['failed'],
+        $counts['skipped_no_consent'],
+        $finalStatus,
+        $pauseErr,
+        $pauseCharge,
+        $pauseRetryAt,
+        $finalStatus,
+        $campaignId,
+    ]);
 }
 
 function tikama_cancel_conflicted_order(PDO $pdo, int $orderId, string $reason, ?int $actorUserId = null): void
