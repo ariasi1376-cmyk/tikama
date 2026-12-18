@@ -33,7 +33,16 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { apiRequest, downloadAuthPdf, formatNumberFa, formatToman, resolveSafeNeshanUrl, statusLabelFa, toPersianDigits } from '../lib/api';
+import {
+  apiRequest,
+  downloadAuthPdf,
+  formatNumberFa,
+  formatToman,
+  normalizeMediaUrl,
+  resolveSafeNeshanUrl,
+  statusLabelFa,
+  toPersianDigits,
+} from '../lib/api';
 import { formatJalaliWeekdayDate } from '../lib/jalali';
 import type {
   AuthUser,
@@ -52,7 +61,8 @@ import type {
 } from '../types/tikama';
 import { CheckoutConfirmationModal } from './CheckoutConfirmationModal';
 import { OfficialTicketCard } from './OfficialTicketCard';
-import { RichContentRenderer } from './RichContentRenderer';
+import { hasVisibleRichText, RichContentRenderer } from './RichContentRenderer';
+import { getSessionTagChipClass } from './admin/SessionTagsEditor';
 
 interface EventBookingViewProps {
   eventSlugOrId: string | number;
@@ -63,6 +73,7 @@ interface EventBookingViewProps {
   publicSettings?: PublicSettings | null;
   onBack: () => void;
   onOpenEventSlug?: (slug: string) => void;
+  onReplaceEventSlug?: (slug: string, sessionId?: number | null) => void;
   onRequireAuth: (fromReview?: boolean) => void;
   onAuthenticated: (user: AuthUser) => void;
   onOpenCustomerAccount: () => void;
@@ -75,14 +86,6 @@ const DEFAULT_SEAT_COLORS: SeatColors = {
   sold: '#EF4444',
   guest: '#8B5CF6',
   permanent_locked: '#09090B',
-};
-
-const BADGE_STYLE_MAP: Record<string, string> = {
-  violet: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30',
-  rose: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30',
-  amber: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30',
-  emerald: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
-  sky: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30',
 };
 
 function renderCustomIcon(iconName: string, className = 'w-4 h-4 shrink-0') {
@@ -134,6 +137,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   publicSettings,
   onBack,
   onOpenEventSlug,
+  onReplaceEventSlug,
   onRequireAuth,
   onAuthenticated,
   onOpenCustomerAccount,
@@ -203,6 +207,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   const loadEventAndSessions = async (preserveSessionId?: number | null) => {
     const [evData, gwData] = await Promise.all([
       apiRequest<{
+        redirect_to?: string;
         event: EventItem;
         sessions: EventSession[];
         reviews: ReviewItem[];
@@ -213,6 +218,10 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
       }>(`/api/events/${eventSlugOrId}`),
       apiRequest<{ gateways: any[] }>('/api/gateways/active'),
     ]);
+    if (evData?.redirect_to) {
+      onReplaceEventSlug?.(evData.redirect_to, preserveSessionId || initialSessionId || null);
+      return;
+    }
     const publicOnlySessions = (evData.sessions || []).filter(
       (s) => s.access_status !== 'draft' && s.access_status !== 'reps_only'
     );
@@ -277,7 +286,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
       seatColors?: SeatColors;
     }>(`/api/sessions/${sid}/seats`);
     setSeats(res.seats || []);
-    setHasSeatMap(Boolean(res.hasSeatMap));
+    setHasSeatMap(Boolean(res.hasSeatMap || (Array.isArray(res.seats) && res.seats.length > 0)));
     if (Array.isArray(res.aisles)) setAisles(res.aisles);
     if (res.hallMapLayout) {
       setHallLayoutMeta({
@@ -569,12 +578,12 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                 <span>پرداخت تأیید و بلیت‌های رسمی شما صادر شد</span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-300 font-data">
-                شماره بلیت: <strong className="tracking-widest" dir="ltr">{paidOrder.ticket_number || issuedTickets[0]?.ticket_number || issuedTickets[0]?.ticket_code}</strong> · کد پیگیری پرداخت:{' '}
-                <strong>{paymentRef || paidOrder.payment_ref}</strong> · مبلغ پرداخت‌شده:{' '}
+                شماره بلیت: <strong className="tracking-widest" dir="ltr">{toPersianDigits(paidOrder.ticket_number || issuedTickets[0]?.ticket_number || issuedTickets[0]?.ticket_code)}</strong> · کد پیگیری پرداخت:{' '}
+                <strong>{toPersianDigits(paymentRef || paidOrder.payment_ref)}</strong> · مبلغ پرداخت‌شده:{' '}
                 <strong>{formatToman(paidOrder.total_toman)}</strong>
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                تمام بلیت‌ها در یک فایل PDF واحد ({formatNumberFa(issuedTickets.length)} صفحه) آماده دانلود و در حساب کاربری شما (شماره {paidOrder.buyer_mobile}) ذخیره شده‌اند.
+                تمام بلیت‌ها در یک فایل PDF واحد ({formatNumberFa(issuedTickets.length)} صفحه) آماده دانلود و در حساب کاربری شما (شماره {toPersianDigits(paidOrder.buyer_mobile)}) ذخیره شده‌اند.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -650,7 +659,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                         بلیت {formatNumberFa(idx + 1)} از {formatNumberFa(issuedTickets.length)}
                         {hasSeatMap ? ` — ${t.section_name} (${t.seat_label})` : ''}
                       </span>
-                      <span className="font-data text-slate-400">شماره بلیت: {sharedNum}</span>
+                      <span className="font-data text-slate-400">شماره بلیت: {toPersianDigits(sharedNum)}</span>
                     </div>
                   )}
                   <div className="max-w-[820px] mx-auto">
@@ -690,7 +699,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
               <span>بازگشت به جزئیات رویداد و تغییر سانس</span>
             </button>
             <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">{event.title}</h1>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300 font-data">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600 dark:text-slate-300 font-data">
               {(() => {
                 const dp = formatJalaliWeekdayDate(selectedSession.session_date, selectedSession.jalali_date);
                 return (
@@ -701,6 +710,17 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                   </span>
                 );
               })()}
+              {Array.isArray(selectedSession.tags) &&
+                selectedSession.tags
+                  .filter((t) => t && t.label && t.label.trim())
+                  .map((tag, tidx) => (
+                    <span
+                      key={tag.id || `${selectedSession.id}-h-${tidx}`}
+                      className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold border ${getSessionTagChipClass(tag.color)}`}
+                    >
+                      {toPersianDigits(tag.label.trim())}
+                    </span>
+                  ))}
               <span className="inline-flex items-center gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-[var(--tikama-primary)]" />
                 {[event.venue_name, event.complex_name, event.city].filter(Boolean).join(' · ')}
@@ -732,10 +752,18 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
               >
                 {visibleSessions.map((s) => {
                   const dp = formatJalaliWeekdayDate(s.session_date, s.jalali_date);
+                  const firstTags = Array.isArray(s.tags)
+                    ? s.tags
+                        .map((t) => (t?.label || '').trim())
+                        .filter(Boolean)
+                        .slice(0, 2)
+                        .join(' · ')
+                    : '';
                   return (
                     <option key={s.id} value={s.id}>
                       {dp.weekdayFa ? `${dp.weekdayFa}، ` : ''}
                       {dp.shortDateFa} — ساعت {toPersianDigits(s.start_time)}
+                      {firstTags ? ` (${toPersianDigits(firstTags)})` : ''}
                     </option>
                   );
                 })}
@@ -845,8 +873,8 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                       >
                         <ZoomOut className="w-4 h-4" />
                       </button>
-                      <span className="text-xs font-bold font-data w-11 text-center text-slate-600 dark:text-slate-300">
-                        {Math.round(mapZoom * 100)}%
+                      <span className="text-xs font-bold font-data w-11 text-center text-slate-600 dark:text-slate-300 tabular-nums">
+                        {toPersianDigits(Math.round(mapZoom * 100))}٪
                       </span>
                       <button
                         type="button"
@@ -911,7 +939,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                           className="absolute -translate-x-full px-2 py-0.5 text-[11px] font-extrabold text-slate-300 whitespace-nowrap pointer-events-none"
                           style={{ left: Math.max(58, ra.x - 10), top: ra.y + 4 }}
                         >
-                          {ra.label}
+                          {toPersianDigits(ra.label)}
                         </div>
                       ))}
 
@@ -944,8 +972,8 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                               onClick={() => toggleSeat(seat)}
                               title={
                                 isPermLocked
-                                  ? `${seat.section_name} | ردیف ${seat.row_label} | صندلی ${seat.seat_number} | قفل دائمی — غیرقابل انتخاب`
-                                  : `${seat.section_name} | ردیف ${seat.row_label} | صندلی ${seat.seat_number} | ${formatToman(seat.price_toman)}`
+                                  ? `${seat.section_name} | ردیف ${toPersianDigits(seat.row_label)} | صندلی ${toPersianDigits(seat.seat_number)} | قفل دائمی — غیرقابل انتخاب`
+                                  : `${seat.section_name} | ردیف ${toPersianDigits(seat.row_label)} | صندلی ${toPersianDigits(seat.seat_number)} | ${formatToman(seat.price_toman)}`
                               }
                               style={{
                                 left: Number(seat.pos_x || 0),
@@ -965,7 +993,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                                     : 'cursor-pointer hover:scale-110'
                               }`}
                             >
-                              {isPermLocked ? <Lock className="w-3 h-3 text-zinc-400" /> : seat.seat_number}
+                              {isPermLocked ? <Lock className="w-3 h-3 text-zinc-400" /> : toPersianDigits(seat.seat_number)}
                             </button>
                           );
                         })}
@@ -982,7 +1010,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                       {seatsByRow.map(([rowLabel, rowSeats]) => (
                         <div key={rowLabel} className="flex items-center justify-center gap-2">
                           <span className="w-28 text-left text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            ردیف {rowLabel} · {rowSeats[0]?.section_name.split(' ')[0]}
+                            ردیف {toPersianDigits(rowLabel)} · {rowSeats[0]?.section_name.split(' ')[0]}
                           </span>
                           <div className="flex items-center gap-1.5">
                             {rowSeats.map((seat) => {
@@ -1010,8 +1038,8 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                                   onClick={() => toggleSeat(seat)}
                                   title={
                                     isPermLocked
-                                      ? `${seat.section_name} | صندلی ${seat.seat_code} | قفل دائمی — غیرقابل انتخاب`
-                                      : `${seat.section_name} | صندلی ${seat.seat_code} | ${formatToman(seat.price_toman)}`
+                                      ? `${seat.section_name} | صندلی ${toPersianDigits(seat.seat_code)} | قفل دائمی — غیرقابل انتخاب`
+                                      : `${seat.section_name} | صندلی ${toPersianDigits(seat.seat_code)} | ${formatToman(seat.price_toman)}`
                                   }
                                   style={{ backgroundColor: bg }}
                                   className={`w-9 h-9 rounded-lg text-[11px] font-data font-bold text-white flex items-center justify-center transition ${
@@ -1024,7 +1052,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                                         : 'cursor-pointer hover:opacity-90'
                                   }`}
                                 >
-                                  {isPermLocked ? <Lock className="w-3.5 h-3.5 text-zinc-400" /> : seat.seat_number}
+                                  {isPermLocked ? <Lock className="w-3.5 h-3.5 text-zinc-400" /> : toPersianDigits(seat.seat_number)}
                                 </button>
                               );
                             })}
@@ -1093,7 +1121,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                   </span>
                   {hasSeatMap && selectedSeats.length > 0 && (
                     <span className="hidden sm:inline text-xs font-medium text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
-                      ({selectedSeats.map((s) => s.seat_code).join('، ')})
+                      ({selectedSeats.map((s) => toPersianDigits(s.seat_code)).join('، ')})
                     </span>
                   )}
                 </div>
@@ -1198,134 +1226,203 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
         </div>
       )}
 
-      {/* Event Editorial Header (Poster + Details) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-        <div className="lg:col-span-4 relative rounded-2xl overflow-hidden bg-slate-900 min-h-[340px] border border-slate-200 dark:border-white/10">
-          <img
-            src={event.poster_image || event.cover_image}
-            alt={event.title}
-            referrerPolicy="no-referrer"
-            className="w-full h-full object-cover"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
-          <div className="absolute bottom-4 right-5 left-5 flex items-center justify-between text-xs text-slate-200">
-            <span>{event.category_name} · {event.city}</span>
-            <span>{statusLabelFa(event.sale_status)}</span>
+      {/* 1. Poster + 2. Event Title & Short Summary (Exact natural poster ratio, strictly summary only) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+        <div className="lg:col-span-4 rounded-2xl overflow-hidden bg-slate-100 dark:bg-[#121620] border border-slate-200 dark:border-white/10 shadow-xs">
+          <div className="relative flex items-center justify-center bg-slate-900/5 dark:bg-[#0B0E17] overflow-hidden">
+            {(event.poster_image || event.cover_image) ? (
+              <img
+                src={normalizeMediaUrl(event.poster_image || event.cover_image)}
+                alt={event.title}
+                referrerPolicy="no-referrer"
+                className="w-full h-auto max-h-[560px] object-contain"
+              />
+            ) : (
+              <div className="w-full aspect-[3/4] flex items-center justify-center text-slate-400">
+                <Ticket className="w-12 h-12" />
+              </div>
+            )}
+          </div>
+          <div className="px-4 py-2.5 bg-white dark:bg-[#121524] border-t border-slate-200/80 dark:border-white/10 flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <span className="truncate font-semibold">
+              {[event.category_name, event.city].filter(Boolean).join(' · ')}
+            </span>
+            <span className="shrink-0 font-bold text-[var(--tikama-primary)]">
+              {statusLabelFa(event.sale_status)}
+            </span>
           </div>
         </div>
 
-        <div className="lg:col-span-8 flex flex-col justify-between gap-6">
+        <div className="lg:col-span-8 flex flex-col gap-5">
           <div className="space-y-4">
             <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white leading-tight text-balance">
               {event.title}
             </h1>
-            {(event.summary_html || event.summary) && (
-              <RichContentRenderer
-                html={event.summary_html}
-                fallbackText={event.summary}
-                styleConfig={event.summary_style_json}
-                className="text-sm font-medium text-slate-700 dark:text-slate-200"
-              />
-            )}
-            {(event.description_html || event.description) && (
-              <RichContentRenderer
-                html={event.description_html}
-                fallbackText={event.description}
-                styleConfig={event.description_style_json}
-                className="text-sm text-slate-600 dark:text-slate-300"
-              />
-            )}
 
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 pt-2 text-xs text-slate-600 dark:text-slate-300">
-              {/* Structured Venue Information & Conditional Neshan Navigation */}
-              <div className="md:col-span-7 p-4 rounded-2xl bg-slate-50 dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[var(--tikama-primary)]">
-                    <Building2 className="w-4 h-4" />
-                    <span>اطلاعات محل برگزاری و دسترسی</span>
-                  </div>
-                  {neshanNavUrl && (
-                    <a
-                      href={neshanNavUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition shadow-xs"
-                    >
-                      <Navigation className="w-3.5 h-3.5" />
-                      <span>مسیریابی با نشان</span>
-                      <ExternalLink className="w-3 h-3 opacity-80" />
-                    </a>
-                  )}
-                </div>
-
-                <div className="space-y-1">
-                  <div className="text-sm font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-1.5">
-                    <span>{event.venue_name}</span>
-                    {event.complex_name && (
-                      <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                        ({event.complex_name})
-                      </span>
-                    )}
-                  </div>
-                  {venueGeoLine && (
-                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{venueGeoLine}</div>
-                  )}
-                </div>
-
-                {event.address && (
-                  <div className="flex items-start justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-[#090B14] border border-slate-200/80 dark:border-white/10">
-                    <div className="flex items-start gap-2 min-w-0">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
-                      <span className="text-[11px] text-slate-700 dark:text-slate-200 leading-5 break-words">
-                        {event.address}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleCopyAddress}
-                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 text-[10px] font-bold text-slate-700 dark:text-slate-200 transition cursor-pointer"
-                    >
-                      {addressCopied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-                      <span>{addressCopied ? 'کپی شد' : 'کپی آدرس'}</span>
-                    </button>
-                  </div>
-                )}
-
-                {(event.postal_code || event.venue_phone || event.venue_description) && (
-                  <div className="space-y-1 text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-data">
-                      {event.postal_code && <span>کد پستی: {toPersianDigits(event.postal_code)}</span>}
-                      {event.venue_phone && (
-                        <span className="inline-flex items-center gap-1">
-                          <Phone className="w-3 h-3" />
-                          تلفن سالن: {toPersianDigits(event.venue_phone)}
-                        </span>
-                      )}
-                    </div>
-                    {event.venue_description && (
-                      <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">{event.venue_description}</p>
-                    )}
-                  </div>
-                )}
+            {hasVisibleRichText(event.summary_html, event.summary) && (
+              <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200/90 dark:border-white/10 shadow-xs">
+                <RichContentRenderer
+                  html={event.summary_html}
+                  fallbackText={event.summary}
+                  styleConfig={event.summary_style_json}
+                  className="text-sm font-medium text-slate-700 dark:text-slate-200 leading-relaxed"
+                />
               </div>
-
-              {/* Event Timing & Attendance Rules */}
-              <div className="md:col-span-5 p-4 rounded-2xl bg-slate-50 dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-2">
-                <div className="text-[11px] font-bold text-slate-400">زمان و قوانین حضور</div>
-                <div className="font-medium text-slate-800 dark:text-slate-200 font-data leading-6">
-                  {event.jalali_date_label} · {formatNumberFa(event.duration_minutes)} دقیقه · {event.age_limit}
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-5">{event.rules}</div>
-                {event.contact_info && (
-                  <div className="text-[11px] text-slate-500 font-data pt-1 border-t border-slate-200/70 dark:border-white/10">
-                    پشتیبانی رویداد: {event.contact_info}
-                  </div>
-                )}
-              </div>
-            </div>
+            )}
           </div>
         </div>
       </div>
+
+      {/* 3. Venue Information & Event Specs + Conditional Attendance Rules */}
+      {(() => {
+        const hasRules = Boolean(event.rules && event.rules.trim());
+        const hasDuration = Number(event.duration_minutes) > 0;
+        const hasAgeLimit = Boolean(event.age_limit && event.age_limit.trim());
+        const hasDateRange = Boolean(event.jalali_date_label && event.jalali_date_label.trim());
+        const hasCategory = Boolean(event.category_name && event.category_name.trim());
+        const hasSpecs = hasDuration || hasAgeLimit || hasDateRange || hasCategory || Boolean(event.contact_info);
+
+        return (
+          <section
+            aria-label="اطلاعات محل برگزاری و مشخصات رویداد"
+            className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs text-slate-600 dark:text-slate-300"
+          >
+            {/* Structured Venue Information & Conditional Neshan Navigation */}
+            <div
+              className={`${
+                hasRules || hasSpecs ? 'lg:col-span-7' : 'lg:col-span-12'
+              } p-5 rounded-2xl bg-slate-50 dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[var(--tikama-primary)]">
+                  <Building2 className="w-4 h-4" />
+                  <span>اطلاعات محل برگزاری و مشخصات رویداد</span>
+                </div>
+                {neshanNavUrl && (
+                  <a
+                    href={neshanNavUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition shadow-xs"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>مسیریابی با نشان</span>
+                    <ExternalLink className="w-3 h-3 opacity-80" />
+                  </a>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-1.5">
+                  <span>{event.venue_name}</span>
+                  {event.complex_name && (
+                    <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                      ({event.complex_name})
+                    </span>
+                  )}
+                </div>
+                {venueGeoLine && (
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{venueGeoLine}</div>
+                )}
+              </div>
+
+              {event.address && (
+                <div className="flex items-start justify-between gap-2 p-3 rounded-xl bg-white dark:bg-[#090B14] border border-slate-200/80 dark:border-white/10">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                    <span className="text-[11px] text-slate-700 dark:text-slate-200 leading-5 break-words">
+                      {toPersianDigits(event.address)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopyAddress}
+                    className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 text-[10px] font-bold text-slate-700 dark:text-slate-200 transition cursor-pointer"
+                  >
+                    {addressCopied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                    <span>{addressCopied ? 'کپی شد' : 'کپی آدرس'}</span>
+                  </button>
+                </div>
+              )}
+
+              {(event.postal_code || event.venue_phone || event.venue_description) && (
+                <div className="space-y-1 text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-data">
+                    {event.postal_code && <span>کد پستی: {toPersianDigits(event.postal_code)}</span>}
+                    {event.venue_phone && (
+                      <span className="inline-flex items-center gap-1">
+                        <Phone className="w-3 h-3" />
+                        تلفن سالن: {toPersianDigits(event.venue_phone)}
+                      </span>
+                    )}
+                  </div>
+                  {event.venue_description && (
+                    <p className="text-[11px] leading-5 text-slate-500 dark:text-slate-400">{event.venue_description}</p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Event Specs & Conditional Attendance Rules */}
+            {(hasSpecs || hasRules) && (
+              <div className="lg:col-span-5 p-5 rounded-2xl bg-slate-50 dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3 flex flex-col justify-between">
+                <div className="space-y-3">
+                  <div className="text-xs font-extrabold text-slate-800 dark:text-slate-100">مشخصات اجرا</div>
+                  <div className="grid grid-cols-2 gap-2.5 font-data">
+                    {hasCategory && (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-[#090B14] border border-slate-200/80 dark:border-white/10">
+                        <div className="text-[10px] text-slate-400">دسته‌بندی</div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-white mt-0.5 truncate">{event.category_name}</div>
+                      </div>
+                    )}
+                    {hasDuration && (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-[#090B14] border border-slate-200/80 dark:border-white/10">
+                        <div className="text-[10px] text-slate-400">مدت اجرا</div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-white mt-0.5">
+                          {formatNumberFa(event.duration_minutes)} دقیقه
+                        </div>
+                      </div>
+                    )}
+                    {hasAgeLimit && (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-[#090B14] border border-slate-200/80 dark:border-white/10">
+                        <div className="text-[10px] text-slate-400">محدودیت سنی</div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-white mt-0.5 truncate">
+                          {toPersianDigits(event.age_limit)}
+                        </div>
+                      </div>
+                    )}
+                    {hasDateRange && (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-[#090B14] border border-slate-200/80 dark:border-white/10">
+                        <div className="text-[10px] text-slate-400">بازه اجرا</div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-white mt-0.5 truncate">
+                          {toPersianDigits(event.jalali_date_label)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Attendance Rules — Strictly omitted if empty */}
+                  {hasRules && (
+                    <div className="p-3 rounded-xl bg-amber-500/5 border border-amber-500/20 space-y-1.5">
+                      <div className="text-[11px] font-bold text-amber-700 dark:text-amber-300">قوانین حضور</div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300 leading-5 whitespace-pre-line">
+                        {toPersianDigits(event.rules)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {event.contact_info && (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-data pt-2 border-t border-slate-200/70 dark:border-white/10 flex items-center gap-1.5">
+                    <Phone className="w-3.5 h-3.5 text-[var(--tikama-primary)] shrink-0" />
+                    <span>پشتیبانی رویداد: {toPersianDigits(event.contact_info)}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Announcements ABOVE Sessions */}
       {announcements.length > 0 && (
@@ -1357,7 +1454,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
         </section>
       )}
 
-      {/* Session Selection Cards -> Enter Dedicated Seat-Selection Page (or dignified Archived banner) */}
+      {/* 4. Session Selection Cards -> Enter Dedicated Seat-Selection Page (or dignified Archived banner) */}
       {Boolean(event.is_archived) ? (
         <section className="p-6 sm:p-7 rounded-2xl bg-white dark:bg-[#121620] border border-amber-500/25 space-y-3">
           <div className="flex items-center gap-2 text-amber-600 dark:text-[#E6A23C] text-base font-extrabold">
@@ -1398,9 +1495,17 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                 const isPaused = eff === 'paused';
                 const canBuy = !isSoldOut && !isClosed && !isPaused && (av ? av.can_buy && cardCountdown <= 0 : s.status === 'on_sale');
                 const isSelected = selectedSession?.id === s.id && canBuy;
-                const showBadge = Boolean(s.badge_active && s.badge_text && s.badge_text.trim());
-                const badgeCls = BADGE_STYLE_MAP[s.badge_color || 'violet'] || BADGE_STYLE_MAP.violet;
                 const dateParts = formatJalaliWeekdayDate(s.session_date, s.jalali_date);
+                const sessionTags = Array.isArray(s.tags) ? s.tags.filter((t) => t && t.label && t.label.trim()) : [];
+
+                const effCap = Number(s.capacity_effective ?? s.capacity ?? 0);
+                const paidSold = Number(s.sold_count_paid ?? s.sold_count ?? 0);
+                const computedPct = typeof s.fill_percent === 'number'
+                  ? s.fill_percent
+                  : effCap > 0
+                    ? Math.round((paidSold / effCap) * 100)
+                    : 0;
+                const fillPct = Math.max(0, Math.min(100, isSoldOut ? 100 : computedPct));
 
                 const statusConfig = isSelected
                   ? {
@@ -1426,19 +1531,19 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                       : isSoldOut
                         ? {
                             label: 'تکمیل ظرفیت',
-                            badgeClass: 'bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-400 border border-slate-300/60 dark:border-white/10',
-                            cardClass: 'bg-slate-100/70 dark:bg-[#090B11] border border-slate-200/80 dark:border-white/[0.06] opacity-75',
+                            badgeClass: 'bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-white/15',
+                            cardClass: 'bg-slate-100/90 dark:bg-[#0D101B] border border-slate-200 dark:border-white/[0.08]',
                           }
                         : isPaused
                           ? {
                               label: 'توقف موقت',
-                              badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25',
-                              cardClass: 'bg-slate-100/70 dark:bg-[#090B11] border border-amber-500/20 opacity-85',
+                              badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30',
+                              cardClass: 'bg-slate-100/90 dark:bg-[#0D101B] border border-amber-500/25',
                             }
                           : {
                               label: 'پایان مهلت',
-                              badgeClass: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25',
-                              cardClass: 'bg-slate-100/70 dark:bg-[#090B11] border border-slate-200/80 dark:border-white/[0.06] opacity-75',
+                              badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30',
+                              cardClass: 'bg-slate-100/90 dark:bg-[#0D101B] border border-slate-200 dark:border-white/[0.08]',
                             };
 
                 return (
@@ -1446,17 +1551,24 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                     key={s.id}
                     className={`p-5 rounded-2xl transition-all duration-200 flex flex-col justify-between gap-4 ${statusConfig.cardClass}`}
                   >
-                    {/* Top Row: Prominent Weekday + Explicit State */}
                     <div className="space-y-3.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-base sm:text-lg font-black text-slate-900 dark:text-white tracking-tight truncate">
-                            {dateParts.weekdayFa || 'سانس اجرا'}
-                          </span>
-                          {showBadge && (
-                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${badgeCls}`}>
-                              {s.badge_text}
-                            </span>
+                      {/* Top Row: Weekday + Jalali Full Date + Explicit Sale State */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-1 min-w-0">
+                          <div className="text-base sm:text-lg font-black text-slate-900 dark:text-white tracking-tight truncate font-data">
+                            {dateParts.weekdayFa ? `${dateParts.weekdayFa}، ${dateParts.shortDateFa}` : dateParts.fullDateFa}
+                          </div>
+                          {sessionTags.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {sessionTags.map((tag, tidx) => (
+                                <span
+                                  key={tag.id || `${s.id}-t-${tidx}`}
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${getSessionTagChipClass(tag.color)}`}
+                                >
+                                  {toPersianDigits(tag.label.trim())}
+                                </span>
+                              ))}
+                            </div>
                           )}
                         </div>
                         <span className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold shrink-0 ${statusConfig.badgeClass}`}>
@@ -1464,12 +1576,12 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                         </span>
                       </div>
 
-                      {/* Middle Focal Block: Jalali Date (NO YEAR) + Emphasized Start Time */}
+                      {/* Middle Focal Block: Jalali Date + Emphasized Start Time */}
                       <div className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl bg-white dark:bg-[#131826] border border-slate-200/80 dark:border-white/[0.08]">
                         <div className="flex items-center gap-2 min-w-0">
                           <Calendar className="w-4 h-4 text-[var(--tikama-primary)] shrink-0" />
-                          <span className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white font-data truncate">
-                            {dateParts.shortDateFa}
+                          <span className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white font-data truncate">
+                            {dateParts.fullDateFa}
                           </span>
                         </div>
                         <div
@@ -1478,6 +1590,34 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                         >
                           <Clock className="w-4 h-4 text-[var(--tikama-primary)] shrink-0" />
                           <span>{toPersianDigits(s.start_time)}</span>
+                        </div>
+                      </div>
+
+                      {/* Session Capacity Progress Bar (Strictly Paid/Valid Tickets) */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-bold">
+                          <span className="text-slate-600 dark:text-slate-300">ظرفیت تکمیل‌شده</span>
+                          <span className="font-data tabular-nums text-slate-900 dark:text-white">
+                            {toPersianDigits(fillPct)}٪
+                          </span>
+                        </div>
+                        <div
+                          className="h-2 w-full rounded-full bg-slate-200/90 dark:bg-white/10 overflow-hidden"
+                          role="progressbar"
+                          aria-valuenow={fillPct}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
+                          <div
+                            className={`h-full rounded-full transition-all duration-700 ease-out ${
+                              fillPct >= 90
+                                ? 'bg-rose-500'
+                                : fillPct >= 60
+                                  ? 'bg-amber-500'
+                                  : 'bg-[#3B6BFF]'
+                            }`}
+                            style={{ width: `${fillPct}%` }}
+                          />
                         </div>
                       </div>
 
@@ -1506,7 +1646,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                           ? 'text-white hover:opacity-95 cursor-pointer shadow-sm'
                           : isFutureSale
                             ? 'bg-sky-600/15 hover:bg-sky-600/25 text-sky-700 dark:text-sky-200 border border-sky-500/30 cursor-pointer'
-                            : 'bg-slate-200 dark:bg-white/10 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                            : 'bg-slate-200 dark:bg-white/10 text-slate-600 dark:text-slate-300 cursor-not-allowed'
                       }`}
                     >
                       <Ticket className="w-4 h-4" />
@@ -1532,81 +1672,106 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
         </section>
       )}
 
-      {/* Customizable Content Blocks BELOW Sessions */}
-      {contentBlocks.length > 0 && (
-        <div className="space-y-4">
-          {contentBlocks.map((blk, idx) => (
-            <article
-              key={blk.id || idx}
-              style={{
-                backgroundColor: blk.bg_color || '#121524',
-                color: blk.text_color || '#F8FAFC',
-                borderColor: blk.border_color || '#1E293B',
-                borderWidth: `${blk.border_width ?? 1}px`,
-                borderStyle: 'solid',
-                borderRadius: `${blk.border_radius ?? 16}px`,
-                padding: `${blk.padding_px ?? 20}px`,
-                fontFamily: blk.font_family || undefined,
-                fontSize: `${blk.font_size || 14}px`,
-                fontWeight: blk.font_weight || '400',
-              }}
-              className="space-y-3 overflow-hidden"
-            >
-              {blk.title && (
-                <h3 className="text-base font-extrabold flex items-center gap-2">
-                  {renderCustomIcon(blk.icon, 'w-4 h-4 shrink-0')}
-                  <span>{blk.title}</span>
-                </h3>
-              )}
-              {blk.image_url && (
-                <img
-                  src={blk.image_url}
-                  alt={blk.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full max-h-80 object-cover rounded-xl"
-                />
-              )}
-              {blk.body && <div className="leading-8 whitespace-pre-line opacity-95">{blk.body}</div>}
-            </article>
-          ))}
-        </div>
-      )}
+      {/* 5. «اطلاعات» Section (Full Description + Custom Content Blocks + Gallery & Promo Video — STRICTLY after Sessions & never duplicated) */}
+      {(hasVisibleRichText(event.description_html, event.description) ||
+        contentBlocks.length > 0 ||
+        galleryUrls.length > 0 ||
+        Boolean(event.promo_video_url)) && (
+        <section aria-label="اطلاعات رویداد" className="space-y-5">
+          {hasVisibleRichText(event.description_html, event.description) && (
+            <div className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-3 shadow-xs">
+              <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                <Info className="w-4 h-4 text-[var(--tikama-primary)] shrink-0" />
+                <span>اطلاعات</span>
+              </h2>
+              <RichContentRenderer
+                html={event.description_html}
+                fallbackText={event.description}
+                styleConfig={event.description_style_json}
+                className="text-sm text-slate-700 dark:text-slate-200 leading-8"
+              />
+            </div>
+          )}
 
-      {/* Gallery & Promo Video */}
-      {(galleryUrls.length > 0 || event.promo_video_url) && (
-        <div className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
-          <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <Film className="w-4 h-4 text-amber-500" />
-            گالری تصاویر و رسانه رویداد
-          </h2>
-          {galleryUrls.length > 0 && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              {galleryUrls.map((url, idx) => (
-                <img
-                  key={`${url}_${idx}`}
-                  src={url}
-                  alt={`${event.title} — تصویر ${idx + 1}`}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-36 object-cover rounded-xl border border-slate-200 dark:border-white/10"
-                />
+          {contentBlocks.length > 0 && (
+            <div className="space-y-4">
+              {contentBlocks.map((blk, idx) => (
+                <article
+                  key={blk.id || idx}
+                  style={{
+                    backgroundColor: blk.bg_color || '#121524',
+                    color: blk.text_color || '#F8FAFC',
+                    borderColor: blk.border_color || '#1E293B',
+                    borderWidth: `${blk.border_width ?? 1}px`,
+                    borderStyle: 'solid',
+                    borderRadius: `${blk.border_radius ?? 16}px`,
+                    padding: `${blk.padding_px ?? 20}px`,
+                    fontFamily: blk.font_family || undefined,
+                    fontSize: `${blk.font_size || 14}px`,
+                    fontWeight: blk.font_weight || '400',
+                  }}
+                  className="space-y-3 overflow-hidden"
+                >
+                  {blk.title && (
+                    <h3 className="text-base font-extrabold flex items-center gap-2">
+                      {renderCustomIcon(blk.icon, 'w-4 h-4 shrink-0')}
+                      <span>{blk.title}</span>
+                    </h3>
+                  )}
+                  {blk.image_url && (
+                    <img
+                      src={normalizeMediaUrl(blk.image_url)}
+                      alt={blk.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full max-h-96 object-contain rounded-xl bg-black/10"
+                    />
+                  )}
+                  {blk.body && <div className="leading-8 whitespace-pre-line opacity-95">{blk.body}</div>}
+                </article>
               ))}
             </div>
           )}
-          {event.promo_video_url && (
-            <a
-              href={event.promo_video_url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-100 dark:bg-white/5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:text-[var(--tikama-primary)]"
-            >
-              <Film className="w-4 h-4" />
-              مشاهده تیزر / ویدیو معرفی رویداد
-            </a>
+
+          {(galleryUrls.length > 0 || event.promo_video_url) && (
+            <div className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Film className="w-4 h-4 text-amber-500" />
+                گالری تصاویر و رسانه رویداد
+              </h2>
+              {galleryUrls.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {galleryUrls.map((url, idx) => (
+                    <div
+                      key={`${url}_${idx}`}
+                      className="h-44 rounded-xl overflow-hidden bg-slate-100 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 flex items-center justify-center"
+                    >
+                      <img
+                        src={normalizeMediaUrl(url)}
+                        alt={`${event.title} — تصویر ${formatNumberFa(idx + 1)}`}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+              {event.promo_video_url && (
+                <a
+                  href={event.promo_video_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-100 dark:bg-white/5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:text-[var(--tikama-primary)]"
+                >
+                  <Film className="w-4 h-4" />
+                  مشاهده تیزر / ویدیو معرفی رویداد
+                </a>
+              )}
+            </div>
           )}
-        </div>
+        </section>
       )}
 
-      {/* Reviews Section */}
+      {/* 6. Reviews Section */}
       <div className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-5">
         <div className="flex items-center justify-between">
           <h2 className="text-base font-bold text-slate-900 dark:text-white">دیدگاه مخاطبان ({formatNumberFa(reviews.length)})</h2>
@@ -1690,36 +1855,52 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
         <section className="pt-8 border-t border-slate-200 dark:border-white/10 space-y-5">
           <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">رویدادهای مشابه پیشنهادی</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            {similarEvents.map((sim) => (
-              <article
-                key={sim.id}
-                onClick={() => onOpenEventSlug?.(sim.slug)}
-                className="group rounded-2xl overflow-hidden bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 hover:border-[var(--tikama-primary)] transition cursor-pointer flex flex-col"
-              >
-                <div className="aspect-[3/4] bg-slate-900 overflow-hidden">
-                  <img
-                    src={sim.poster_image || sim.cover_image}
-                    alt={sim.title}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                  />
-                </div>
-                <div className="p-4 flex-1 flex flex-col justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="text-[11px] text-slate-500">{sim.category_name}</div>
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-white line-clamp-2">{sim.title}</h3>
-                    <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                      <MapPin className="w-3 h-3 shrink-0" />
-                      <span className="truncate">{sim.venue_name} · {sim.city}</span>
-                    </div>
+            {similarEvents.map((sim) => {
+              const simImg = sim.poster_image || sim.cover_image;
+              return (
+                <article
+                  key={sim.id}
+                  onClick={() => onOpenEventSlug?.(sim.slug)}
+                  className="group rounded-2xl overflow-hidden bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 hover:border-[var(--tikama-primary)] transition cursor-pointer flex flex-col"
+                >
+                  <div className="relative aspect-[3/4] bg-[#121620] overflow-hidden flex items-center justify-center">
+                    {simImg ? (
+                      <>
+                        <img
+                          src={normalizeMediaUrl(simImg)}
+                          alt=""
+                          aria-hidden="true"
+                          referrerPolicy="no-referrer"
+                          className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-35 pointer-events-none"
+                        />
+                        <img
+                          src={normalizeMediaUrl(simImg)}
+                          alt={sim.title}
+                          referrerPolicy="no-referrer"
+                          className="relative z-[1] w-full h-full object-contain group-hover:scale-[1.02] transition-transform duration-300"
+                        />
+                      </>
+                    ) : (
+                      <Ticket className="w-10 h-10 text-slate-400" />
+                    )}
                   </div>
-                  <span className="inline-flex items-center justify-center gap-1 py-2 rounded-lg text-xs font-bold text-white" style={{ backgroundColor: 'var(--tikama-button)' }}>
-                    مشاهده جزئیات
-                    <ArrowUpLeft className="w-3.5 h-3.5" />
-                  </span>
-                </div>
-              </article>
-            ))}
+                  <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-slate-500">{sim.category_name}</div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white line-clamp-2">{sim.title}</h3>
+                      <div className="flex items-center gap-1 text-[11px] text-slate-400">
+                        <MapPin className="w-3 h-3 shrink-0" />
+                        <span className="truncate">{sim.venue_name} · {sim.city}</span>
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center justify-center gap-1 py-2 rounded-lg text-xs font-bold text-white" style={{ backgroundColor: 'var(--tikama-button)' }}>
+                      مشاهده جزئیات
+                      <ArrowUpLeft className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                </article>
+              );
+            })}
           </div>
         </section>
       )}

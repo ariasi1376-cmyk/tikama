@@ -646,6 +646,13 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
               {eventSubTab === 'wizard' ? (
                 <AdminEventWizard
                   categories={eventsData.categories}
+                  onCategoryCreated={(cat) => {
+                    setEventsData((prev) => ({
+                      ...prev,
+                      categories: prev.categories.some((c) => c.id === cat.id) ? prev.categories : [...prev.categories, cat],
+                    }));
+                    onCatalogChanged();
+                  }}
                   onDone={() => {
                     setEventSubTab('all');
                     setFeedback('رویداد جدید از طریق ویزارد ۶ مرحله‌ای با موفقیت در دیتابیس ثبت شد.');
@@ -1170,7 +1177,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
                       <input
                         required
                         dir="ltr"
-                        placeholder="مثلاً TKM-8F3K2P9Q"
+                        placeholder="مثلاً A7K2P9"
                         value={discForm.code}
                         onChange={(e) => setDiscForm({ ...discForm, code: e.target.value.toUpperCase() })}
                         className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 font-data uppercase font-bold"
@@ -1583,6 +1590,13 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
         <AdminEventEditModal
           eventId={editEventId}
           categories={eventsData.categories}
+          onCategoryCreated={(cat) => {
+            setEventsData((prev) => ({
+              ...prev,
+              categories: prev.categories.some((c) => c.id === cat.id) ? prev.categories : [...prev.categories, cat],
+            }));
+            onCatalogChanged();
+          }}
           onClose={() => setEditEventId(null)}
           onSaved={() => {
             loadEvents();

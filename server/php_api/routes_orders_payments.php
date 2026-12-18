@@ -68,21 +68,22 @@ function tikama_handle_orders_payments_routes(
             }
         }
 
-        $sessionId = (int)($body['session_id'] ?? 0);
-        $seatIds = array_values(array_filter(array_map('intval', (array)($body['seat_ids'] ?? []))));
-        $quantity = max(1, (int)($body['quantity'] ?? count($seatIds) ?: 1));
-        $buyerMobile = tikama_normalize_mobile((string)($body['buyer_mobile'] ?? ($authUser['mobile'] ?? '')));
+        $sessionId = (int)($body['session_id'] ?? $body['sessionId'] ?? 0);
+        $rawSeatIds = $body['seat_ids'] ?? $body['seatIds'] ?? [];
+        $seatIds = array_values(array_filter(array_map('intval', is_array($rawSeatIds) ? $rawSeatIds : [])));
+        $quantity = max(1, (int)($body['quantity'] ?? (count($seatIds) ?: 1)));
+        $buyerMobile = tikama_normalize_mobile((string)($body['buyer_mobile'] ?? $body['buyerMobile'] ?? ($authUser['mobile'] ?? '')));
         $names = tikama_split_name(
-            (string)($body['buyer_name'] ?? ($authUser['full_name'] ?? '')),
-            (string)($body['buyer_first_name'] ?? ''),
-            (string)($body['buyer_last_name'] ?? '')
+            (string)($body['buyer_name'] ?? $body['buyerName'] ?? ($authUser['full_name'] ?? '')),
+            (string)($body['buyer_first_name'] ?? $body['buyerFirstName'] ?? ''),
+            (string)($body['buyer_last_name'] ?? $body['buyerLastName'] ?? '')
         );
-        $buyerEmail = trim((string)($body['buyer_email'] ?? ($authUser['email'] ?? '')));
-        $discountCode = strtoupper(trim((string)($body['discount_code'] ?? '')));
+        $buyerEmail = trim((string)($body['buyer_email'] ?? $body['buyerEmail'] ?? ($authUser['email'] ?? '')));
+        $discountCode = strtoupper(trim((string)($body['discount_code'] ?? $body['discountCode'] ?? '')));
         $channel = in_array(($body['channel'] ?? 'online'), ['online', 'representative', 'box_office', 'guest'], true)
             ? (string)$body['channel'] : 'online';
-        $paymentMethod = in_array(($body['payment_method'] ?? 'online_gateway'), ['online_gateway', 'cash', 'pos_terminal', 'rep_credit', 'complimentary'], true)
-            ? (string)$body['payment_method'] : 'online_gateway';
+        $paymentMethod = in_array(($body['payment_method'] ?? $body['paymentMethod'] ?? 'online_gateway'), ['online_gateway', 'cash', 'pos_terminal', 'rep_credit', 'complimentary'], true)
+            ? (string)($body['payment_method'] ?? $body['paymentMethod']) : 'online_gateway';
 
         if ($sessionId <= 0 || $names['full_name'] === '' || $buyerMobile === '') {
             tikama_json_response(400, ['error' => 'مشخصات سانس، نام خریدار و شماره موبایل معتبر الزامی است.']);
@@ -149,19 +150,25 @@ function tikama_handle_orders_payments_routes(
         }
 
         $discountToman = 0;
-        if ($discountCode !== '') {
-            $dStmt = $pdo->prepare('SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1 LIMIT 1');
-            $dStmt->execute([$discountCode]);
-            $disc = $dStmt->fetch(PDO::FETCH_ASSOC);
-            if ($disc) {
-                $discountToman = $disc['type'] === 'percent'
-                    ? (int)floor($subtotal * min(100, (int)$disc['value']) / 100)
-                    : min($subtotal, (int)$disc['value']);
-                $maxDisc = max(0, (int)($disc['max_discount_toman'] ?? 0));
-                if ($disc['type'] === 'percent' && $maxDisc > 0) {
-                    $discountToman = min($discountToman, $maxDisc);
-                }
+        $appliedDiscountId = 0;
+        $cleanDiscountCode = strtoupper(trim(tikama_digits_ascii($discountCode)));
+        if ($cleanDiscountCode !== '') {
+            $dRes = tikama_validate_and_compute_discount(
+                $pdo,
+                $cleanDiscountCode,
+                (int)$ev['id'],
+                $sessionId,
+                $seatIds,
+                count($itemsToCreate),
+                $subtotal,
+                $buyerMobile
+            );
+            if (empty($dRes['valid'])) {
+                tikama_json_response((int)($dRes['status'] ?? 400), ['error' => (string)($dRes['error'] ?? 'کد تخفیف معتبر نیست.')]);
             }
+            $appliedDiscountId = (int)($dRes['discount']['id'] ?? 0);
+            $cleanDiscountCode = (string)($dRes['code'] ?? $cleanDiscountCode);
+            $discountToman = (int)($dRes['discountToman'] ?? 0);
         }
         $total = max(0, $subtotal - $discountToman);
         $feePct = (float)($sess['site_commission_percent'] ?? $cfg['default_site_fee_percent'] ?? 5.0);
@@ -174,6 +181,14 @@ function tikama_handle_orders_payments_routes(
 
         $pdo->beginTransaction();
         try {
+            if ($appliedDiscountId > 0) {
+                $updDisc = $pdo->prepare('UPDATE discounts SET used_count = used_count + 1 WHERE id = ? AND (max_uses = 0 OR used_count < max_uses)');
+                $updDisc->execute([$appliedDiscountId]);
+                if ($updDisc->rowCount() !== 1) {
+                    $pdo->rollBack();
+                    tikama_json_response(409, ['error' => 'ظرفیت استفاده از این کد تخفیف هم‌اکنون به پایان رسیده است.']);
+                }
+            }
             $pdo->prepare(
                 'INSERT INTO orders
                  (order_number, idempotency_key, user_id, rep_id, rep_username_snapshot, event_id, session_id, buyer_name, buyer_first_name, buyer_last_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id, subtotal_toman, discount_code, discount_toman, site_fee_toman, site_fee_percent, total_toman, ticket_count, is_guest, status)
@@ -195,7 +210,7 @@ function tikama_handle_orders_payments_routes(
                 $paymentMethod,
                 $gatewayId,
                 $subtotal,
-                $discountCode,
+                $cleanDiscountCode,
                 $discountToman,
                 $feeToman,
                 $feePct,

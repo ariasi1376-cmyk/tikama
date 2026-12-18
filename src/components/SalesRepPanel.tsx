@@ -124,8 +124,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [seatsLoading, setSeatsLoading] = useState(false);
   const [selectedSeatIds, setSelectedSeatIds] = useState<number[]>([]);
   const [capacityQty, setCapacityQty] = useState<number>(1);
-  const [firstName, setFirstName] = useState('');
-  const [lastName, setLastName] = useState('');
+  const [buyerName, setBuyerName] = useState('');
   const [mobile, setMobile] = useState('');
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [issuingBusy, setIssuingBusy] = useState(false);
@@ -199,6 +198,29 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     loadRepEvents();
   }, [loadRepEvents]);
 
+  useEffect(() => {
+    if (events.length === 0) {
+      if (issueEventId !== 0) setIssueEventId(0);
+      if (issueSessionId !== 0) setIssueSessionId(0);
+      return;
+    }
+    const evMatch = events.find((e) => e.id === issueEventId) || events[0];
+    if (evMatch.id !== issueEventId) {
+      setIssueEventId(evMatch.id);
+      setIssueSessionId(evMatch.sessions?.[0]?.id || 0);
+      setSelectedSeatIds([]);
+      return;
+    }
+    const sessList = evMatch.sessions || [];
+    if (sessList.length > 0 && !sessList.some((s) => s.id === issueSessionId)) {
+      setIssueSessionId(sessList[0].id);
+      setSelectedSeatIds([]);
+    } else if (sessList.length === 0 && issueSessionId !== 0) {
+      setIssueSessionId(0);
+      setSelectedSeatIds([]);
+    }
+  }, [events, issueEventId, issueSessionId]);
+
   const loadSessionSeats = useCallback(async (sid: number) => {
     if (!sid) return;
     setSeatsLoading(true);
@@ -211,7 +233,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
         hallMapLayout?: { stage_label?: string; canvas_width?: number; canvas_height?: number };
       }>(`/api/sessions/${sid}/seats`);
       setSeats(res.seats || []);
-      setHasSeatMap(Boolean(res.hasSeatMap));
+      setHasSeatMap(Boolean(res.hasSeatMap || (Array.isArray(res.seats) && res.seats.length > 0)));
       setAisles(Array.isArray(res.aisles) ? res.aisles : []);
       if (res.hallMapLayout) {
         setHallMeta({
@@ -371,8 +393,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
       setBannerMsg({ type: 'err', text: 'لطفاً حداقل یک صندلی آزاد روی نقشه انتخاب کنید.' });
       return;
     }
-    if (!firstName.trim() || !lastName.trim()) {
-      setBannerMsg({ type: 'err', text: 'نام و نام خانوادگی خریدار هر دو الزامی هستند.' });
+    if (!buyerName.trim()) {
+      setBannerMsg({ type: 'err', text: 'وارد کردن نام خریدار الزامی است.' });
       return;
     }
     const normMob = normalizeIranMobileClient(mobile);
@@ -389,22 +411,27 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
     setIssuingBusy(true);
     setBannerMsg(null);
     try {
+      const cleanName = buyerName.trim();
       const res = await apiRequest<{ ok: boolean; tickets: RepIssuedTicket[] }>('/api/rep/tickets', {
         method: 'POST',
         body: JSON.stringify({
           sessionId: issueSessionId,
+          session_id: issueSessionId,
           seatIds: hasSeatMap ? selectedSeatIds : undefined,
+          seat_ids: hasSeatMap ? selectedSeatIds : undefined,
           quantity: hasSeatMap ? undefined : capacityQty,
-          buyerFirstName: firstName.trim(),
-          buyerLastName: lastName.trim(),
+          buyerName: cleanName,
+          buyer_name: cleanName,
+          buyerFirstName: cleanName,
+          buyerLastName: '',
           buyerMobile: normMob,
+          buyer_mobile: normMob,
         }),
       });
       setConfirmOpen(false);
       setJustIssued(res.tickets || []);
       setSelectedSeatIds([]);
-      setFirstName('');
-      setLastName('');
+      setBuyerName('');
       setMobile('');
       setBannerMsg({
         type: 'ok',
@@ -493,7 +520,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
             <div className="text-[11px] font-semibold text-[#5A6478] dark:text-[#8F99AD]">پنل نماینده فروش</div>
             <div className="text-sm font-black text-[#0E1320] dark:text-white truncate">{user.full_name}</div>
             {repCode && (
-              <div className="text-[11px] font-data text-[#3B6BFF] tabular-nums">کد نمایندگی: {repCode}</div>
+              <div className="text-[11px] font-data text-[#3B6BFF] tabular-nums">کد نمایندگی: {toPersianDigits(repCode)}</div>
             )}
           </div>
 
@@ -541,7 +568,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
             <div className="min-w-0">
               <div className="text-sm font-black text-[#0E1320] dark:text-white truncate">پنل نماینده فروش</div>
               <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD] truncate">
-                {user.full_name} {repCode ? `· ${repCode}` : ''}
+                {user.full_name} {repCode ? `· ${toPersianDigits(repCode)}` : ''}
               </div>
             </div>
             <button
@@ -651,7 +678,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                   >
                     {activeIssueSessions.length === 0 && <option value="">سانسی تعریف نشده است</option>}
                     {activeIssueSessions.map((s) => {
-                      const tag =
+                      const accessTag =
                         s.access_status === 'reps_only'
                           ? ' · [اختصاصی نمایندگان]'
                           : s.access_status === 'draft'
@@ -659,9 +686,13 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                             : s.online_sale_status === 'scheduled'
                               ? ' · [فروش سایت زمان‌بندی‌شده]'
                               : '';
+                      const customTags =
+                        Array.isArray(s.tags) && s.tags.length > 0
+                          ? ` · ${s.tags.map((t) => t.label).join('، ')}`
+                          : '';
                       return (
                         <option key={s.id} value={s.id}>
-                          {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)} ({s.title}){tag}
+                          {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)}{customTags}{accessTag}
                         </option>
                       );
                     })}
@@ -774,7 +805,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                               <ZoomOut className="w-3.5 h-3.5" />
                             </button>
                             <span className="text-[11px] font-bold font-data tabular-nums w-10 text-center text-slate-700 dark:text-slate-300">
-                              {Math.round(mapZoom * 100)}%
+                              {toPersianDigits(Math.round(mapZoom * 100))}٪
                             </span>
                             <button
                               type="button"
@@ -843,7 +874,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                                 className="absolute -translate-x-full px-2 py-0.5 text-[11px] font-extrabold text-slate-300 whitespace-nowrap pointer-events-none select-none"
                                 style={{ left: Math.max(58, ra.x - 10), top: ra.y + 4 }}
                               >
-                                {ra.label}
+                                {toPersianDigits(ra.label)}
                               </div>
                             ))}
 
@@ -862,10 +893,10 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                                 else if (st === 'sold' || st === 'blocked') bg = seatColors.sold;
 
                                 const tooltip = isPermLocked
-                                  ? `${seat.seat_code} | قفل دائمی (${seat.permanent_lock_reason || 'غیرقابل انتخاب'})`
+                                  ? `${toPersianDigits(seat.seat_code)} | قفل دائمی (${seat.permanent_lock_reason || 'غیرقابل انتخاب'})`
                                   : st === 'guest' && seat.guest_buyer_name
-                                    ? `${seat.seat_code} | صادرشده برای: ${seat.guest_buyer_name}`
-                                    : `${seat.seat_code} | ردیف ${seat.row_label}`;
+                                    ? `${toPersianDigits(seat.seat_code)} | صادرشده برای: ${seat.guest_buyer_name}`
+                                    : `${toPersianDigits(seat.seat_code)} | ردیف ${toPersianDigits(seat.row_label)}`;
 
                                 const size = Math.max(26, Number(seat.seat_size || 28));
                                 return (
@@ -893,7 +924,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                                           : 'opacity-65 cursor-not-allowed'
                                     }`}
                                   >
-                                    {isPermLocked ? <Lock className="w-3 h-3 text-zinc-300" /> : seat.seat_number}
+                                    {isPermLocked ? <Lock className="w-3 h-3 text-zinc-300" /> : toPersianDigits(seat.seat_number)}
                                   </button>
                                 );
                               })}
@@ -909,7 +940,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                               {seatsByRow.map(([rowLabel, rowSeats]) => (
                                 <div key={rowLabel} className="flex items-center justify-center gap-2">
                                   <span className="w-16 text-left text-[11px] font-bold text-[#5A6478] dark:text-[#8F99AD]">
-                                    ردیف {rowLabel}
+                                    ردیف {toPersianDigits(rowLabel)}
                                   </span>
                                   <div className="flex items-center gap-1.5">
                                     {rowSeats.map((seat) => {
@@ -942,7 +973,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                                                 : 'opacity-65 cursor-not-allowed'
                                           }`}
                                         >
-                                          {isPermLocked ? <Lock className="w-3 h-3 text-zinc-300" /> : seat.seat_number}
+                                          {isPermLocked ? <Lock className="w-3 h-3 text-zinc-300" /> : toPersianDigits(seat.seat_number)}
                                         </button>
                                       );
                                     })}
@@ -1016,20 +1047,9 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     <label className="block font-semibold text-[#5A6478] dark:text-[#8F99AD]">نام *</label>
                     <input
                       required
-                      value={firstName}
-                      onChange={(e) => setFirstName(e.target.value)}
-                      placeholder="نام خریدار"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#090B10] text-[#0E1320] dark:text-white"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block font-semibold text-[#5A6478] dark:text-[#8F99AD]">نام خانوادگی *</label>
-                    <input
-                      required
-                      value={lastName}
-                      onChange={(e) => setLastName(e.target.value)}
-                      placeholder="نام خانوادگی خریدار"
+                      value={buyerName}
+                      onChange={(e) => setBuyerName(e.target.value)}
+                      placeholder="نام کامل خریدار"
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#090B10] text-[#0E1320] dark:text-white"
                     />
                   </div>
@@ -1178,7 +1198,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     <option value="">همه سانس‌ها</option>
                     {ticketSessions.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)} ({s.title})
+                        {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)}
+                        {Array.isArray(s.tags) && s.tags.length > 0 ? ` · ${s.tags.map((t) => t.label).join('، ')}` : ''}
                       </option>
                     ))}
                   </select>
@@ -1388,7 +1409,8 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                     <option value="">همه سانس‌ها</option>
                     {reportSessions.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {toPersianDigits(s.jalali_date)} · {toPersianDigits(s.start_time)} ({s.title})
+                        {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)}
+                        {Array.isArray(s.tags) && s.tags.length > 0 ? ` · ${s.tags.map((t) => t.label).join('، ')}` : ''}
                       </option>
                     ))}
                   </select>
@@ -1557,7 +1579,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                             <td className="py-3.5 px-4">
                               <div className="font-bold text-[#0E1320] dark:text-white">{sr.event_title}</div>
                               <div className="text-[11px] text-[#5A6478] dark:text-[#8F99AD] tabular-nums">
-                                {sr.session_title} · {toPersianDigits(sr.jalali_date)} ساعت {toPersianDigits(sr.start_time)}
+                                {toPersianDigits(sr.jalali_date)} · ساعت {toPersianDigits(sr.start_time)}
                               </div>
                             </td>
                             <td className="py-3.5 px-4 font-data tabular-nums">{toPersianDigits(sr.site_fee_percent)}٪</td>
@@ -1652,18 +1674,18 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 </strong>
               </div>
               <div className="flex justify-between gap-2">
-                <span className="text-[#5A6478]">خریدار:</span>
-                <strong className="text-[#0E1320] dark:text-white">{firstName.trim()} {lastName.trim()}</strong>
+                <span className="text-[#5A6478]">نام:</span>
+                <strong className="text-[#0E1320] dark:text-white">{buyerName.trim()}</strong>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-[#5A6478]">شماره تماس:</span>
-                <strong className="font-data" dir="ltr">{normalizeIranMobileClient(mobile)}</strong>
+                <strong className="font-data" dir="ltr">{toPersianDigits(normalizeIranMobileClient(mobile))}</strong>
               </div>
               <div className="flex justify-between gap-2 pt-2 border-t border-slate-200 dark:border-white/10">
                 <span className="text-[#5A6478]">صندلی / تعداد:</span>
                 <strong className="text-[#3B6BFF] tabular-nums">
                   {hasSeatMap
-                    ? selectedSeatsList.map((s) => `${s.row_label}-${s.seat_number}`).join('، ')
+                    ? selectedSeatsList.map((s) => `${toPersianDigits(s.row_label)}-${toPersianDigits(s.seat_number)}`).join('، ')
                     : `${formatNumberFa(capacityQty)} بلیت پذیرش آزاد`}
                 </strong>
               </div>

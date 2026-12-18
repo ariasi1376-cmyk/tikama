@@ -22,33 +22,36 @@ function tikama_all_rep_permissions(): array
     ];
 }
 
-function tikama_serialize_hero_banner(array $row): array
-{
-    $desktop = (string)($row['desktop_image_url'] ?: ($row['desktop_image'] ?? ''));
-    $mobile = (string)($row['mobile_image_url'] ?: ($row['mobile_image'] ?? '') ?: $desktop);
-    $target = (string)($row['target_url'] ?: ($row['link_url'] ?? ''));
-    $btn = (string)($row['button_text'] ?: ($row['cta_text'] ?? 'مشاهده جزئیات'));
-    $dur = (int)($row['display_duration_ms'] ?: ($row['duration_ms'] ?? 5000));
-    return [
-        'id' => (int)$row['id'],
-        'title' => (string)($row['title'] ?? ''),
-        'subtitle' => (string)($row['subtitle'] ?? ''),
-        'button_text' => $btn,
-        'cta_label' => $btn,
-        'target_url' => $target,
-        'link_url' => $target,
-        'desktop_image_url' => $desktop,
-        'desktop_image' => $desktop,
-        'mobile_image_url' => $mobile,
-        'mobile_image' => $mobile,
-        'display_duration_ms' => max(1500, $dur),
-        'starts_at' => $row['starts_at'] ?? null,
-        'ends_at' => $row['ends_at'] ?? null,
-        'sort_order' => (int)($row['sort_order'] ?? 0),
-        'is_active' => (int)($row['is_active'] ?? 1),
-        'created_at' => $row['created_at'] ?? null,
-        'updated_at' => $row['updated_at'] ?? null,
-    ];
+if (!function_exists('tikama_serialize_hero_banner')) {
+    function tikama_serialize_hero_banner(array $row): array
+    {
+        $desktop = (string)($row['desktop_image_url'] ?: ($row['desktop_image'] ?? ''));
+        $mobile = (string)($row['mobile_image_url'] ?: ($row['mobile_image'] ?? '') ?: $desktop);
+        $target = (string)($row['target_url'] ?: ($row['link_url'] ?? ''));
+        $btn = (string)($row['button_text'] ?: ($row['cta_text'] ?? 'مشاهده'));
+        $dur = (int)($row['display_duration_ms'] ?: ($row['duration_ms'] ?? 5000));
+        return [
+            'id' => (int)$row['id'],
+            'event_id' => !empty($row['event_id']) ? (int)$row['event_id'] : null,
+            'title' => (string)($row['title'] ?? ''),
+            'subtitle' => (string)($row['subtitle'] ?? ''),
+            'button_text' => $btn,
+            'cta_label' => $btn,
+            'target_url' => $target,
+            'link_url' => $target,
+            'desktop_image_url' => $desktop,
+            'desktop_image' => $desktop,
+            'mobile_image_url' => $mobile,
+            'mobile_image' => $mobile,
+            'display_duration_ms' => max(1500, $dur),
+            'starts_at' => $row['starts_at'] ?? null,
+            'ends_at' => $row['ends_at'] ?? null,
+            'sort_order' => (int)($row['sort_order'] ?? 0),
+            'is_active' => (int)($row['is_active'] ?? 1),
+            'created_at' => $row['created_at'] ?? null,
+            'updated_at' => $row['updated_at'] ?? null,
+        ];
+    }
 }
 
 function tikama_mask_secret(string $secret): string
@@ -967,8 +970,19 @@ function tikama_handle_admin_operations_routes(
 
     if ($method === 'GET' && $path === '/api/admin/banners') {
         tikama_require_super_admin($authUser);
-        $rows = $pdo->query('SELECT * FROM hero_banners ORDER BY sort_order ASC, id DESC')->fetchAll(PDO::FETCH_ASSOC);
-        tikama_json_response(200, ['banners' => array_map('tikama_serialize_hero_banner', $rows)]);
+        $rows = $pdo->query(
+            'SELECT hb.*, e.title AS event_title, e.slug AS event_slug
+             FROM hero_banners hb
+             LEFT JOIN events e ON e.id = hb.event_id
+             ORDER BY hb.sort_order ASC, hb.id DESC'
+        )->fetchAll(PDO::FETCH_ASSOC);
+        $mapped = array_map(static function (array $row): array {
+            $ser = tikama_serialize_hero_banner($row);
+            $ser['event_title'] = (string)($row['event_title'] ?? '');
+            $ser['event_slug'] = (string)($row['event_slug'] ?? '');
+            return $ser;
+        }, $rows);
+        tikama_json_response(200, ['banners' => $mapped]);
     }
 
     if ($method === 'POST' && $path === '/api/admin/banners') {
@@ -977,7 +991,8 @@ function tikama_handle_admin_operations_routes(
         $desktopImg = trim((string)($b['desktop_image_url'] ?? $b['desktop_image'] ?? ''));
         $mobileImg = trim((string)($b['mobile_image_url'] ?? $b['mobile_image'] ?? ''));
         $linkUrl = trim((string)($b['target_url'] ?? $b['link_url'] ?? ''));
-        $ctaText = trim((string)($b['button_text'] ?? $b['cta_label'] ?? 'مشاهده جزئیات'));
+        $ctaText = trim((string)($b['button_text'] ?? $b['cta_label'] ?? 'مشاهده'));
+        $linkedEventId = !empty($b['event_id']) ? (int)$b['event_id'] : null;
 
         if ($desktopImg === '' && $mobileImg === '') {
             tikama_json_response(400, ['error' => 'حداقل یک تصویر برای بنر (دسکتاپ یا موبایل) الزامی است.']);
@@ -990,9 +1005,10 @@ function tikama_handle_admin_operations_routes(
         $isActive = (array_key_exists('is_active', $b) && ($b['is_active'] === false || $b['is_active'] === 0 || $b['is_active'] === '0')) ? 0 : 1;
 
         $pdo->prepare(
-            'INSERT INTO hero_banners (title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url, display_duration_ms, starts_at, ends_at, sort_order, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            'INSERT INTO hero_banners (event_id, title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url, display_duration_ms, starts_at, ends_at, sort_order, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
+            $linkedEventId,
             trim((string)($b['title'] ?? '')),
             trim((string)($b['subtitle'] ?? '')),
             $ctaText,

@@ -1,6 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Building2, CheckCircle2, Download, Eye, Image as ImageIcon, Plus, Save, Search, Ticket, Trash2, Upload, X } from 'lucide-react';
-import { apiRequest, downloadAuthPdf, formatNumberFa, getAuthToken } from '../../lib/api';
+import {
+  apiRequest,
+  downloadAuthPdf,
+  formatNumberFa,
+  getAuthToken,
+  normalizeCustomSlugClient,
+  normalizeMediaUrl,
+  toPersianDigits,
+  validateCustomSlugClient,
+} from '../../lib/api';
 import type { Category, EventItem, HallMapRecord, IssuedTicket, RichTextStyle, TicketTemplate } from '../../types/tikama';
 import { OfficialTicketCard } from '../OfficialTicketCard';
 import { AdminVenueFormFields, EMPTY_VENUE_FORM, type VenueFormValue } from './AdminVenueFormFields';
@@ -11,6 +20,7 @@ interface AdminEventEditModalProps {
   categories: Category[];
   onClose: () => void;
   onSaved: () => void;
+  onCategoryCreated?: (cat: Category) => void;
 }
 
 const DEFAULT_SUMMARY_STYLE: RichTextStyle = {
@@ -61,6 +71,7 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
   categories,
   onClose,
   onSaved,
+  onCategoryCreated,
 }) => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -68,6 +79,41 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [issuedCount, setIssuedCount] = useState(0);
+  const [extraCategories, setExtraCategories] = useState<Category[]>([]);
+  const [showInlineCat, setShowInlineCat] = useState(false);
+  const [inlineCatName, setInlineCatName] = useState('');
+  const [savingInlineCat, setSavingInlineCat] = useState(false);
+
+  const mergedCategories = useMemo(() => {
+    const map = new Map<number, Category>();
+    for (const c of categories) map.set(c.id, c);
+    for (const c of extraCategories) map.set(c.id, c);
+    return Array.from(map.values());
+  }, [categories, extraCategories]);
+
+  const handleQuickCreateCategory = async () => {
+    const name = inlineCatName.trim();
+    if (!name) return;
+    setError('');
+    setSavingInlineCat(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; category?: Category }>('/api/admin/categories', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      if (res.category) {
+        setExtraCategories((prev) => [...prev, res.category!]);
+        setForm((prev) => ({ ...prev, category_id: res.category!.id }));
+        onCategoryCreated?.(res.category);
+      }
+      setInlineCatName('');
+      setShowInlineCat(false);
+    } catch (err: any) {
+      setError(err?.message || 'خطا در ایجاد دسته‌بندی جدید');
+    } finally {
+      setSavingInlineCat(false);
+    }
+  };
 
   const [hallMaps, setHallMaps] = useState<HallMapRecord[]>([]);
   const [venueSource, setVenueSource] = useState<'saved' | 'manual'>('saved');
@@ -78,6 +124,7 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
 
   const [form, setForm] = useState({
     title: '',
+    slug: '',
     category_id: categories[0]?.id || 1,
     duration_minutes: 90,
     age_limit: 'همه سنین',
@@ -94,6 +141,13 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
     summary_html: '',
     description_html: '',
     pre_show_notice_html: '',
+  });
+  const [originalSlug, setOriginalSlug] = useState('');
+  const [showInSlider, setShowInSlider] = useState(false);
+  const [slugCheck, setSlugCheck] = useState<{ checking: boolean; available: boolean | null; message: string }>({
+    checking: false,
+    available: null,
+    message: '',
   });
   const [gallery, setGallery] = useState<string[]>([]);
   const [newGalleryUrl, setNewGalleryUrl] = useState('');
@@ -139,8 +193,11 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
           geo_lat: ev.geo_lat ?? null,
           geo_lng: ev.geo_lng ?? null,
         });
+        setOriginalSlug(ev.slug || '');
+        setShowInSlider(Boolean(ev.show_in_slider));
         setForm({
           title: ev.title || '',
+          slug: ev.slug || '',
           category_id: ev.category_id || categories[0]?.id || 1,
           duration_minutes: Number(ev.duration_minutes || 90),
           age_limit: ev.age_limit || 'همه سنین',
@@ -171,6 +228,50 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
       .catch((err: any) => setError(err.message || 'خطا در دریافت اطلاعات رویداد'))
       .finally(() => setLoading(false));
   }, [eventId, categories]);
+
+  useEffect(() => {
+    if (loading) return;
+    const cleaned = form.slug.trim();
+    if (!cleaned) {
+      setSlugCheck({ checking: false, available: null, message: '' });
+      return;
+    }
+    const clientErr = validateCustomSlugClient(cleaned);
+    if (clientErr) {
+      setSlugCheck({ checking: false, available: false, message: clientErr });
+      return;
+    }
+    if (cleaned === originalSlug) {
+      setSlugCheck({ checking: false, available: true, message: 'نشانی فعلی رویداد' });
+      return;
+    }
+    let active = true;
+    setSlugCheck({ checking: true, available: null, message: 'در حال بررسی در دسترس بودن نشانی...' });
+    const t = window.setTimeout(() => {
+      apiRequest<{ available: boolean; reason?: string }>(
+        `/api/admin/events/check-slug?slug=${encodeURIComponent(cleaned)}&excludeEventId=${eventId}`
+      )
+        .then((res) => {
+          if (!active) return;
+          if (res.available) {
+            setSlugCheck({ checking: false, available: true, message: 'این نشانی آزاد و قابل ثبت است.' });
+          } else {
+            setSlugCheck({
+              checking: false,
+              available: false,
+              message: res.reason || 'این نشانی قبلاً استفاده شده یا رزروشده است.',
+            });
+          }
+        })
+        .catch((err: any) => {
+          if (active) setSlugCheck({ checking: false, available: null, message: err?.message || '' });
+        });
+    }, 300);
+    return () => {
+      active = false;
+      window.clearTimeout(t);
+    };
+  }, [form.slug, originalSlug, eventId, loading]);
 
   const filteredSavedVenues = useMemo(() => {
     const q = venueSearch.trim().toLowerCase();
@@ -217,12 +318,25 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
       setError('عنوان، سالن و شهر رویداد الزامی هستند.');
       return;
     }
+    if (form.slug.trim()) {
+      const slugErr = validateCustomSlugClient(form.slug.trim());
+      if (slugErr) {
+        setError(slugErr);
+        return;
+      }
+      if (slugCheck.available === false) {
+        setError(slugCheck.message || 'نشانی اختصاصی انتخاب‌شده در دسترس نیست.');
+        return;
+      }
+    }
     setSaving(true);
     try {
       await apiRequest(`/api/admin/events/${eventId}`, {
         method: 'PUT',
         body: JSON.stringify({
           ...form,
+          slug: form.slug.trim() || undefined,
+          show_in_slider: showInSlider && Boolean(form.poster_image.trim() || form.cover_image.trim()),
           venue_source: venueSource,
           venue_hall_map_id: venueSource === 'saved' ? venueHallMapId : null,
           venue_name: venueInfo.venue_name.trim(),
@@ -278,7 +392,7 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
               ویرایش کامل رویداد منتشرشده
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              ویرایش اطلاعات نمایشی، پوستر، گالری و متن‌ها هیچ تغییری در سوابق مالی و بلیت‌های صادرشده ({issuedCount} بلیت) ایجاد نمی‌کند.
+              ویرایش اطلاعات نمایشی، پوستر، گالری و متن‌ها هیچ تغییری در سوابق مالی و بلیت‌های صادرشده ({formatNumberFa(issuedCount)} بلیت) ایجاد نمی‌کند.
             </p>
           </div>
           <button
@@ -348,18 +462,53 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">دسته‌بندی *</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="font-bold text-slate-700 dark:text-slate-300">دسته‌بندی (ژانر) *</label>
+                    <button
+                      type="button"
+                      onClick={() => setShowInlineCat((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#3B6BFF] hover:underline cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      {showInlineCat ? 'بستن' : 'دسته جدید'}
+                    </button>
+                  </div>
                   <select
                     value={form.category_id}
                     onChange={(e) => setForm({ ...form, category_id: Number(e.target.value) })}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14] text-sm"
                   >
-                    {categories.map((c) => (
+                    {mergedCategories.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.name}
                       </option>
                     ))}
                   </select>
+                  {showInlineCat && (
+                    <div className="mt-2 flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={inlineCatName}
+                        onChange={(e) => setInlineCatName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleQuickCreateCategory();
+                          }
+                        }}
+                        placeholder="نام دسته جدید..."
+                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#121524] text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingInlineCat || !inlineCatName.trim()}
+                        onClick={handleQuickCreateCategory}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {savingInlineCat ? '...' : 'ثبت'}
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -400,6 +549,50 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
                     onChange={(e) => setForm({ ...form, contact_info: e.target.value })}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14] text-sm"
                   />
+                </div>
+
+                <div className="md:col-span-3">
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    آدرس اختصاصی رویداد
+                  </label>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div
+                      dir="ltr"
+                      className="flex-1 flex items-center rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14] overflow-hidden focus-within:border-[#3B6BFF]"
+                    >
+                      <span className="px-3 py-2.5 bg-slate-100 dark:bg-white/5 border-r border-slate-200 dark:border-white/15 text-xs font-data font-bold text-slate-500 select-none shrink-0">
+                        /shows/
+                      </span>
+                      <input
+                        dir="ltr"
+                        value={form.slug}
+                        onChange={(e) => setForm({ ...form, slug: normalizeCustomSlugClient(e.target.value) })}
+                        placeholder="custom-event-slug"
+                        className="flex-1 px-3 py-2 bg-transparent text-sm font-data text-slate-900 dark:text-white focus:outline-none min-w-0"
+                      />
+                    </div>
+                    <span className="text-[11px] text-slate-500 shrink-0">
+                      خالی = ساخت خودکار از عنوان رویداد
+                    </span>
+                  </div>
+                  {slugCheck.message && (
+                    <div
+                      className={`mt-1 text-[11px] font-bold ${
+                        slugCheck.checking
+                          ? 'text-slate-500'
+                          : slugCheck.available
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {slugCheck.message}
+                    </div>
+                  )}
+                  {form.slug.trim() && originalSlug && form.slug.trim() !== originalSlug && (
+                    <div className="mt-1.5 p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                      با تغییر نشانی، آدرس قبلی (<span dir="ltr" className="font-data">/shows/{originalSlug}</span>) با ریدایرکت دائمی HTTP ۳۰۱ به آدرس جدید هدایت می‌شود.
+                    </div>
+                  )}
                 </div>
 
                 <div className="md:col-span-3">
@@ -530,7 +723,9 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
                       </label>
                     </div>
                     {form.poster_image && (
-                      <img src={form.poster_image} alt="پوستر" className="h-24 w-24 object-cover rounded-xl border border-slate-200" />
+                      <div className="inline-flex rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#121524] p-1.5">
+                        <img src={form.poster_image} alt="پوستر" className="max-h-40 w-auto max-w-full object-contain rounded-lg" />
+                      </div>
                     )}
                   </div>
 
@@ -556,10 +751,28 @@ export const AdminEventEditModal: React.FC<AdminEventEditModalProps> = ({
                       </label>
                     </div>
                     {form.cover_image && (
-                      <img src={form.cover_image} alt="کاور" className="h-24 w-40 object-cover rounded-xl border border-slate-200" />
+                      <div className="rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#121524] p-1.5">
+                        <img src={normalizeMediaUrl(form.cover_image)} alt="کاور" className="max-h-36 w-full object-contain rounded-lg" />
+                      </div>
                     )}
                   </div>
                 </div>
+
+                {(form.poster_image.trim() || form.cover_image.trim()) && (
+                  <div className="p-3.5 rounded-xl bg-[#3B6BFF]/5 border border-[#3B6BFF]/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 font-extrabold text-slate-900 dark:text-white cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={showInSlider}
+                        onChange={(e) => setShowInSlider(e.target.checked)}
+                      />
+                      <span>نمایش در اسلایدر صفحه اصلی</span>
+                    </label>
+                    <span className="text-[11px] text-slate-500">
+                      با فعال‌سازی، بنر متصل به این رویداد به‌صورت خودکار در اسلایدر صفحه اصلی نمایش داده می‌شود.
+                    </span>
+                  </div>
+                )}
 
                 {/* Gallery */}
                 <div className="space-y-2">

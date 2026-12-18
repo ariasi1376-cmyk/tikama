@@ -268,7 +268,7 @@ function tikama_handle_auth_customer_routes(
             $role = (string)$existing['role'];
             $pdo->prepare('UPDATE users SET last_login_at = NOW() WHERE id = ?')->execute([$uid]);
         } else {
-            $names = tikama_split_name((string)($body['full_name'] ?? ''), (string)($body['first_name'] ?? ''), (string)($body['last_name'] ?? ''));
+            $names = tikama_split_name((string)($body['full_name'] ?? $body['name'] ?? ''), (string)($body['first_name'] ?? ''), (string)($body['last_name'] ?? ''));
             $fullName = $names['full_name'] !== '' ? $names['full_name'] : 'کاربر تیکاما';
             $randHash = tikama_hash_password(bin2hex(random_bytes(16)));
             $pdo->prepare('INSERT INTO users (full_name, first_name, last_name, mobile, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?, \'customer\', 1)')
@@ -343,10 +343,10 @@ function tikama_handle_auth_customer_routes(
     if ($method === 'PUT' && $path === '/api/customer/profile') {
         $u = tikama_require_auth($authUser);
         $body = tikama_json_body();
-        $names = tikama_split_name((string)($body['full_name'] ?? ''), (string)($body['first_name'] ?? ''), (string)($body['last_name'] ?? ''));
+        $names = tikama_split_name((string)($body['full_name'] ?? $body['name'] ?? ''), (string)($body['first_name'] ?? ''), (string)($body['last_name'] ?? ''));
         $email = trim((string)($body['email'] ?? ''));
         if ($names['full_name'] === '') {
-            tikama_json_response(400, ['error' => 'نام و نام خانوادگی الزامی است.']);
+            tikama_json_response(400, ['error' => 'نام الزامی است.']);
         }
         $pdo->prepare('UPDATE users SET full_name = ?, first_name = ?, last_name = ?, email = ? WHERE id = ?')
             ->execute([$names['full_name'], $names['first_name'], $names['last_name'], $email !== '' ? $email : null, (int)$u['id']]);
@@ -392,7 +392,8 @@ function tikama_handle_auth_customer_routes(
         $sessStmt = $pdo->prepare('SELECT * FROM event_sessions WHERE event_id = ? AND status != \'cancelled\' ORDER BY session_date ASC, start_time ASC');
         foreach ($events as &$ev) {
             $sessStmt->execute([(int)$ev['id']]);
-            $sessions = $sessStmt->fetchAll(PDO::FETCH_ASSOC);
+            $sessions = tikama_compute_session_fill_stats($pdo, $ev, $sessStmt->fetchAll(PDO::FETCH_ASSOC));
+            $sessions = tikama_attach_session_tags($pdo, $sessions);
             foreach ($sessions as &$s) {
                 $av = tikama_evaluate_session_availability($ev, $s, 'rep');
                 $s['remaining_seats'] = $av['remaining'];
@@ -412,8 +413,10 @@ function tikama_handle_auth_customer_routes(
             tikama_json_response(403, ['error' => 'دسترسی غیرمجاز است.']);
         }
         $repId = (int)($u['rep_id'] ?? 0);
-        $eventId = !empty($_GET['event_id']) ? (int)$_GET['event_id'] : 0;
-        $sessionId = !empty($_GET['session_id']) ? (int)$_GET['session_id'] : 0;
+        $rawEventId = $_GET['eventId'] ?? $_GET['event_id'] ?? 0;
+        $rawSessionId = $_GET['sessionId'] ?? $_GET['session_id'] ?? 0;
+        $eventId = !empty($rawEventId) ? (int)$rawEventId : 0;
+        $sessionId = !empty($rawSessionId) ? (int)$rawSessionId : 0;
         $search = trim((string)($_GET['search'] ?? ''));
 
         $where = ['t.deleted_at IS NULL', 't.is_guest = 1'];
@@ -463,11 +466,19 @@ function tikama_handle_auth_customer_routes(
             }
         }
         $body = tikama_json_body();
-        $sessionId = (int)($body['session_id'] ?? 0);
-        $seatIds = array_values(array_filter(array_map('intval', (array)($body['seat_ids'] ?? []))));
-        $quantity = max(1, (int)($body['quantity'] ?? count($seatIds) ?: 1));
-        $buyerName = trim((string)($body['buyer_name'] ?? $body['guest_name'] ?? 'مهمان'));
-        $buyerMobile = tikama_normalize_mobile((string)($body['buyer_mobile'] ?? $body['guest_mobile'] ?? ''));
+        $sessionId = (int)($body['sessionId'] ?? $body['session_id'] ?? 0);
+        $rawSeatIds = $body['seatIds'] ?? $body['seat_ids'] ?? [];
+        $seatIds = array_values(array_filter(array_map('intval', is_array($rawSeatIds) ? $rawSeatIds : [])));
+        $quantity = max(1, (int)($body['quantity'] ?? (count($seatIds) ?: 1)));
+        $unifiedName = trim((string)($body['buyerName'] ?? $body['buyer_name'] ?? $body['guestName'] ?? $body['guest_name'] ?? ''));
+        $firstNamePart = trim((string)($body['buyerFirstName'] ?? $body['buyer_first_name'] ?? $body['firstName'] ?? ''));
+        $lastNamePart = trim((string)($body['buyerLastName'] ?? $body['buyer_last_name'] ?? $body['lastName'] ?? ''));
+        $combinedName = trim($unifiedName !== '' ? $unifiedName : trim($firstNamePart . ' ' . $lastNamePart));
+        $buyerName = $combinedName !== '' ? $combinedName : 'مهمان';
+        $buyerMobile = tikama_normalize_mobile((string)($body['buyerMobile'] ?? $body['buyer_mobile'] ?? $body['guestMobile'] ?? $body['guest_mobile'] ?? $body['mobile'] ?? ''));
+        if ($path === '/api/rep/tickets' && ($combinedName === '' || $buyerMobile === '')) {
+            tikama_json_response(400, ['error' => 'نام خریدار و شماره موبایل معتبر الزامی هستند.']);
+        }
 
         $pdo->beginTransaction();
         try {

@@ -18,6 +18,7 @@ import {
 } from './auth.ts';
 import { upsertContactAndLink } from './contactsService.ts';
 import {
+  attachTagsToSessions,
   buildSeatsFromHallMapLayout,
   buildVenueSnapshot,
   db,
@@ -29,17 +30,20 @@ import {
   generateUnique8DigitTicketNumber,
   generateUniqueSupportTicketCode,
   getEventPricingRules,
+  getSessionTags,
   getSystemSettingsMap,
   type HallMapSectionSpec,
   instantiateSessionSeatsFromSnapshot,
   normalizeCoordinate,
   normalizeSessionControls,
+  normalizeTagColor,
   PRIVATE_SUPPORT_UPLOADS_DIR,
   purgeConfirmedDemoData,
   resolveSafeNeshanUrl,
   sanitizeHttpUrl,
   syncFutureSessionPricesForEvent,
   syncPermanentSeatLocksForEvent,
+  syncSessionTags,
   toJalaliDate,
   writeAuditLog,
 } from './db.ts';
@@ -48,6 +52,15 @@ import { buildTicketsPdfBuffer, getEffectiveTicketTemplate, type PdfTicketPayloa
 import { buildCpanelInstallerZip, INSTALLER_ZIP_PATH } from './cpanelBuilder.ts';
 import { sanitizeRichHtml, sanitizeTextAppearanceStyle, stripHtmlToPlainText } from './htmlSanitizer.ts';
 import { dispatchRealSmsEvent } from './connect/service.ts';
+import {
+  attachSessionFillStats,
+  isEventSlugTaken,
+  normalizeCustomSlug,
+  recordEventSlugRedirect,
+  resolveUniqueEventSlug,
+  syncEventHeroBanner,
+  validateCustomSlug,
+} from './slugAndBanner.ts';
 
 // Helper: parse session date + HH:mm in Asia/Tehran (+03:30) to epoch ms
 export function parseTehranDateTimeMs(dateYmd: string, timeHHmm: string): number | null {
@@ -1271,12 +1284,23 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return;
     }
 
+    const rawDesiredSlug = typeof ev.slug === 'string' ? ev.slug.trim() : '';
+    let normalizedDesiredSlug = rawDesiredSlug ? normalizeCustomSlug(rawDesiredSlug) : '';
+    if (rawDesiredSlug) {
+      const slugErr = validateCustomSlug(normalizedDesiredSlug);
+      if (slugErr || !normalizedDesiredSlug) {
+        res.status(400).json({ error: slugErr || 'آدرس اختصاصی واردشده معتبر نیست.' });
+        return;
+      }
+      if (isEventSlugTaken(normalizedDesiredSlug)) {
+        res.status(409).json({ error: 'این آدرس اختصاصی قبلاً برای رویداد دیگری ثبت شده است.' });
+        return;
+      }
+    }
+
     try {
       const commitTx = db.transaction(() => {
-        const cleanSlug = (ev.slug || `event-${Date.now()}`)
-          .toLowerCase()
-          .replace(/[^a-z0-9-]/g, '-')
-          .replace(/-+/g, '-');
+        const cleanSlug = normalizedDesiredSlug || resolveUniqueEventSlug(String(ev.title || ''));
         const hasAnySeated = sessList.some((s) => s.sale_type === 'seated');
 
         // Event-level Hall Map selection (chosen ONCE per event, shared across ALL seated sessions)
@@ -1344,9 +1368,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
         const finalStatus = publishMode === 'publish' || req.body?.publish === true ? 'on_sale' : 'draft';
         const cover = String(ev.cover_image || ev.poster_image || '').trim();
         const summaryHtml = sanitizeRichHtml(String(ev.summary_html ?? ev.summary ?? ''));
-        const descriptionHtml = sanitizeRichHtml(String(ev.description_html ?? ev.description ?? ev.summary_html ?? ev.summary ?? ''));
+        const descriptionHtml = sanitizeRichHtml(String(ev.description_html ?? ev.description ?? ''));
         const summaryPlain = stripHtmlToPlainText(summaryHtml) || String(ev.summary || '').trim();
-        const descriptionPlain = stripHtmlToPlainText(descriptionHtml) || String(ev.description || summaryPlain).trim();
+        const descriptionPlain = stripHtmlToPlainText(descriptionHtml) || String(ev.description || '').trim();
         const summaryStyleJson = JSON.stringify(sanitizeTextAppearanceStyle(ev.summary_style || {}));
         const descriptionStyleJson = JSON.stringify(sanitizeTextAppearanceStyle(ev.description_style || {}));
         const preShowNoticeHtml = sanitizeRichHtml(String(ev.pre_show_notice_html ?? ''));
@@ -1439,7 +1463,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
             jalaliLabel,
             Number(ev.duration_minutes || 120),
             String(ev.age_limit || 'همه سنین'),
-            String(ev.rules || '۳۰ دقیقه قبل از شروع در سالن حضور داشته باشید.'),
+            String(ev.rules ?? '').trim(),
             String(ev.contact_info || venueSnapshot.venue_phone || '021-88901234'),
             totalCap,
             eventPricingRules.base_price_toman,
@@ -1588,7 +1612,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
           const sInfo = insSession.run(
             eventId,
-            String(s.title || `سانس ${s.jalali_date} ساعت ${s.start_time}`),
+            String(s.title || `سانس ${s.jalali_date} ساعت ${s.start_time}`).trim(),
             String(s.session_date),
             String(s.jalali_date),
             String(s.start_time),
@@ -1603,7 +1627,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
             s.sale_ends_at || null,
             String(s.badge_text || ''),
             String(s.badge_color || 'violet'),
-            s.badge_text && s.badge_active !== false ? 1 : 0,
+            0,
             s.allow_late_rep_sale ? 1 : 0,
             ctrl.access_status,
             ctrl.rep_access_enabled,
@@ -1613,6 +1637,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
           );
           const sessionId = Number(sInfo.lastInsertRowid);
           createdSessionIds.push(sessionId);
+          if (Array.isArray(s.tags)) {
+            syncSessionTags(sessionId, s.tags);
+          }
 
           if (isSeated) {
             if (eventSeatsSpec) {
@@ -1632,14 +1659,18 @@ export function createExtensionsRouter(upload: multer.Multer) {
           db.prepare('DELETE FROM event_drafts WHERE id = ?').run(Number(draftId));
         }
 
-        writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_wizard_committed', 'event', eventId, { publishMode, sessionCount: sessList.length, hallMapId: eventHallMapId }, req.ip);
-        return { eventId, sessionIds: createdSessionIds };
+        if (ev.show_in_slider) {
+          syncEventHeroBanner(eventId, true, String(ev.title || ''));
+        }
+
+        writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_wizard_committed', 'event', eventId, { publishMode, sessionCount: sessList.length, hallMapId: eventHallMapId, slug: cleanSlug }, req.ip);
+        return { eventId, slug: cleanSlug, sessionIds: createdSessionIds };
       });
 
       const result = commitTx.immediate();
-      res.json({ ok: true, eventId: result.eventId, sessionIds: result.sessionIds });
+      res.json({ ok: true, eventId: result.eventId, slug: result.slug, sessionIds: result.sessionIds });
     } catch (err: any) {
-      res.status(409).json({ error: err.message?.includes('UNIQUE') ? 'Slug رویداد تکراری است؛ لطفاً Slug یکتایی انتخاب کنید.' : err.message });
+      res.status(409).json({ error: err.message?.includes('UNIQUE') ? 'آدرس اختصاصی (Slug) رویداد تکراری است؛ لطفاً آدرس یکتایی انتخاب کنید.' : err.message });
     }
   });
 
@@ -1670,13 +1701,13 @@ export function createExtensionsRouter(upload: multer.Multer) {
       params.push(Number(event_id));
     }
     if (search) {
-      sql += ' AND (s.title LIKE ? OR e.title LIKE ?)';
+      sql += ' AND (s.title LIKE ? OR s.jalali_date LIKE ? OR s.start_time LIKE ? OR e.title LIKE ?)';
       const q = `%${String(search).trim()}%`;
-      params.push(q, q);
+      params.push(q, q, q, q);
     }
     sql += ' ORDER BY s.session_date DESC, s.start_time ASC LIMIT 200';
     const rows = db.prepare(sql).all(...params) as any[];
-    const enriched = rows.map((s) => ({ ...s, availability: evaluateSessionAvailability(s, req.authUser) }));
+    const enriched = attachTagsToSessions(rows.map((s) => ({ ...s, availability: evaluateSessionAvailability(s, req.authUser) })));
     res.json({ sessions: enriched });
   });
 
@@ -1768,6 +1799,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
         id
       );
 
+      if (Array.isArray(b.tags)) {
+        syncSessionTags(id, b.tags);
+      }
+
       // If schedule changed on a session with issued tickets, queue buyer notifications & log explicit schedule change audit
       let notifiedBuyers = 0;
       if (issuedTicketsCount > 0 && (dateChanged || timeChanged)) {
@@ -1830,7 +1865,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
     res.json({
       ok: true,
       ...outcome,
-      session: updatedSession ? { ...updatedSession, availability: evaluateSessionAvailability(updatedSession, req.authUser) } : null,
+      session: updatedSession
+        ? { ...updatedSession, tags: getSessionTags(id), availability: evaluateSessionAvailability(updatedSession, req.authUser) }
+        : null,
     });
   });
 
@@ -1936,6 +1973,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
           src.status === 'cancelled' || src.status === 'sold_out' ? 'on_sale' : src.status || 'on_sale'
         );
       const newSessionId = Number(info.lastInsertRowid);
+      const srcTags = getSessionTags(id);
+      if (srcTags.length > 0) {
+        syncSessionTags(newSessionId, srcTags);
+      }
       if (src.sale_type === 'seated') {
         const evRules = getEventPricingRules(Number(src.event_id), Number(src.price_toman || 0));
         const permSet = new Set(evRules.permanent_locked_seats || []);
@@ -1977,7 +2018,93 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return newSessionId;
     });
     const newId = copyTx();
-    res.json({ ok: true, id: newId });
+    const copiedSession = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(newId) as any;
+    res.json({
+      ok: true,
+      id: newId,
+      session: copiedSession ? { ...copiedSession, tags: getSessionTags(newId) } : null,
+    });
+  });
+
+  // Independent Unlimited Session Tags CRUD
+  router.get('/api/admin/sessions/:id/tags', requireSuperAdmin, (req, res) => {
+    const sessionId = Number(req.params.id);
+    const exists = db.prepare('SELECT id FROM event_sessions WHERE id = ?').get(sessionId);
+    if (!exists) {
+      res.status(404).json({ error: 'سانس یافت نشد.' });
+      return;
+    }
+    res.json({ tags: getSessionTags(sessionId) });
+  });
+
+  router.post('/api/admin/sessions/:id/tags', requireSuperAdmin, (req, res) => {
+    const sessionId = Number(req.params.id);
+    const exists = db.prepare('SELECT id FROM event_sessions WHERE id = ?').get(sessionId);
+    if (!exists) {
+      res.status(404).json({ error: 'سانس یافت نشد.' });
+      return;
+    }
+    const label = String(req.body?.label || '').trim().slice(0, 64);
+    if (!label) {
+      res.status(400).json({ error: 'عنوان تگ نمی‌تواند خالی باشد.' });
+      return;
+    }
+    const color = normalizeTagColor(req.body?.color);
+    const maxSortRow = db
+      .prepare('SELECT COALESCE(MAX(sort_order), -1) as m FROM session_tags WHERE session_id = ?')
+      .get(sessionId) as { m: number };
+    const sortOrder =
+      req.body?.sort_order !== undefined && req.body?.sort_order !== null
+        ? Number(req.body.sort_order)
+        : Number(maxSortRow?.m ?? -1) + 1;
+    const info = db
+      .prepare('INSERT INTO session_tags (session_id, label, color, sort_order) VALUES (?, ?, ?, ?)')
+      .run(sessionId, label, color, Number.isFinite(sortOrder) ? sortOrder : 0);
+    const tag = db.prepare('SELECT * FROM session_tags WHERE id = ?').get(Number(info.lastInsertRowid));
+    res.status(201).json({ ok: true, tag, tags: getSessionTags(sessionId) });
+  });
+
+  router.put('/api/admin/sessions/:id/tags/:tagId', requireSuperAdmin, (req, res) => {
+    const sessionId = Number(req.params.id);
+    const tagId = Number(req.params.tagId);
+    const existingTag = db
+      .prepare('SELECT * FROM session_tags WHERE id = ? AND session_id = ?')
+      .get(tagId, sessionId) as Record<string, any> | undefined;
+    if (!existingTag) {
+      res.status(404).json({ error: 'تگ مورد نظر یافت نشد.' });
+      return;
+    }
+    const nextLabel =
+      req.body?.label !== undefined ? String(req.body.label).trim().slice(0, 64) : String(existingTag.label);
+    if (!nextLabel) {
+      res.status(400).json({ error: 'عنوان تگ نمی‌تواند خالی باشد.' });
+      return;
+    }
+    const nextColor = req.body?.color !== undefined ? normalizeTagColor(req.body.color) : normalizeTagColor(existingTag.color);
+    const nextSort =
+      req.body?.sort_order !== undefined && Number.isFinite(Number(req.body.sort_order))
+        ? Number(req.body.sort_order)
+        : Number(existingTag.sort_order || 0);
+    db.prepare('UPDATE session_tags SET label = ?, color = ?, sort_order = ? WHERE id = ? AND session_id = ?').run(
+      nextLabel,
+      nextColor,
+      nextSort,
+      tagId,
+      sessionId
+    );
+    const tag = db.prepare('SELECT * FROM session_tags WHERE id = ?').get(tagId);
+    res.json({ ok: true, tag, tags: getSessionTags(sessionId) });
+  });
+
+  router.delete('/api/admin/sessions/:id/tags/:tagId', requireSuperAdmin, (req, res) => {
+    const sessionId = Number(req.params.id);
+    const tagId = Number(req.params.tagId);
+    const info = db.prepare('DELETE FROM session_tags WHERE id = ? AND session_id = ?').run(tagId, sessionId);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'تگ مورد نظر یافت نشد.' });
+      return;
+    }
+    res.json({ ok: true, tags: getSessionTags(sessionId) });
   });
 
   // =========================================================================
@@ -2202,7 +2329,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
           return {
             ...ev,
             neshan_resolved_url: resolveSafeNeshanUrl(ev),
-            sessions: visibleSess.map((s) => ({ ...s, availability: evaluateSessionAvailability(s, user) })),
+            sessions: attachTagsToSessions(
+              attachSessionFillStats(ev, visibleSess).map((s) => ({ ...s, availability: evaluateSessionAvailability(s, user) }))
+            ),
           };
         })
         .filter((ev) => !filterForRepIssue || ev.sessions.length > 0 || ev.sale_status === 'on_sale');
@@ -2224,23 +2353,23 @@ export function createExtensionsRouter(upload: multer.Multer) {
     }
 
     const b = req.body || {};
-    const sessionId = Number(b.sessionId || 0);
+    const sessionId = Number(b.sessionId ?? b.session_id ?? 0);
     if (!sessionId) {
       res.status(400).json({ error: 'انتخاب سانس الزامی است.' });
       return;
     }
 
-    const firstName = String(b.buyerFirstName ?? b.firstName ?? '').trim();
-    const lastName = String(b.buyerLastName ?? b.lastName ?? '').trim();
-    const fallbackGuestName = String(b.guestName || '').trim();
-    const rawMobile = String(b.buyerMobile ?? b.guestMobile ?? b.mobile ?? '').trim();
+    const unifiedName = String(b.buyerName ?? b.buyer_name ?? b.guestName ?? b.guest_name ?? '').trim();
+    const firstName = String(b.buyerFirstName ?? b.buyer_first_name ?? b.firstName ?? '').trim();
+    const lastName = String(b.buyerLastName ?? b.buyer_last_name ?? b.lastName ?? '').trim();
+    const rawMobile = String(b.buyerMobile ?? b.buyer_mobile ?? b.guestMobile ?? b.guest_mobile ?? b.mobile ?? '').trim();
 
-    let finalBuyerName = `${firstName} ${lastName}`.trim();
+    let finalBuyerName = (unifiedName || `${firstName} ${lastName}`.trim()).trim();
     let finalBuyerMobile = normalizeIranMobile(rawMobile);
 
     if (requireStrictFields) {
-      if (!firstName || !lastName) {
-        res.status(400).json({ error: 'نام و نام خانوادگی خریدار هر دو الزامی هستند.' });
+      if (!finalBuyerName) {
+        res.status(400).json({ error: 'نام خریدار الزامی است.' });
         return;
       }
       if (!finalBuyerMobile) {
@@ -2248,7 +2377,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
         return;
       }
     } else {
-      finalBuyerName = finalBuyerName || fallbackGuestName || 'مهمان ویژه';
+      finalBuyerName = finalBuyerName || 'مهمان ویژه';
       finalBuyerMobile = finalBuyerMobile || normalizeIranMobile(user.mobile || '') || '09000000000';
     }
 
@@ -2291,9 +2420,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
         `);
 
         if (isSeated) {
-          const ids: number[] = Array.isArray(b.seatIds)
-            ? Array.from(new Set(b.seatIds.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)))
-            : [];
+          const rawSeatIds = Array.isArray(b.seatIds) ? b.seatIds : Array.isArray(b.seat_ids) ? b.seat_ids : [];
+          const ids: number[] = Array.from(new Set(rawSeatIds.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)));
           if (ids.length === 0 || ids.length > 20) {
             throw Object.assign(new Error('حداقل ۱ و حداکثر ۲۰ صندلی انتخاب کنید.'), { statusCode: 400 });
           }
@@ -2464,8 +2592,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
         );
 
         upsertContactAndLink({
-          firstName: firstName || undefined,
-          lastName: lastName || undefined,
+          firstName: (firstName || finalBuyerName) || undefined,
+          lastName: lastName || '',
           fullName: finalBuyerName,
           mobile: finalBuyerMobile,
           source: requireStrictFields ? 'rep_sale' : 'guest_ticket',
@@ -2529,8 +2657,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return;
     }
 
-    const eventId = req.query.eventId ? Number(req.query.eventId) : null;
-    const sessionId = req.query.sessionId ? Number(req.query.sessionId) : null;
+    const rawEventId = req.query.eventId ?? req.query.event_id;
+    const rawSessionId = req.query.sessionId ?? req.query.session_id;
+    const eventId = rawEventId ? Number(rawEventId) : null;
+    const sessionId = rawSessionId ? Number(rawSessionId) : null;
     const search = String(req.query.search || '').trim();
 
     if (eventId && !ensureRepCanAccessEvent(user, eventId)) {
@@ -3266,16 +3396,25 @@ export function createExtensionsRouter(upload: multer.Multer) {
     row
       ? {
           ...row,
+          event_id: row.event_id ? Number(row.event_id) : null,
           desktop_image: row.desktop_image_url || '',
           mobile_image: row.mobile_image_url || '',
           link_url: row.target_url || '',
-          cta_label: row.button_text || 'مشاهده جزئیات',
+          cta_label: row.button_text || 'مشاهده',
         }
       : null;
 
   router.get('/api/banners/active', (_req, res) => {
     const nowIso = new Date().toISOString();
-    const all = db.prepare(`SELECT * FROM hero_banners WHERE is_active = 1 ORDER BY sort_order ASC, id DESC`).all() as any[];
+    const all = db
+      .prepare(
+        `SELECT hb.*, e.title as event_title, e.slug as event_slug
+         FROM hero_banners hb
+         LEFT JOIN events e ON e.id = hb.event_id
+         WHERE hb.is_active = 1
+         ORDER BY hb.sort_order ASC, hb.id DESC`
+      )
+      .all() as any[];
     const active = all
       .filter((b) => {
         if (b.starts_at) {
@@ -3293,7 +3432,14 @@ export function createExtensionsRouter(upload: multer.Multer) {
   });
 
   router.get('/api/admin/banners', requireSuperAdmin, (_req, res) => {
-    const rows = db.prepare('SELECT * FROM hero_banners ORDER BY sort_order ASC, id DESC').all();
+    const rows = db
+      .prepare(
+        `SELECT hb.*, e.title as event_title, e.slug as event_slug
+         FROM hero_banners hb
+         LEFT JOIN events e ON e.id = hb.event_id
+         ORDER BY hb.sort_order ASC, hb.id DESC`
+      )
+      .all();
     res.json({ banners: rows.map(serializeHeroBanner) });
   });
 
@@ -3302,7 +3448,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const desktopImg = String(b.desktop_image_url ?? b.desktop_image ?? '').trim();
     const mobileImg = String(b.mobile_image_url ?? b.mobile_image ?? '').trim();
     const linkUrl = String(b.target_url ?? b.link_url ?? '').trim();
-    const ctaText = String(b.button_text ?? b.cta_label ?? 'مشاهده جزئیات').trim();
+    const ctaText = String(b.button_text ?? b.cta_label ?? 'مشاهده').trim();
+    const linkedEventId = b.event_id ? Number(b.event_id) : null;
 
     if (!desktopImg && !mobileImg) {
       res.status(400).json({ error: 'حداقل یک تصویر برای بنر (دسکتاپ یا موبایل) الزامی است.' });
@@ -3312,11 +3459,12 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const info = db
       .prepare(
         `INSERT INTO hero_banners (
-          title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url,
+          event_id, title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url,
           display_duration_ms, starts_at, ends_at, sort_order, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        linkedEventId,
         String(b.title || '').trim(),
         String(b.subtitle || '').trim(),
         ctaText,
@@ -3833,6 +3981,35 @@ export function createExtensionsRouter(upload: multer.Multer) {
   // P. PUBLISHED EVENT EDITING, SAFE ARCHIVAL & TICKET-GUARDED DELETION
   // =========================================================================
 
+  router.get('/api/admin/events/check-slug', requireSuperAdmin, (req, res) => {
+    const raw = String(req.query.slug || '').trim();
+    const excludeId = req.query.excludeEventId ? Number(req.query.excludeEventId) : null;
+    const normalized = normalizeCustomSlug(raw);
+    if (!raw) {
+      res.json({ valid: true, available: true, normalized: '', url_preview: '/shows/' });
+      return;
+    }
+    const err = validateCustomSlug(normalized);
+    if (err || !normalized) {
+      res.json({
+        valid: false,
+        available: false,
+        normalized,
+        error: err || 'آدرس اختصاصی معتبر نیست.',
+        url_preview: `/shows/${normalized}`,
+      });
+      return;
+    }
+    const taken = isEventSlugTaken(normalized, excludeId);
+    res.json({
+      valid: true,
+      available: !taken,
+      normalized,
+      error: taken ? 'این آدرس قبلاً برای رویداد دیگری استفاده شده است.' : null,
+      url_preview: `/shows/${normalized}`,
+    });
+  });
+
   router.get('/api/admin/events/:id', requireSuperAdmin, (req, res) => {
     const id = Number(req.params.id);
     const event = db
@@ -3849,7 +4026,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
       res.status(404).json({ error: 'رویداد مورد نظر یافت نشد.' });
       return;
     }
-    const sessions = db
+    const linkedBanner = db.prepare('SELECT id, is_active, title, target_url FROM hero_banners WHERE event_id = ? ORDER BY id ASC LIMIT 1').get(id) as any;
+    const sessionsRaw = db
       .prepare(
         `SELECT s.*,
                 (SELECT COUNT(*) FROM tickets t WHERE t.session_id = s.id AND t.deleted_at IS NULL) as issued_tickets_count
@@ -3857,8 +4035,15 @@ export function createExtensionsRouter(upload: multer.Multer) {
          WHERE s.event_id = ?
          ORDER BY s.session_date ASC, s.start_time ASC`
       )
-      .all(id);
-    res.json({ event, sessions });
+      .all(id) as any[];
+    res.json({
+      event: {
+        ...event,
+        show_in_slider: Boolean(linkedBanner && Number(linkedBanner.is_active) === 1),
+        linked_banner: linkedBanner || null,
+      },
+      sessions: attachTagsToSessions(sessionsRaw),
+    });
   });
 
   router.put('/api/admin/events/:id', requireSuperAdmin, (req, res) => {
@@ -3869,6 +4054,24 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return;
     }
     const b = req.body || {};
+
+    let nextSlug = String(existing.slug || '');
+    if (b.slug !== undefined) {
+      const rawSlug = String(b.slug || '').trim();
+      if (rawSlug !== '') {
+        const normalizedSlug = normalizeCustomSlug(rawSlug);
+        const slugErr = validateCustomSlug(normalizedSlug);
+        if (slugErr || !normalizedSlug) {
+          res.status(400).json({ error: slugErr || 'آدرس اختصاصی رویداد معتبر نیست.' });
+          return;
+        }
+        if (normalizedSlug !== existing.slug && isEventSlugTaken(normalizedSlug, id)) {
+          res.status(409).json({ error: 'این آدرس اختصاصی قبلاً برای رویداد دیگری ثبت شده است.' });
+          return;
+        }
+        nextSlug = normalizedSlug;
+      }
+    }
 
     const summaryHtml =
       b.summary_html !== undefined
@@ -3925,6 +4128,44 @@ export function createExtensionsRouter(upload: multer.Multer) {
       db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE event_id = ? AND deleted_at IS NULL AND status IN ('valid', 'used')`).get(id) as { c: number }
     ).c;
 
+    // Resolve hall map change if explicitly updated
+    let nextHallMapId: number | null = existing.hall_map_id ? Number(existing.hall_map_id) : null;
+    let nextHasSeatMap: number = Number(existing.has_seat_map || 0);
+    let nextHallSnapshotJson = String(existing.hall_map_snapshot_json || '');
+    let nextHallMapRow: Record<string, any> | undefined;
+    const hallMapExplicitlyUpdated = b.hall_map_id !== undefined || b.has_seat_map !== undefined;
+
+    if (hallMapExplicitlyUpdated) {
+      if (b.has_seat_map === false || b.has_seat_map === 0) {
+        nextHasSeatMap = 0;
+        nextHallMapId = b.hall_map_id === null ? null : nextHallMapId;
+      } else {
+        const candidateMapId = b.hall_map_id !== undefined ? (b.hall_map_id ? Number(b.hall_map_id) : null) : nextHallMapId;
+        nextHallMapId = candidateMapId;
+        if (candidateMapId) {
+          nextHallMapRow = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(candidateMapId) as Record<string, any> | undefined;
+          if (nextHallMapRow) {
+            const seatsSpec = extractRealSeatsFromHallMap(nextHallMapRow);
+            nextHallSnapshotJson = JSON.stringify({
+              hall_map_id: nextHallMapRow.id,
+              hall_map_name: nextHallMapRow.name,
+              hall_map_version: nextHallMapRow.version,
+              stage_label: nextHallMapRow.stage_label,
+              canvas_width: nextHallMapRow.canvas_width,
+              canvas_height: nextHallMapRow.canvas_height,
+              sections: JSON.parse(nextHallMapRow.sections_json || '[]'),
+              rows: JSON.parse(nextHallMapRow.rows_json || '[]'),
+              aisles: JSON.parse(nextHallMapRow.aisles_json || '[]'),
+              seats: seatsSpec,
+            });
+            nextHasSeatMap = 1;
+          }
+        } else if (b.has_seat_map) {
+          nextHasSeatMap = 1;
+        }
+      }
+    }
+
     // Resolve updated venue snapshot (saved venue lookup if requested, or direct manual edits)
     let venueFallback: Record<string, any> = existing;
     if (b.venue_source === 'saved' && b.venue_hall_map_id) {
@@ -3954,7 +4195,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const nextSnapshot = buildVenueSnapshot(
       {
         venue_source: b.venue_source ?? existing.venue_source ?? 'saved',
-        hall_map_id: b.venue_hall_map_id ?? b.hall_map_id ?? existing.hall_map_id,
+        hall_map_id: b.venue_hall_map_id ?? b.hall_map_id ?? nextHallMapId,
         venue_name: b.venue_name !== undefined ? b.venue_name : venueFallback.venue_name,
         complex_name: b.complex_name !== undefined ? b.complex_name : venueFallback.complex_name,
         province: b.province !== undefined ? b.province : venueFallback.province,
@@ -3987,10 +4228,14 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return;
     }
 
+    const prevSlug = String(existing.slug || '');
+    const prevTitle = String(existing.title || '');
+
     // IMPORTANT: Preserves existing organizer/director/artists DB columns untouched & NEVER modifies past orders or master hall_maps!
     db.prepare(
       `UPDATE events SET
         title = ?,
+        slug = ?,
         category_id = ?,
         cover_image = ?,
         poster_image = ?,
@@ -4026,12 +4271,17 @@ export function createExtensionsRouter(upload: multer.Multer) {
         sale_status = ?,
         is_archived = ?,
         is_featured = ?,
+        is_recommended = ?,
         is_special_offer = ?,
+        has_seat_map = ?,
+        hall_map_id = ?,
+        hall_map_snapshot_json = ?,
         seo_title = ?,
         seo_description = ?
        WHERE id = ?`
     ).run(
       b.title ? String(b.title).trim() : existing.title,
+      nextSlug,
       b.category_id ? Number(b.category_id) : existing.category_id,
       coverImg || posterImg,
       posterImg || coverImg,
@@ -4067,11 +4317,50 @@ export function createExtensionsRouter(upload: multer.Multer) {
       nextStatus,
       b.is_archived !== undefined ? (b.is_archived ? 1 : 0) : existing.is_archived || 0,
       b.is_featured !== undefined ? (b.is_featured ? 1 : 0) : existing.is_featured,
+      b.is_recommended !== undefined ? (b.is_recommended ? 1 : 0) : existing.is_recommended || 0,
       b.is_special_offer !== undefined ? (b.is_special_offer ? 1 : 0) : existing.is_special_offer,
+      nextHasSeatMap,
+      nextHallMapId,
+      nextHallSnapshotJson,
       b.seo_title !== undefined ? String(b.seo_title).trim() : existing.seo_title,
       b.seo_description !== undefined ? String(b.seo_description).trim() : existing.seo_description,
       id
     );
+
+    if (prevSlug && nextSlug && prevSlug !== nextSlug) {
+      recordEventSlugRedirect(id, prevSlug, nextSlug);
+    }
+
+    // Safely hydrate/sync seated sessions with 0 sold/guest tickets if hall map or seated mode was explicitly updated
+    if (hallMapExplicitlyUpdated && nextHasSeatMap && nextHallMapRow) {
+      const evRules = getEventPricingRules(id, Number(existing.base_price_toman || 0));
+      const seatsSpec = extractRealSeatsFromHallMap(nextHallMapRow);
+      const sessRows = db.prepare('SELECT id, sale_type, price_toman FROM event_sessions WHERE event_id = ?').all(id) as any[];
+      for (const sr of sessRows) {
+        const hasTickets = (
+          db.prepare(`SELECT COUNT(*) as c FROM tickets WHERE session_id = ? AND deleted_at IS NULL`).get(sr.id) as { c: number }
+        ).c;
+        if (hasTickets === 0) {
+          db.prepare('DELETE FROM hall_seats WHERE session_id = ?').run(sr.id);
+          db.prepare('UPDATE event_sessions SET sale_type = ?, hall_map_id = ?, hall_map_snapshot_json = ?, capacity = ? WHERE id = ?').run(
+            'seated',
+            nextHallMapId,
+            nextHallSnapshotJson,
+            seatsSpec.length || 60,
+            sr.id
+          );
+          if (seatsSpec.length > 0) {
+            instantiateSessionSeatsFromSnapshot(sr.id, seatsSpec, undefined, [], {
+              ...evRules,
+              base_price_toman: Number(sr.price_toman || evRules.base_price_toman || 0),
+            });
+          }
+        }
+      }
+    }
+
+    const sliderChoice = typeof b.show_in_slider === 'boolean' ? b.show_in_slider : null;
+    syncEventHeroBanner(id, sliderChoice, prevTitle);
 
     writeAuditLog(
       req.authUser!.id,
@@ -4079,11 +4368,19 @@ export function createExtensionsRouter(upload: multer.Multer) {
       venueCoreChanged ? 'event_updated_with_venue' : 'event_updated',
       'event',
       id,
-      { title: b.title || existing.title, sale_status: nextStatus, is_archived: b.is_archived, venueChanged: venueCoreChanged },
+      { title: b.title || existing.title, slug: nextSlug, sale_status: nextStatus, is_archived: b.is_archived, venueChanged: venueCoreChanged },
       req.ip
     );
 
-    res.json({ ok: true, event: db.prepare('SELECT * FROM events WHERE id = ?').get(id) });
+    const updatedEv = db.prepare('SELECT * FROM events WHERE id = ?').get(id) as Record<string, any>;
+    const updatedBanner = db.prepare('SELECT id, is_active FROM hero_banners WHERE event_id = ? ORDER BY id ASC LIMIT 1').get(id) as any;
+    res.json({
+      ok: true,
+      event: {
+        ...updatedEv,
+        show_in_slider: Boolean(updatedBanner && Number(updatedBanner.is_active) === 1),
+      },
+    });
   });
 
   router.put('/api/admin/events/:id/archive', requireSuperAdmin, (req, res) => {

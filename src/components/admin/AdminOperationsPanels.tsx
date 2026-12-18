@@ -21,10 +21,11 @@ import {
   X,
   AlertCircle,
 } from 'lucide-react';
-import { apiRequest, downloadAuthPdf, formatJalaliFromIso, formatNumberFa, formatToman, getAuthToken, statusLabelFa } from '../../lib/api';
+import { apiRequest, downloadAuthPdf, formatJalaliFromIso, formatNumberFa, formatToman, getAuthToken, statusLabelFa, toPersianDigits } from '../../lib/api';
 import { formatJalaliString, getTodayJalali, jalaliToGregorianIsoDate, utcIsoToTehranParts } from '../../lib/jalali';
-import type { EventItem, EventSession, IssuedTicket, ReviewItem } from '../../types/tikama';
+import type { EventItem, EventSession, IssuedTicket, ReviewItem, SessionTag } from '../../types/tikama';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
+import { getSessionTagChipClass, SessionTagsEditor } from './SessionTagsEditor';
 
 // =========================================================================
 // 1. SESSIONS MANAGER
@@ -66,7 +67,6 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
 
   const [newSess, setNewSess] = useState({
     event_id: initialEventId ? String(initialEventId) : '',
-    title: 'سانس جدید',
     session_date: defaultGreg,
     jalali_date: defaultJal,
     start_time: '20:30',
@@ -82,9 +82,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
     allow_late_rep_sale: false,
     sale_starts_at: '' as string,
     sale_ends_at: '' as string,
-    badge_text: '',
-    badge_color: 'violet',
-    badge_active: false,
+    tags: [] as SessionTag[],
   });
 
   useEffect(() => {
@@ -146,7 +144,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
       await apiRequest(`/api/admin/events/${newSess.event_id}/sessions`, {
         method: 'POST',
         body: JSON.stringify({
-          title: newSess.title.trim(),
+          title: `سانس ${newSess.jalali_date} ساعت ${newSess.start_time}`,
           session_date: newSess.session_date,
           jalali_date: newSess.jalali_date,
           start_time: newSess.start_time,
@@ -162,12 +160,11 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
           allow_late_rep_sale: newSess.allow_late_rep_sale,
           sale_starts_at: newSess.sale_starts_at || null,
           sale_ends_at: newSess.sale_ends_at || null,
-          badge_text: newSess.badge_text,
-          badge_color: newSess.badge_color,
-          badge_active: Boolean(newSess.badge_active && newSess.badge_text.trim()),
+          tags: newSess.tags,
         }),
       });
       setCreating(false);
+      setNewSess((prev) => ({ ...prev, tags: [] }));
       setFeedback('سانس جدید با موفقیت ایجاد شد (همراه با اتصال کامل به نقشه سالن، قیمت‌گذاری و قفل‌های دائمی رویداد).');
       await load(eventFilter);
       onChanged?.();
@@ -192,7 +189,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          title: editing.title,
+          title: `سانس ${editing.jalali_date} ساعت ${editing.start_time}`,
           session_date: editing.session_date,
           jalali_date: editing.jalali_date,
           start_time: editing.start_time,
@@ -202,15 +199,13 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
           site_commission_percent: editing.site_commission_percent ?? 5,
           sale_starts_at: editing.sale_starts_at || null,
           sale_ends_at: editing.sale_ends_at || null,
-          badge_text: editing.badge_text || '',
-          badge_color: editing.badge_color || 'violet',
-          badge_active: Boolean(editing.badge_active && editing.badge_text),
           allow_late_rep_sale: Boolean(editing.allow_late_rep_sale),
           access_status: editing.access_status || 'public',
           rep_access_enabled: editing.rep_access_enabled !== 0,
           online_sale_status: editing.online_sale_status || 'active',
           timer_enabled: Boolean(editing.timer_enabled) || editing.online_sale_status === 'scheduled',
           status: editing.status,
+          tags: editing.tags || [],
           confirmScheduleChange,
         }),
       });
@@ -314,7 +309,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="جست‌وجو عنوان سانس یا رویداد..."
+            placeholder="جست‌وجو تاریخ، ساعت یا نام رویداد..."
             className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720] min-w-[200px]"
           />
           <button
@@ -366,7 +361,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-bold text-slate-500 mb-1">رویداد هدف *</label>
               <select
@@ -382,15 +377,6 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                   </option>
                 ))}
               </select>
-            </div>
-            <div>
-              <label className="block text-[11px] font-bold text-slate-500 mb-1">عنوان سانس *</label>
-              <input
-                required
-                value={newSess.title}
-                onChange={(e) => setNewSess({ ...newSess, title: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117]"
-              />
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-500 mb-1">نوع سانس</label>
@@ -477,7 +463,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
 
           {/* 3-Axis Independent Session Controls */}
           <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#0f1117] border border-slate-200 dark:border-white/10 space-y-3">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
                 <label className="block text-[11px] font-bold text-slate-500 mb-1">۱. نوع انتشار سانس</label>
                 <select
@@ -517,15 +503,6 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                   <option value="disabled">فروش اینترنتی غیرفعال</option>
                 </select>
               </div>
-              <div>
-                <label className="block text-[11px] font-bold text-slate-500 mb-1">برچسب اختیاری</label>
-                <input
-                  value={newSess.badge_text}
-                  onChange={(e) => setNewSess({ ...newSess, badge_text: e.target.value, badge_active: Boolean(e.target.value.trim()) })}
-                  placeholder="مثلاً: تمدید شد"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720]"
-                />
-              </div>
             </div>
             <div className="flex flex-wrap items-center gap-5">
               <label className="flex items-center gap-2 font-bold cursor-pointer">
@@ -547,6 +524,12 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
             </div>
           </div>
 
+          <SessionTagsEditor
+            tags={newSess.tags}
+            onChange={(nextTags) => setNewSess({ ...newSess, tags: nextTags })}
+            compact
+          />
+
           <div className="flex items-center justify-end gap-2">
             <button type="button" onClick={() => setCreating(false)} className="px-4 py-2 rounded-xl border border-slate-300 dark:border-white/15 font-bold cursor-pointer">
               انصراف
@@ -563,7 +546,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
       {deleteConfirm && (
         <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border-2 border-rose-500/40 space-y-3">
           <div className="font-extrabold text-rose-700 dark:text-rose-300">
-            تایید حذف سانس «{deleteConfirm.title}» ({deleteConfirm.event_title})
+            تایید حذف سانس {toPersianDigits(deleteConfirm.jalali_date)} · ساعت {toPersianDigits(deleteConfirm.start_time)} ({deleteConfirm.event_title})
           </div>
           <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
             این سانس هیچ بلیت فروخته‌شده یا بلیت مهمانی ندارد و حذف آن بلامانع است. آیا از حذف دائمی آن اطمینان دارید؟
@@ -591,7 +574,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
         <div className="p-5 rounded-2xl border-2 border-[var(--tikama-primary)] bg-white dark:bg-[#141720] space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-              ویرایش سانس: {editing.event_title} — {editing.title}
+              ویرایش سانس: {editing.event_title} — {toPersianDigits(editing.jalali_date)} ساعت {toPersianDigits(editing.start_time)}
               {Number(editing.issued_tickets_count || 0) > 0 && (
                 <span className="mr-2 text-[11px] font-bold text-amber-600">
                   ({formatNumberFa(Number(editing.issued_tickets_count))} بلیت صادرشده)
@@ -636,15 +619,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">عنوان سانس</label>
-              <input
-                value={editing.title}
-                onChange={(e) => setEditing({ ...editing, title: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117]"
-              />
-            </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <JalaliDateTimePicker
               label="تاریخ و ساعت اجرا (شمسی)"
               gregorianDate={editing.session_date}
@@ -742,7 +717,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <JalaliDateTimePicker
                 label="زمان شروع فروش اینترنتی (شمسی — اختیاری)"
                 gregorianDate={editSaleStartsParts.gregorianDate}
@@ -771,28 +746,13 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                   })
                 }
               />
-              <div>
-                <label className="block text-[11px] text-slate-500 mb-1.5">برچسب اختیاری سانس (مثلاً ظرفیت محدود)</label>
-                <div className="flex items-center gap-2">
-                  <input
-                    value={editing.badge_text || ''}
-                    onChange={(e) => setEditing({ ...editing, badge_text: e.target.value, badge_active: e.target.value.trim() ? 1 : 0 })}
-                    className="flex-1 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720]"
-                  />
-                  <select
-                    value={editing.badge_color || 'violet'}
-                    onChange={(e) => setEditing({ ...editing, badge_color: e.target.value })}
-                    className="px-2 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141720]"
-                  >
-                    <option value="violet">بنفش</option>
-                    <option value="rose">قرمز</option>
-                    <option value="amber">طلایی</option>
-                    <option value="emerald">سبز</option>
-                    <option value="sky">آبی</option>
-                  </select>
-                </div>
-              </div>
             </div>
+
+            <SessionTagsEditor
+              tags={editing.tags || []}
+              onChange={(nextTags) => setEditing({ ...editing, tags: nextTags })}
+              compact
+            />
 
             <div className="flex flex-wrap items-center gap-5 pt-1">
               <label className="flex items-center gap-2 cursor-pointer font-bold">
@@ -851,12 +811,20 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                 <tr key={s.id}>
                   <td className="p-3">
                     <div className="font-bold text-slate-900 dark:text-white">{s.event_title}</div>
-                    <div className="text-slate-500">
-                      {s.title} · {s.sale_type === 'capacity' ? 'ظرفیت آزاد' : s.hall_map_name || 'نقشه صندلی'}
+                    <div className="text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                      <span>{s.sale_type === 'capacity' ? 'ظرفیت آزاد' : s.hall_map_name || 'نقشه صندلی'}</span>
+                      {(s.tags || []).map((t, tIdx) => (
+                        <span
+                          key={t.id || `${s.id}-t-${tIdx}`}
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded-md border text-[10px] font-bold ${getSessionTagChipClass(t.color)}`}
+                        >
+                          {t.label}
+                        </span>
+                      ))}
                     </div>
                   </td>
                   <td className="p-3 font-data">
-                    {s.jalali_date} · {s.start_time}
+                    {toPersianDigits(s.jalali_date)} · {toPersianDigits(s.start_time)}
                   </td>
                   <td className="p-3 font-data">
                     {formatNumberFa(s.sold_count)} فروش / {formatNumberFa(s.guest_count || 0)} مهمان / {formatNumberFa(s.capacity)} کل
@@ -920,7 +888,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                         onClick={() => {
                           if (hasIssued) {
                             setErrorMsg(
-                              `سانس «${s.title}» دارای ${formatNumberFa(Number(s.issued_tickets_count))} بلیت صادرشده (فروخته‌شده یا مهمان) است و حذف مستقیم آن مجاز نیست. می‌توانید وضعیت سانس را به «توقف فروش» یا «لغوشده» تغییر دهید.`
+                              `سانس ${toPersianDigits(s.jalali_date)} ساعت ${toPersianDigits(s.start_time)} دارای ${formatNumberFa(Number(s.issued_tickets_count))} بلیت صادرشده (فروخته‌شده یا مهمان) است و حذف مستقیم آن مجاز نیست. می‌توانید وضعیت سانس را به «توقف فروش» یا «لغوشده» تغییر دهید.`
                             );
                             return;
                           }

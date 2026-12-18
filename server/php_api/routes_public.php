@@ -74,13 +74,21 @@ function tikama_handle_public_routes(
 
     if ($method === 'GET' && $path === '/api/banners/active') {
         $rows = $pdo->query(
-            'SELECT * FROM hero_banners
-             WHERE is_active = 1
-               AND (starts_at IS NULL OR starts_at <= NOW())
-               AND (ends_at IS NULL OR ends_at >= NOW())
-             ORDER BY sort_order ASC, id DESC'
+            'SELECT hb.*, e.title AS event_title, e.slug AS event_slug
+             FROM hero_banners hb
+             LEFT JOIN events e ON e.id = hb.event_id
+             WHERE hb.is_active = 1
+               AND (hb.starts_at IS NULL OR hb.starts_at <= NOW())
+               AND (hb.ends_at IS NULL OR hb.ends_at >= NOW())
+             ORDER BY hb.sort_order ASC, hb.id DESC'
         )->fetchAll(PDO::FETCH_ASSOC);
-        tikama_json_response(200, ['banners' => $rows]);
+        $serialized = array_map(static function (array $row): array {
+            $ser = tikama_serialize_hero_banner($row);
+            $ser['event_title'] = (string)($row['event_title'] ?? '');
+            $ser['event_slug'] = (string)($row['event_slug'] ?? '');
+            return $ser;
+        }, $rows);
+        tikama_json_response(200, ['banners' => $serialized]);
     }
 
     if ($method === 'GET' && $path === '/api/homepage-intro') {
@@ -335,6 +343,12 @@ function tikama_handle_public_routes(
         $stmt->execute([ctype_digit($idOrSlug) ? (int)$idOrSlug : $idOrSlug]);
         $ev = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$ev) {
+            $redir = $pdo->prepare('SELECT new_slug FROM event_slug_redirects WHERE old_slug = ? LIMIT 1');
+            $redir->execute([$idOrSlug]);
+            $newSlug = $redir->fetchColumn();
+            if ($newSlug) {
+                tikama_json_response(200, ['redirect_to' => (string)$newSlug, 'message' => 'این رویداد به آدرس جدید منتقل شده است.']);
+            }
             tikama_json_response(404, ['error' => 'رویداد مورد نظر یافت نشد.']);
         }
         if ($ev['sale_status'] === 'draft' && ($authUser['role'] ?? '') !== 'super_admin') {
@@ -351,6 +365,8 @@ function tikama_handle_public_routes(
 
         $cfg = tikama_get_system_config($pdo);
         $cutoff = (int)($cfg['online_sale_cutoff_minutes'] ?? 0);
+        $sessions = tikama_compute_session_fill_stats($pdo, $ev, $sessions);
+        $sessions = tikama_attach_session_tags($pdo, $sessions);
         foreach ($sessions as &$s) {
             $avail = tikama_evaluate_session_availability($ev, $s, 'online', $cutoff);
             $s['remaining_seats'] = $avail['remaining'];
@@ -388,6 +404,28 @@ function tikama_handle_public_routes(
         $relStmt->execute([(int)$ev['id'], (int)$ev['category_id']]);
         $related = $relStmt->fetchAll(PDO::FETCH_ASSOC);
 
+        $hallMapLayout = null;
+        if (!empty($ev['hall_map_snapshot_json'])) {
+            $parsedMap = json_decode((string)$ev['hall_map_snapshot_json'], true);
+            if (is_array($parsedMap)) {
+                $getList = static function (array $m, string $k1, string $k2): array {
+                    if (is_array($m[$k1] ?? null)) return $m[$k1];
+                    $raw = $m[$k2] ?? '[]';
+                    if (is_array($raw)) return $raw;
+                    $dec = json_decode((string)$raw, true);
+                    return is_array($dec) ? $dec : [];
+                };
+                $hallMapLayout = [
+                    'stage_label' => (string)($parsedMap['stage_label'] ?? 'صحنه اجرا / STAGE'),
+                    'canvas_width' => (int)($parsedMap['canvas_width'] ?? 960),
+                    'canvas_height' => (int)($parsedMap['canvas_height'] ?? 620),
+                    'aisles' => $getList($parsedMap, 'aisles', 'aisles_json'),
+                    'rows' => $getList($parsedMap, 'rows', 'rows_json'),
+                    'sections' => $getList($parsedMap, 'sections', 'sections_json'),
+                ];
+            }
+        }
+
         tikama_json_response(200, [
             'event' => $ev,
             'sessions' => $sessions,
@@ -396,6 +434,8 @@ function tikama_handle_public_routes(
             'reviews' => $reviews,
             'isFavorited' => $isFav,
             'relatedEvents' => $related,
+            'similarEvents' => $related,
+            'hallMapLayout' => $hallMapLayout,
         ]);
     }
 
@@ -450,12 +490,61 @@ function tikama_handle_public_routes(
     // 5. Session Seats
     if ($method === 'GET' && preg_match('#^/api/sessions/(\d+)/seats$#', $path, $m)) {
         $sessId = (int)$m[1];
-        $sStmt = $pdo->prepare('SELECT s.*, e.has_seat_map, e.hall_map_snapshot_json, e.hall_map_id FROM event_sessions s JOIN events e ON e.id = s.event_id WHERE s.id = ? LIMIT 1');
+        $sStmt = $pdo->prepare(
+            'SELECT s.*, e.title AS event_title, e.sale_status AS event_sale_status,
+                    e.has_seat_map AS event_has_seat_map, e.hall_map_snapshot_json AS event_hall_map_snapshot_json,
+                    e.hall_map_id AS event_hall_map_id
+             FROM event_sessions s
+             JOIN events e ON e.id = s.event_id
+             WHERE s.id = ? LIMIT 1'
+        );
         $sStmt->execute([$sessId]);
         $sess = $sStmt->fetch(PDO::FETCH_ASSOC);
         if (!$sess) {
             tikama_json_response(404, ['error' => 'سانس یافت نشد.']);
         }
+
+        $effectiveHallMapId = !empty($sess['hall_map_id']) ? (int)$sess['hall_map_id'] : (!empty($sess['event_hall_map_id']) ? (int)$sess['event_hall_map_id'] : 0);
+        $mapJson = trim((string)($sess['hall_map_snapshot_json'] ?? ''));
+        if ($mapJson === '') {
+            $mapJson = trim((string)($sess['event_hall_map_snapshot_json'] ?? ''));
+        }
+        $hallMap = $mapJson !== '' ? json_decode($mapJson, true) : null;
+        if (!is_array($hallMap) && $effectiveHallMapId > 0) {
+            $mStmt = $pdo->prepare('SELECT * FROM hall_maps WHERE id = ? LIMIT 1');
+            $mStmt->execute([$effectiveHallMapId]);
+            $hallMap = $mStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+        }
+
+        // Count existing seats for this session
+        $countStmt = $pdo->prepare('SELECT COUNT(*) FROM hall_seats WHERE session_id = ?');
+        $countStmt->execute([$sessId]);
+        $seatsCount = (int)$countStmt->fetchColumn();
+
+        $saleType = (string)($sess['sale_type'] ?? '');
+        $hasSeatMapFlag = !empty($sess['event_has_seat_map']) || $effectiveHallMapId > 0 || is_array($hallMap);
+        $isSeated = ($seatsCount > 0 && $saleType !== 'capacity')
+            || ($saleType === 'seated')
+            || ($saleType !== 'capacity' && $hasSeatMapFlag);
+
+        if ($isSeated && $seatsCount === 0) {
+            $basePrice = (int)($sess['price_toman'] ?? 0);
+            $hallSeatsTpl = is_array($hallMap) ? tikama_extract_hall_seats($hallMap) : [];
+            $insSeat = $pdo->prepare('INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation) VALUES (?, ?, ?, ?, ?, ?, \'available\', ?, ?, ?, ?, ?, ?, ?, ?)');
+            if (!empty($hallSeatsTpl)) {
+                foreach ($hallSeatsTpl as $st) {
+                    $insSeat->execute([$sessId, $st['section_name'], $st['row_label'], $st['seat_number'], $st['seat_code'], $basePrice, $st['pos_x'], $st['pos_y'], $st['section_color'], $st['is_guest_zone'], $st['row_id'], $st['section_id'], $st['seat_size'], $st['rotation']]);
+                }
+            } else {
+                $rowLabels = ['A', 'B', 'C', 'D', 'E', 'F'];
+                foreach ($rowLabels as $rIdx => $rLbl) {
+                    for ($sn = 1; $sn <= 10; $sn++) {
+                        $insSeat->execute([$sessId, 'همکف', $rLbl, $sn, "{$rLbl}-{$sn}", $basePrice, 60 + ($sn - 1) * 44 + ($sn > 5 ? 24 : 0), 80 + $rIdx * 48, '#7C3AED', 0, "row-{$rLbl}", 'sec-main', 32, 0]);
+                    }
+                }
+            }
+        }
+
         $seatsStmt = $pdo->prepare(
             'SELECT hs.*, t.buyer_name AS guest_buyer_name, sr.rep_code AS owner_rep_code, u.full_name AS owner_rep_name
              FROM hall_seats hs
@@ -468,62 +557,108 @@ function tikama_handle_public_routes(
         $seatsStmt->execute([$sessId]);
         $seats = tikama_sanitize_seats_for_caller($seatsStmt->fetchAll(PDO::FETCH_ASSOC), $authUser);
 
-        $mapJson = (string)($sess['hall_map_snapshot_json'] ?? '');
-        $hallMap = $mapJson !== '' ? json_decode($mapJson, true) : null;
-        if (!$hallMap && !empty($sess['hall_map_id'])) {
-            $mStmt = $pdo->prepare('SELECT * FROM hall_maps WHERE id = ? LIMIT 1');
-            $mStmt->execute([(int)$sess['hall_map_id']]);
-            $hallMap = $mStmt->fetch(PDO::FETCH_ASSOC) ?: null;
-        }
-        tikama_json_response(200, ['session' => $sess, 'seats' => $seats, 'hallMap' => $hallMap]);
+        $parseLayoutList = static function (?array $map, string $arrKey, string $jsonKey): array {
+            if (!is_array($map)) {
+                return [];
+            }
+            if (is_array($map[$arrKey] ?? null)) {
+                return $map[$arrKey];
+            }
+            $raw = $map[$jsonKey] ?? '[]';
+            if (is_array($raw)) {
+                return $raw;
+            }
+            $dec = json_decode((string)$raw, true);
+            return is_array($dec) ? $dec : [];
+        };
+
+        $aisles = $parseLayoutList(is_array($hallMap) ? $hallMap : null, 'aisles', 'aisles_json');
+        $rowsLayout = $parseLayoutList(is_array($hallMap) ? $hallMap : null, 'rows', 'rows_json');
+        $sectionsLayout = $parseLayoutList(is_array($hallMap) ? $hallMap : null, 'sections', 'sections_json');
+
+        $hallMapLayout = [
+            'stage_label' => (string)($hallMap['stage_label'] ?? 'صحنه اجرا / STAGE'),
+            'canvas_width' => (int)($hallMap['canvas_width'] ?? 960),
+            'canvas_height' => (int)($hallMap['canvas_height'] ?? 620),
+            'aisles' => $aisles,
+            'rows' => $rowsLayout,
+            'sections' => $sectionsLayout,
+        ];
+
+        $evObj = [
+            'id' => (int)($sess['event_id'] ?? 0),
+            'sale_status' => (string)($sess['event_sale_status'] ?? 'on_sale'),
+            'has_seat_map' => (int)($sess['event_has_seat_map'] ?? 0),
+        ];
+        $sessListWithStats = tikama_compute_session_fill_stats($pdo, $evObj, [$sess]);
+        $sessListWithStats = tikama_attach_session_tags($pdo, $sessListWithStats);
+        $sess = $sessListWithStats[0] ?? $sess;
+
+        $cfg = tikama_get_system_config($pdo);
+        $cutoff = (int)($cfg['online_sale_cutoff_minutes'] ?? 0);
+        $avail = tikama_evaluate_session_availability($evObj, $sess, 'online', $cutoff);
+
+        $seatColors = [
+            'available' => (string)($cfg['seat_color_available'] ?? '#10B981'),
+            'sold' => (string)($cfg['seat_color_sold'] ?? '#EF4444'),
+            'guest' => (string)($cfg['seat_color_guest'] ?? '#8B5CF6'),
+            'permanent_locked' => '#09090B',
+        ];
+
+        tikama_json_response(200, [
+            'session' => $sess,
+            'hasSeatMap' => $isSeated,
+            'seats' => $seats,
+            'aisles' => $aisles,
+            'hallMapLayout' => $hallMapLayout,
+            'availability' => $avail,
+            'seatColors' => $seatColors,
+        ]);
     }
 
     // 6. Discounts & Active Gateways
     if ($method === 'POST' && $path === '/api/discounts/validate') {
         $body = tikama_json_body();
-        $code = strtoupper(trim((string)($body['code'] ?? '')));
-        $eventId = (int)($body['event_id'] ?? 0);
-        $subtotal = max(0, (int)($body['subtotal_toman'] ?? 0));
-        if ($code === '') {
-            tikama_json_response(400, ['error' => 'کد تخفیف را وارد کنید.']);
+        $code = (string)($body['code'] ?? '');
+        $eventId = (int)tikama_digits_ascii((string)($body['eventId'] ?? $body['event_id'] ?? 0));
+        $sessionId = (int)tikama_digits_ascii((string)($body['sessionId'] ?? $body['session_id'] ?? 0));
+        $rawSeatIds = $body['seatIds'] ?? $body['seat_ids'] ?? [];
+        $seatIds = is_array($rawSeatIds) ? array_map(static fn ($x) => (int)tikama_digits_ascii((string)$x), $rawSeatIds) : [];
+        $qty = max(1, min(20, (int)tikama_digits_ascii((string)($body['quantity'] ?? 1))));
+        $fallbackSubtotal = max(0, (int)tikama_digits_ascii((string)($body['subtotal'] ?? $body['subtotalToman'] ?? $body['subtotal_toman'] ?? 0)));
+        $buyerMobile = '';
+        if ($authUser && !empty($authUser['mobile'])) {
+            $buyerMobile = (string)$authUser['mobile'];
+        } elseif (!empty($body['buyerMobile'] ?? $body['buyer_mobile'] ?? '')) {
+            $buyerMobile = tikama_normalize_mobile((string)($body['buyerMobile'] ?? $body['buyer_mobile'] ?? ''));
         }
-        $stmt = $pdo->prepare('SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1 LIMIT 1');
-        $stmt->execute([$code]);
-        $disc = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$disc) {
-            tikama_json_response(404, ['error' => 'کد تخفیف معتبر نیست یا غیرفعال شده است.']);
-        }
-        if (!empty($disc['starts_at']) && strtotime((string)$disc['starts_at']) > time()) {
-            tikama_json_response(400, ['error' => 'زمان شروع این کد تخفیف هنوز فرا نرسیده است.']);
-        }
-        if (!empty($disc['ends_at']) && strtotime((string)$disc['ends_at']) < time()) {
-            tikama_json_response(400, ['error' => 'مهلت استفاده از این کد تخفیف به پایان رسیده است.']);
-        }
-        if ((int)$disc['max_uses'] > 0 && (int)$disc['used_count'] >= (int)$disc['max_uses']) {
-            tikama_json_response(400, ['error' => 'ظرفیت استفاده از این کد تخفیف تکمیل شده است.']);
-        }
-        if (!(int)$disc['applies_to_all_events'] && $eventId > 0) {
-            $chkEv = $pdo->prepare('SELECT 1 FROM discount_events WHERE discount_id = ? AND event_id = ? LIMIT 1');
-            $chkEv->execute([(int)$disc['id'], $eventId]);
-            if (!$chkEv->fetchColumn() && (int)($disc['event_id'] ?? 0) !== $eventId) {
-                tikama_json_response(400, ['error' => 'این کد تخفیف برای رویداد انتخابی معتبر نیست.']);
-            }
-        }
-        $discountAmount = $disc['type'] === 'percent'
-            ? (int)floor($subtotal * min(100, (int)$disc['value']) / 100)
-            : min($subtotal, (int)$disc['value']);
-        $maxDisc = max(0, (int)($disc['max_discount_toman'] ?? 0));
-        if ($disc['type'] === 'percent' && $maxDisc > 0) {
-            $discountAmount = min($discountAmount, $maxDisc);
+
+        $res = tikama_validate_and_compute_discount(
+            $pdo,
+            $code,
+            $eventId,
+            $sessionId,
+            $seatIds,
+            $qty,
+            $fallbackSubtotal,
+            $buyerMobile
+        );
+        if (empty($res['valid'])) {
+            tikama_json_response((int)($res['status'] ?? 400), ['valid' => false, 'error' => (string)($res['error'] ?? 'کد تخفیف معتبر نیست.')]);
         }
         tikama_json_response(200, [
+            'valid' => true,
             'ok' => true,
-            'code' => (string)$disc['code'],
-            'type' => (string)$disc['type'],
-            'value' => (int)$disc['value'],
-            'max_discount_toman' => $maxDisc,
-            'discount_toman' => $discountAmount,
-            'final_toman' => max(0, $subtotal - $discountAmount),
+            'code' => $res['code'],
+            'type' => $res['type'],
+            'value' => $res['value'],
+            'max_discount_toman' => $res['max_discount_toman'],
+            'subtotalToman' => $res['subtotalToman'],
+            'discountToman' => $res['discountToman'],
+            'finalTotalToman' => $res['finalTotalToman'],
+            'subtotal_toman' => $res['subtotal_toman'],
+            'discount_toman' => $res['discount_toman'],
+            'final_toman' => $res['final_toman'],
         ]);
     }
 

@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Eye,
   Image as ImageIcon,
+  Link2,
   Monitor,
   Plus,
   Save,
@@ -13,7 +14,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { apiRequest, formatNumberFa } from '../../lib/api';
+import { apiRequest, formatNumberFa, normalizeMediaUrl } from '../../lib/api';
 import type { EventItem, HeroBanner } from '../../types/tikama';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
 
@@ -28,6 +29,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
   const [saving, setSaving] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [previewMode, setPreviewMode] = useState<'desktop' | 'mobile'>('desktop');
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<number, boolean>>({});
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [form, setForm] = useState({
@@ -36,7 +38,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
     desktop_image: '',
     mobile_image: '',
     link_url: '',
-    cta_label: 'مشاهده جزئیات',
+    cta_label: 'مشاهده',
     display_duration_ms: 5000,
     starts_date: '',
     starts_time: '00:00',
@@ -69,7 +71,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
       desktop_image: '',
       mobile_image: '',
       link_url: '',
-      cta_label: 'مشاهده جزئیات',
+      cta_label: 'مشاهده',
       display_duration_ms: 5000,
       starts_date: '',
       starts_time: '00:00',
@@ -88,7 +90,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
       desktop_image: b.desktop_image || '',
       mobile_image: b.mobile_image || '',
       link_url: b.link_url || '',
-      cta_label: b.cta_label || 'مشاهده جزئیات',
+      cta_label: b.cta_label || 'مشاهده',
       display_duration_ms: b.display_duration_ms || 5000,
       starts_date: b.starts_at ? b.starts_at.slice(0, 10) : '',
       starts_time: b.starts_at ? b.starts_at.slice(11, 16) : '00:00',
@@ -126,7 +128,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
         desktop_image: form.desktop_image.trim(),
         mobile_image: form.mobile_image.trim() || form.desktop_image.trim(),
         link_url: form.link_url.trim(),
-        cta_label: form.cta_label.trim() || 'مشاهده جزئیات',
+        cta_label: form.cta_label.trim() || 'مشاهده',
         display_duration_ms: Math.max(2000, Number(form.display_duration_ms || 5000)),
         starts_at: form.starts_date ? `${form.starts_date}T${form.starts_time || '00:00'}:00` : null,
         ends_at: form.ends_date ? `${form.ends_date}T${form.ends_time || '23:59'}:00` : null,
@@ -194,7 +196,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
             مدیریت بنرها و اسلایدر صفحه اصلی
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            بنرهای فعال به ترتیب اولویت در بالاترین بخش صفحه اصلی نمایش داده می‌شوند (تصویر مجزای دسکتاپ و موبایل + زمان‌بندی انتشار).
+            بنرهای فعال به ترتیب اولویت در بالاترین بخش صفحه اصلی نمایش داده می‌شوند. حذف بنر تنها اسلایدر صفحه اصلی را پاک می‌کند و تصویر رویداد دست‌نخورده می‌ماند.
           </p>
         </div>
         <button
@@ -229,20 +231,39 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
             هنوز بنری برای صفحه اصلی ثبت نشده است. با دکمه «افزودن بنر جدید» اولین اسلاید را بسازید.
           </div>
         ) : (
-          banners.map((b, idx) => (
+          banners.map((b, idx) => {
+            const thumbSrc = normalizeMediaUrl(b.desktop_image || b.mobile_image);
+            const showThumb = Boolean(thumbSrc && !brokenThumbs[b.id]);
+            return (
             <div
               key={b.id}
               className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4"
             >
               <div className="flex items-center gap-3">
-                <img
-                  src={b.desktop_image || b.mobile_image}
-                  alt={b.title}
-                  className="w-28 h-16 object-cover rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-950"
-                />
+                {showThumb ? (
+                  <img
+                    src={thumbSrc}
+                    alt={b.title}
+                    onError={() => setBrokenThumbs((prev) => ({ ...prev, [b.id]: true }))}
+                    className="w-28 h-16 object-cover rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800"
+                  />
+                ) : (
+                  <div className="w-28 h-16 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400">
+                    <ImageIcon className="w-5 h-5" />
+                  </div>
+                )}
                 <div className="space-y-1">
-                  <div className="font-bold text-sm text-slate-900 dark:text-white">
-                    {b.title || `بنر شماره ${formatNumberFa(idx + 1)}`}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-sm text-slate-900 dark:text-white">
+                      {b.title || `بنر شماره ${formatNumberFa(idx + 1)}`}
+                    </span>
+                    {b.event_id ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/10 border border-violet-500/25 text-violet-700 dark:text-violet-300 text-[10px] font-bold">
+                        <Link2 className="w-3 h-3" />
+                        متصل به رویداد: {b.event_title || `#${formatNumberFa(b.event_id)}`}
+                        {b.event_slug ? ` (/shows/${b.event_slug})` : ''}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2">
                     <span>{b.is_active ? 'فعال' : 'غیرفعال'}</span>
@@ -293,7 +314,8 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
                 </button>
               </div>
             </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -328,14 +350,16 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
 
           {/* Live Preview */}
           {(form.desktop_image || form.mobile_image) && (
-            <div className="flex justify-center bg-slate-950 rounded-2xl p-4">
+            <div className="flex justify-center bg-slate-100 dark:bg-slate-950 rounded-2xl p-4">
               <div
-                className={`relative rounded-xl overflow-hidden bg-slate-900 border border-white/10 ${
+                className={`relative rounded-xl overflow-hidden bg-slate-200 dark:bg-slate-900 border border-slate-300/60 dark:border-white/10 ${
                   previewMode === 'desktop' ? 'w-full h-56' : 'w-72 h-52'
                 }`}
               >
                 <img
-                  src={previewMode === 'desktop' ? form.desktop_image || form.mobile_image : form.mobile_image || form.desktop_image}
+                  src={normalizeMediaUrl(
+                    previewMode === 'desktop' ? form.desktop_image || form.mobile_image : form.mobile_image || form.desktop_image
+                  )}
                   alt="پیش‌نمایش"
                   className="w-full h-full object-cover"
                 />

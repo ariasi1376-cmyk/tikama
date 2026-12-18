@@ -243,7 +243,7 @@ export const EntryScannerView: React.FC<EntryScannerViewProps> = ({ user, events
               <option value="">همه سانس‌های رویداد</option>
               {sessions.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)} ({s.title})
+                  {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)}
                 </option>
               ))}
             </select>
@@ -365,7 +365,7 @@ export const EntryScannerView: React.FC<EntryScannerViewProps> = ({ user, events
 
             <div className="flex items-center gap-2">
               <span className="font-data text-sm font-black tracking-widest text-[#0E1320] dark:text-white px-2.5 py-1 rounded-lg bg-white/80 dark:bg-[#090B10] border border-slate-200 dark:border-white/10" dir="ltr">
-                {result.ticket.ticket_number || result.ticket.ticket_code}
+                {toPersianDigits(result.ticket.ticket_number || result.ticket.ticket_code)}
               </span>
               {result.is_legacy && (
                 <span className="text-[10px] font-bold px-2 py-1 rounded-md bg-slate-200 dark:bg-white/10 text-slate-600 dark:text-slate-300">
@@ -431,7 +431,7 @@ export const EntryScannerView: React.FC<EntryScannerViewProps> = ({ user, events
             <div className="p-3.5 rounded-xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10">
               <div className="text-[#5A6478] dark:text-[#8F99AD]">شماره بلیت و تعداد کل سفارش</div>
               <div className="font-data text-base font-black tracking-widest text-[#3B6BFF] mt-0.5" dir="ltr">
-                {result.ticket.ticket_number || result.ticket.ticket_code}
+                {toPersianDigits(result.ticket.ticket_number || result.ticket.ticket_code)}
               </div>
               <div className="text-[11px] font-bold text-[#0E1320] dark:text-slate-200 mt-0.5 tabular-nums">
                 تعداد کل بلیت‌های این سفارش: {formatNumberFa(totalCount)} بلیت

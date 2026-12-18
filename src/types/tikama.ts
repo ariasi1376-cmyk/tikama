@@ -204,7 +204,17 @@ export interface EventItem {
   sold_total?: number;
   online_tickets_sold?: number;
   issued_tickets_count?: number;
+  show_in_slider?: boolean;
+  redirect_to?: string;
   sessions?: EventSession[];
+}
+
+export interface SessionTag {
+  id?: number;
+  session_id?: number;
+  label: string;
+  color: 'violet' | 'rose' | 'amber' | 'emerald' | 'sky' | 'slate' | string;
+  sort_order?: number;
 }
 
 export interface EventSession {
@@ -230,6 +240,7 @@ export interface EventSession {
   badge_text?: string;
   badge_color?: string;
   badge_active?: number;
+  tags?: SessionTag[];
   allow_late_rep_sale?: number;
   access_status?: 'draft' | 'reps_only' | 'public';
   rep_access_enabled?: number;
@@ -238,6 +249,9 @@ export interface EventSession {
   status: 'on_sale' | 'paused' | 'sold_out' | 'cancelled' | 'scheduled' | 'closed';
   available_seats?: number;
   issued_tickets_count?: number;
+  sold_count_paid?: number;
+  capacity_effective?: number;
+  fill_percent?: number;
   availability?: SessionAvailability;
 }
 
@@ -416,6 +430,9 @@ export interface EventContentBlock {
 
 export interface HeroBanner {
   id: number;
+  event_id?: number | null;
+  event_title?: string;
+  event_slug?: string;
   title: string;
   subtitle: string;
   desktop_image: string;

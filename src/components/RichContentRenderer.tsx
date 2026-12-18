@@ -169,22 +169,43 @@ function getTagClassName(tag: string): string | undefined {
     case 'li':
       return 'leading-relaxed';
     case 'blockquote':
-      return 'border-r-4 border-rose-500 bg-rose-50/50 pr-4 pl-3 py-2.5 my-3 rounded-l-xl text-slate-700';
+      return 'border-r-4 border-rose-500 bg-rose-50/50 dark:bg-rose-500/10 pr-4 pl-3 py-2.5 my-3 rounded-l-xl text-slate-700 dark:text-slate-200';
     case 'hr':
-      return 'my-4 border-t border-slate-200';
+      return 'my-4 border-t border-slate-200 dark:border-white/15';
     case 'a':
-      return 'text-rose-600 underline decoration-rose-300 underline-offset-4 hover:text-rose-700 font-medium';
+      return 'text-rose-600 dark:text-rose-400 underline decoration-rose-300 dark:decoration-rose-500/50 underline-offset-4 hover:text-rose-700 font-medium';
     case 'img':
-      return 'max-w-full h-auto rounded-xl my-3 border border-slate-200/80 shadow-xs';
+      return 'max-w-full h-auto rounded-xl my-3 border border-slate-200/80 dark:border-white/10 shadow-xs object-contain';
     case 'table':
-      return 'w-full border-collapse my-4 text-sm border border-slate-200 rounded-xl overflow-hidden';
+      return 'w-full border-collapse my-4 text-sm border border-slate-200 dark:border-white/15 rounded-xl overflow-hidden';
     case 'th':
-      return 'border border-slate-200 bg-slate-100 px-3 py-2 font-bold text-right text-slate-800';
+      return 'border border-slate-200 dark:border-white/15 bg-slate-100 dark:bg-white/5 px-3 py-2 font-bold text-right text-slate-800 dark:text-slate-100';
     case 'td':
-      return 'border border-slate-200 px-3 py-2 text-right text-slate-700';
+      return 'border border-slate-200 dark:border-white/15 px-3 py-2 text-right text-slate-700 dark:text-slate-300';
     default:
       return undefined;
   }
+}
+
+export function hasVisibleRichText(html?: string | null, fallbackText?: string | null): boolean {
+  const rawHtml = (html || '').trim();
+  if (rawHtml) {
+    if (typeof window !== 'undefined' && typeof DOMParser !== 'undefined') {
+      const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+      if (doc.body.querySelector('img, table, hr')) return true;
+      const cleanText = (doc.body.textContent || '').replace(/[\u00A0\u200B-\u200D\uFEFF\s]+/g, '');
+      if (cleanText.length > 0) return true;
+    } else {
+      if (/<(img|table|hr)\b/i.test(rawHtml)) return true;
+      const stripped = rawHtml
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/[\u00A0\u200B-\u200D\uFEFF\s]+/g, '');
+      if (stripped.length > 0) return true;
+    }
+  }
+  const plain = (fallbackText || '').replace(/[\u00A0\u200B-\u200D\uFEFF\s]+/g, '');
+  return plain.length > 0;
 }
 
 function renderDomNode(node: ChildNode, key: string, paragraphGap: number, depth: number): React.ReactNode {
@@ -294,6 +315,7 @@ export const RichContentRenderer: React.FC<RichContentRendererProps> = ({
   const paragraphGap = typeof styleCfg.paragraph_gap === 'number' ? styleCfg.paragraph_gap : 10;
 
   const renderedNodes = useMemo(() => {
+    if (!hasVisibleRichText(html, fallbackText)) return [];
     const rawHtml = (html || '').trim();
     if (rawHtml) {
       if (typeof window !== 'undefined' && typeof DOMParser !== 'undefined') {

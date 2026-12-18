@@ -16,14 +16,24 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { apiRequest, formatNumberFa, formatToman, getAuthToken } from '../../lib/api';
+import {
+  apiRequest,
+  formatNumberFa,
+  formatToman,
+  getAuthToken,
+  normalizeCustomSlugClient,
+  normalizeMediaUrl,
+  toPersianDigits,
+  validateCustomSlugClient,
+} from '../../lib/api';
 import { formatJalaliString, getTodayJalali, jalaliToGregorianIsoDate, tehranLocalToUtcIso } from '../../lib/jalali';
 import { extractPosterPalette } from '../../lib/posterColors';
-import type { Category, EventPricingRules, HallMapRecord, IssuedTicket, RichTextStyle } from '../../types/tikama';
+import type { Category, EventPricingRules, HallMapRecord, IssuedTicket, RichTextStyle, SessionTag } from '../../types/tikama';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
 import { OfficialTicketCard } from '../OfficialTicketCard';
 import { AdminVenueFormFields, EMPTY_VENUE_FORM, type VenueFormValue } from './AdminVenueFormFields';
 import { RichTextEditor } from './RichTextEditor';
+import { SessionTagsEditor } from './SessionTagsEditor';
 import { computeSeatPrice, extractVisualHallData, SeatPricingVisualEditor } from './SeatPricingVisualEditor';
 
 interface WizardSessionDraft {
@@ -49,24 +59,15 @@ interface WizardSessionDraft {
   online_sale_status: 'disabled' | 'scheduled' | 'active' | 'paused';
   timer_enabled: boolean;
   allow_late_rep_sale: boolean;
-  badge_text: string;
-  badge_color: string;
-  badge_active: boolean;
+  tags: SessionTag[];
 }
 
 interface Props {
   categories: Category[];
   onDone: () => void;
   onCancel: () => void;
+  onCategoryCreated?: (cat: Category) => void;
 }
-
-const BADGE_COLORS = [
-  { key: 'violet', label: 'بنفش', swatch: 'bg-violet-500' },
-  { key: 'rose', label: 'قرمز', swatch: 'bg-rose-500' },
-  { key: 'amber', label: 'طلایی', swatch: 'bg-amber-500' },
-  { key: 'emerald', label: 'سبز', swatch: 'bg-emerald-500' },
-  { key: 'sky', label: 'آبی', swatch: 'bg-sky-500' },
-];
 
 const STEPS = [
   { num: 1, title: 'مشخصات رویداد' },
@@ -77,7 +78,7 @@ const STEPS = [
   { num: 6, title: 'بازبینی و انتشار' },
 ] as const;
 
-export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel }) => {
+export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel, onCategoryCreated }) => {
   const today = useMemo(() => getTodayJalali(), []);
   const defaultGreg = useMemo(() => jalaliToGregorianIsoDate(today.jy, today.jm, Math.min(28, today.jd + 2)), [today]);
   const defaultJal = useMemo(() => formatJalaliString(today.jy, today.jm, Math.min(28, today.jd + 2)), [today]);
@@ -87,9 +88,27 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
   const [draftSavedAt, setDraftSavedAt] = useState('');
   const [hallMaps, setHallMaps] = useState<HallMapRecord[]>([]);
   const [mediaLibrary, setMediaLibrary] = useState<{ id: number; title: string; url: string }[]>([]);
+  const [extraCategories, setExtraCategories] = useState<Category[]>([]);
+  const [showInlineCat, setShowInlineCat] = useState(false);
+  const [inlineCatName, setInlineCatName] = useState('');
+  const [savingInlineCat, setSavingInlineCat] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [customSlug, setCustomSlug] = useState('');
+  const [slugCheck, setSlugCheck] = useState<{ checking: boolean; available: boolean | null; message: string }>({
+    checking: false,
+    available: null,
+    message: '',
+  });
+  const [showInSlider, setShowInSlider] = useState(false);
+
+  const mergedCategories = useMemo(() => {
+    const map = new Map<number, Category>();
+    for (const c of categories) map.set(c.id, c);
+    for (const c of extraCategories) map.set(c.id, c);
+    return Array.from(map.values());
+  }, [categories, extraCategories]);
 
   // Step 1: Event details + Venue Mode (Saved vs Manual Snapshot)
   const [venueSource, setVenueSource] = useState<'saved' | 'manual'>('saved');
@@ -168,9 +187,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
       online_sale_status: 'active',
       timer_enabled: false,
       allow_late_rep_sale: false,
-      badge_text: '',
-      badge_color: 'violet',
-      badge_active: false,
+      tags: [],
     },
   ]);
 
@@ -238,6 +255,45 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    const cleaned = customSlug.trim();
+    if (!cleaned) {
+      setSlugCheck({ checking: false, available: null, message: '' });
+      return;
+    }
+    const clientErr = validateCustomSlugClient(cleaned);
+    if (clientErr) {
+      setSlugCheck({ checking: false, available: false, message: clientErr });
+      return;
+    }
+    let active = true;
+    setSlugCheck({ checking: true, available: null, message: 'در حال بررسی در دسترس بودن نشانی...' });
+    const t = window.setTimeout(() => {
+      apiRequest<{ available: boolean; reason?: string; slug?: string }>(
+        `/api/admin/events/check-slug?slug=${encodeURIComponent(cleaned)}`
+      )
+        .then((res) => {
+          if (!active) return;
+          if (res.available) {
+            setSlugCheck({ checking: false, available: true, message: 'این نشانی آزاد و قابل ثبت است.' });
+          } else {
+            setSlugCheck({
+              checking: false,
+              available: false,
+              message: res.reason || 'این نشانی قبلاً استفاده شده یا رزروشده است.',
+            });
+          }
+        })
+        .catch((err: any) => {
+          if (active) setSlugCheck({ checking: false, available: null, message: err?.message || '' });
+        });
+    }, 300);
+    return () => {
+      active = false;
+      window.clearTimeout(t);
+    };
+  }, [customSlug]);
+
   const filteredSavedVenues = useMemo(() => {
     const q = venueSearch.trim().toLowerCase();
     return hallMaps.filter((m) => {
@@ -283,6 +339,8 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
           current_step: nextStep,
           payload: {
             eventForm,
+            customSlug,
+            showInSlider,
             sessions,
             eventHallMapId,
             pricingRules,
@@ -294,7 +352,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
         }),
       });
       setDraftId(res.id);
-      setDraftSavedAt(new Date().toLocaleTimeString('fa-IR'));
+      setDraftSavedAt(toPersianDigits(new Date().toLocaleTimeString('fa-IR')));
     } catch {
       // non-blocking auto-save
     }
@@ -305,6 +363,17 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
     if (target > 1 && (!eventForm.title.trim() || !venueInfo.venue_name.trim() || !venueInfo.city.trim())) {
       setError('عنوان رویداد، نام سالن و شهر در مرحله ۱ الزامی هستند.');
       return;
+    }
+    if (target > 1 && customSlug.trim()) {
+      const slugErr = validateCustomSlugClient(customSlug.trim());
+      if (slugErr) {
+        setError(slugErr);
+        return;
+      }
+      if (slugCheck.available === false) {
+        setError(slugCheck.message || 'نشانی اختصاصی انتخاب‌شده در دسترس نیست.');
+        return;
+      }
     }
     if (target > 2 && sessions.length === 0) {
       setError('حداقل یک سانس تعریف کنید.');
@@ -348,9 +417,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
         online_sale_status: last?.online_sale_status || 'active',
         timer_enabled: last?.timer_enabled ?? false,
         allow_late_rep_sale: last?.allow_late_rep_sale ?? false,
-        badge_text: '',
-        badge_color: 'violet',
-        badge_active: false,
+        tags: [],
       },
     ]);
   };
@@ -359,8 +426,37 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
     const src = sessions[idx];
     setSessions((prev) => [
       ...prev,
-      { ...src, uid: `sess_${Date.now()}_copy`, title: `${src.title} (کپی)` },
+      {
+        ...src,
+        uid: `sess_${Date.now()}_copy`,
+        title: `سانس ${src.jalali_date} ساعت ${src.start_time}`,
+        tags: (src.tags || []).map((t) => ({ ...t })),
+      },
     ]);
+  };
+
+  const handleQuickCreateCategory = async () => {
+    const name = inlineCatName.trim();
+    if (!name) return;
+    setError('');
+    setSavingInlineCat(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; category?: Category }>('/api/admin/categories', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      if (res.category) {
+        setExtraCategories((prev) => [...prev, res.category!]);
+        setEventForm((prev) => ({ ...prev, category_id: res.category!.id }));
+        onCategoryCreated?.(res.category);
+      }
+      setInlineCatName('');
+      setShowInlineCat(false);
+    } catch (err: any) {
+      setError(err?.message || 'خطا در ایجاد دسته‌بندی جدید');
+    } finally {
+      setSavingInlineCat(false);
+    }
   };
 
   const updateSession = (uid: string, patch: Partial<WizardSessionDraft>) => {
@@ -406,6 +502,17 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
       setError('عنوان رویداد، نام سالن و شهر الزامی هستند.');
       return;
     }
+    if (customSlug.trim()) {
+      const slugErr = validateCustomSlugClient(customSlug.trim());
+      if (slugErr) {
+        setError(slugErr);
+        return;
+      }
+      if (slugCheck.available === false) {
+        setError(slugCheck.message || 'نشانی اختصاصی انتخاب‌شده معتبر یا آزاد نیست.');
+        return;
+      }
+    }
     if (hasAnySeatedSession && !eventHallMapId) {
       setError('برای سانس‌های صندلی‌دار انتخاب نقشه سالن الزامی است.');
       return;
@@ -419,6 +526,8 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
         publishMode: publish ? 'publish' : 'draft',
         event: {
           ...eventForm,
+          slug: customSlug.trim() || undefined,
+          show_in_slider: showInSlider && Boolean(posterImage.trim() || coverImage.trim()),
           venue_source: venueSource,
           venue_hall_map_id: venueSource === 'saved' ? venueHallMapId : null,
           venue_name: venueInfo.venue_name.trim(),
@@ -461,7 +570,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
               ? tehranLocalToUtcIso(s.sale_starts_date, s.sale_starts_time || '00:00')
               : null;
           return {
-            title: s.title,
+            title: `سانس ${s.jalali_date} ساعت ${s.start_time}`,
             session_date: s.session_date,
             jalali_date: s.jalali_date,
             start_time: s.start_time,
@@ -477,9 +586,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
             online_sale_status: s.online_sale_status,
             timer_enabled: s.timer_enabled || (s.online_sale_status === 'scheduled' && Boolean(saleStartsIso)),
             allow_late_rep_sale: s.allow_late_rep_sale,
-            badge_text: s.badge_text,
-            badge_color: s.badge_color,
-            badge_active: s.badge_active,
+            tags: (s.tags || []).map((t, i) => ({ label: t.label.trim(), color: t.color || 'violet', sort_order: i })).filter((t) => t.label),
           };
         }),
         ticketTemplate: createCustomTicketTemplate
@@ -602,18 +709,53 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
               />
             </div>
             <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">دسته‌بندی *</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-bold text-slate-600 dark:text-slate-300">دسته‌بندی (ژانر) *</label>
+                <button
+                  type="button"
+                  onClick={() => setShowInlineCat((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#3B6BFF] hover:underline cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  {showInlineCat ? 'بستن' : 'ایجاد دسته جدید'}
+                </button>
+              </div>
               <select
                 value={eventForm.category_id}
                 onChange={(e) => setEventForm({ ...eventForm, category_id: Number(e.target.value) })}
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
               >
-                {categories.map((c) => (
+                {mergedCategories.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
                   </option>
                 ))}
               </select>
+              {showInlineCat && (
+                <div className="mt-2 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={inlineCatName}
+                    onChange={(e) => setInlineCatName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleQuickCreateCategory();
+                      }
+                    }}
+                    placeholder="نام دسته جدید (مثلاً: نمایشنامه خوانی)..."
+                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingInlineCat || !inlineCatName.trim()}
+                    onClick={handleQuickCreateCategory}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {savingInlineCat ? '...' : 'ثبت'}
+                  </button>
+                </div>
+              )}
             </div>
             <div>
               <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">قیمت پایه پیش‌فرض (تومان)</label>
@@ -655,6 +797,44 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                 placeholder="021-88901234"
                 className="w-full px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
               />
+            </div>
+            <div className="md:col-span-3">
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                آدرس اختصاصی رویداد (اختیاری)
+              </label>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <div
+                  dir="ltr"
+                  className="flex-1 flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 overflow-hidden focus-within:border-[#3B6BFF]"
+                >
+                  <span className="px-3 py-2.5 bg-slate-100 dark:bg-white/5 border-r border-slate-200 dark:border-slate-700 text-xs font-data font-bold text-slate-500 select-none shrink-0">
+                    /shows/
+                  </span>
+                  <input
+                    dir="ltr"
+                    value={customSlug}
+                    onChange={(e) => setCustomSlug(normalizeCustomSlugClient(e.target.value))}
+                    placeholder="my-concert-2026"
+                    className="flex-1 px-3 py-2 bg-transparent text-sm font-data text-slate-900 dark:text-white focus:outline-none min-w-0"
+                  />
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                  خالی = ساخت خودکار از عنوان رویداد
+                </span>
+              </div>
+              {customSlug.trim() && slugCheck.message && (
+                <div
+                  className={`mt-1 text-[11px] font-bold ${
+                    slugCheck.checking
+                      ? 'text-slate-500'
+                      : slugCheck.available
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {slugCheck.message}
+                </div>
+              )}
             </div>
             <div className="md:col-span-3">
               <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">قوانین و نکات حضور در رویداد</label>
@@ -858,15 +1038,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-500 mb-1">عنوان سانس</label>
-                    <input
-                      value={s.title}
-                      onChange={(e) => updateSession(s.uid, { title: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
-                    />
-                  </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   <div>
                     <label className="block text-[11px] font-bold text-slate-500 mb-1">نوع فروش بلیت</label>
                     <select
@@ -1020,40 +1192,12 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                   </div>
                 </div>
 
-                {/* Optional Session Badge */}
-                <div className="flex flex-wrap items-center gap-3 pt-1">
-                  <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={s.badge_active}
-                      onChange={(e) => updateSession(s.uid, { badge_active: e.target.checked })}
-                    />
-                    برچسب ویژه سانس (مثلاً: سانس ویژه / تمدید شد)
-                  </label>
-                  {s.badge_active && (
-                    <>
-                      <input
-                        value={s.badge_text}
-                        onChange={(e) => updateSession(s.uid, { badge_text: e.target.value })}
-                        placeholder="متن برچسب..."
-                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                      />
-                      <div className="flex items-center gap-1">
-                        {BADGE_COLORS.map((bc) => (
-                          <button
-                            key={bc.key}
-                            type="button"
-                            onClick={() => updateSession(s.uid, { badge_color: bc.key })}
-                            className={`w-5 h-5 rounded-full ${bc.swatch} ${
-                              s.badge_color === bc.key ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white' : ''
-                            }`}
-                            title={bc.label}
-                          />
-                        ))}
-                      </div>
-                    </>
-                  )}
-                </div>
+                {/* Independent Unlimited Session Tags */}
+                <SessionTagsEditor
+                  tags={s.tags || []}
+                  onChange={(nextTags) => updateSession(s.uid, { tags: nextTags })}
+                  compact
+                />
               </div>
             ))}
           </div>
@@ -1178,7 +1322,9 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
               />
               {posterImage && (
-                <img src={posterImage} alt="پوستر" className="h-44 w-32 object-cover rounded-xl border border-slate-200 dark:border-slate-700" />
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900/60 p-2 inline-flex">
+                  <img src={posterImage} alt="پوستر" className="max-h-56 w-auto max-w-full object-contain rounded-lg" />
+                </div>
               )}
             </div>
 
@@ -1204,10 +1350,28 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
               />
               {coverImage && (
-                <img src={coverImage} alt="کاور" className="h-36 w-full object-cover rounded-xl border border-slate-200 dark:border-slate-700" />
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900/60 p-2">
+                  <img src={normalizeMediaUrl(coverImage)} alt="کاور" className="max-h-44 w-full object-contain rounded-lg" />
+                </div>
               )}
             </div>
           </div>
+
+          {(posterImage.trim() || coverImage.trim()) && (
+            <div className="p-4 rounded-2xl bg-[#3B6BFF]/5 border border-[#3B6BFF]/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <label className="flex items-center gap-2.5 text-xs font-extrabold text-slate-900 dark:text-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showInSlider}
+                  onChange={(e) => setShowInSlider(e.target.checked)}
+                />
+                <span>نمایش در اسلایدر صفحه اصلی</span>
+              </label>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                در صورت فعال‌سازی، بنر این رویداد به‌صورت خودکار در اسلایدر بالای صفحه اصلی با لینک اختصاصی منتشر می‌شود.
+              </span>
+            </div>
+          )}
 
           {/* Gallery + Promo Video */}
           <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
@@ -1369,7 +1533,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                       address: venueInfo.address || venueInfo.venue_name || 'نشانی کامل سالن اجرا',
                       venue_phone: venueInfo.phone,
                       session_id: 0,
-                      session_title: sessions[0]?.title || 'سانس اول',
+                      session_title: sessions[0] ? `${sessions[0].jalali_date} · ساعت ${sessions[0].start_time}` : 'سانس اول',
                       session_date: sessions[0]?.session_date || '2027-01-16',
                       jalali_date: sessions[0]?.jalali_date || defaultJal,
                       start_time: sessions[0]?.start_time || '20:00',
@@ -1415,10 +1579,14 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                 سانس‌ها ({formatNumberFa(sessions.length)} سانس)
               </div>
               <div className="space-y-1 max-h-28 overflow-y-auto">
-                {sessions.map((s) => (
-                  <div key={s.uid} className="flex items-center justify-between text-slate-600 dark:text-slate-300">
-                    <span>{s.title}</span>
-                    <span className="tabular-nums">{s.jalali_date} · {s.start_time}</span>
+                {sessions.map((s, idx) => (
+                  <div key={s.uid} className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                    <span className="tabular-nums font-bold">
+                      سانس {formatNumberFa(idx + 1)} · {toPersianDigits(s.jalali_date)} · ساعت {toPersianDigits(s.start_time)}
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      {(s.tags || []).length > 0 ? (s.tags || []).map((t) => t.label).join('، ') : s.sale_type === 'seated' ? 'انتخاب صندلی' : 'ظرفیت آزاد'}
+                    </span>
                   </div>
                 ))}
               </div>

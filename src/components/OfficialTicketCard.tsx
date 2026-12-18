@@ -1,6 +1,6 @@
 import { Download, MapPin, Printer, QrCode } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { brandAssetUrl, formatToman, statusLabelFa, toPersianDigits } from '../lib/api';
+import { brandAssetUrl, formatToman, normalizeMediaUrl, statusLabelFa, toPersianDigits } from '../lib/api';
 import { formatJalaliWeekdayDate } from '../lib/jalali';
 import { ensureReadableTicketColor, hasVisibleRichText, tintTicketHex } from '../lib/posterColors';
 import type { BrandSettings, IssuedTicket, RichTextStyle, TicketTemplate } from '../types/tikama';
@@ -103,7 +103,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
     }
     return formatJalaliWeekdayDate(ticket.session_date, ticket.jalali_date);
   }, [ticket.weekday_fa, ticket.formatted_date_fa, ticket.session_date, ticket.jalali_date]);
-  const posterSrc = ticket.poster_image || ticket.cover_image || '';
+  const posterSrc = normalizeMediaUrl(ticket.poster_image || ticket.cover_image || '');
   const logoSrc = brand?.logo_ticket || brand?.logo_pdf || brand?.logo_main || '';
   const brandName = brand?.brand_name || 'تیکاما | TIKAMA';
   const brandSlogan = brand?.slogan || 'تیکاما؛ بلیت تجربه‌های تازه';
@@ -204,7 +204,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
                 {stBadge.label}
               </span>
               <span className="text-[11px] text-slate-500 font-data">
-                شماره بلیت: <strong className="text-slate-800 tracking-wider">{displayTicketNumber}</strong>
+                شماره بلیت: <strong className="text-slate-800 tracking-wider">{toPersianDigits(displayTicketNumber)}</strong>
               </span>
             </div>
           </div>
@@ -216,14 +216,14 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
             <div className="p-5 pl-3 flex flex-col justify-between gap-3">
               {Boolean(tpl.show_poster) && posterSrc ? (
                 <div
-                  className="w-full aspect-[3/4] rounded-xl overflow-hidden border bg-slate-100"
+                  className="w-full aspect-[3/4] rounded-xl overflow-hidden border bg-slate-50 flex items-center justify-center"
                   style={{ borderColor: primaryBorder }}
                 >
                   <img
                     src={posterSrc}
                     alt={ticket.event_title || 'پوستر رویداد'}
                     referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-contain"
                   />
                 </div>
               ) : (
@@ -241,7 +241,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
               >
                 <div className="text-[10px] text-slate-500">شماره بلیت</div>
                 <div className="font-data text-sm font-black tracking-widest" dir="ltr" style={{ color: primary }}>
-                  {displayTicketNumber}
+                  {toPersianDigits(displayTicketNumber)}
                 </div>
                 <div className="text-[10px] text-slate-500 truncate">{ticket.section_name || 'سالن اصلی'}</div>
               </div>
@@ -374,7 +374,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
               <div className="w-full rounded-xl bg-white border border-slate-200 px-2.5 py-2 text-center">
                 <div className="text-[10px] text-slate-500">شماره بلیت</div>
                 <div className="font-data text-sm font-black tracking-widest mt-0.5" dir="ltr" style={{ color: secondary }}>
-                  {displayTicketNumber}
+                  {toPersianDigits(displayTicketNumber)}
                 </div>
               </div>
 
@@ -423,7 +423,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
                 <div className="text-sm font-black" style={{ color: secondary }}>
                   {venueHeading || 'محل برگزاری رویداد'}
                 </div>
-                <p className="text-xs text-slate-600 leading-6">{fullAddress}</p>
+                <p className="text-xs text-slate-600 leading-6">{toPersianDigits(fullAddress)}</p>
                 {venuePhoneText && (
                   <p className="text-[11px] text-slate-500 font-data">تلفن سالن: {toPersianDigits(venuePhoneText)}</p>
                 )}
@@ -455,7 +455,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
           <div className="px-6 py-2.5 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between text-[10px] text-slate-500">
             <span>{brandSlogan}</span>
             <span className="font-data" dir="ltr">
-              TIKAMA • {displayTicketNumber}
+              TIKAMA • {toPersianDigits(displayTicketNumber)}
             </span>
           </div>
         </div>
@@ -498,7 +498,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
             )}
           </div>
           <span className="text-[11px] font-data text-slate-400">
-            شماره بلیت: {displayTicketNumber}
+            شماره بلیت: {toPersianDigits(displayTicketNumber)}
           </span>
         </div>
       )}

@@ -1,6 +1,6 @@
 import { KeyRound, ShieldAlert, Smartphone, X } from 'lucide-react';
 import React, { useState } from 'react';
-import { apiRequest, setAuthToken } from '../lib/api';
+import { apiRequest, setAuthToken, toPersianDigits } from '../lib/api';
 import type { AuthUser, SystemStatus } from '../types/tikama';
 
 interface AuthAndInstallerModalProps {
@@ -33,8 +33,7 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
   const [otpMobile, setOtpMobile] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [otpCode, setOtpCode] = useState('');
-  const [otpFirstName, setOtpFirstName] = useState('');
-  const [otpLastName, setOtpLastName] = useState('');
+  const [otpFullName, setOtpFullName] = useState('');
   const [previewOtp, setPreviewOtp] = useState('');
 
   // First-Run Super Admin Installer fields
@@ -107,8 +106,9 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
         body: JSON.stringify({
           mobile: otpMobile,
           code: otpCode,
-          first_name: otpFirstName.trim() || undefined,
-          last_name: otpLastName.trim() || undefined,
+          full_name: otpFullName.trim() || undefined,
+          first_name: otpFullName.trim() || undefined,
+          last_name: '',
         }),
       });
       setAuthToken(res.token);
@@ -237,7 +237,7 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
         {notice && (
           <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 space-y-1">
             <div>{notice}</div>
-            {previewOtp && <div className="font-data font-bold text-sm">کد ورود تولیدشده: {previewOtp}</div>}
+            {previewOtp && <div className="font-data font-bold text-sm">کد ورود تولیدشده: {toPersianDigits(previewOtp)}</div>}
           </div>
         )}
 
@@ -290,25 +290,14 @@ export const AuthAndInstallerModal: React.FC<AuthAndInstallerModalProps> = ({
                     className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data tracking-widest text-[#0E1320] dark:text-white"
                   />
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">نام (برای کاربران جدید)</label>
-                    <input
-                      value={otpFirstName}
-                      onChange={(e) => setOtpFirstName(e.target.value)}
-                      placeholder="اختیاری برای اعضای فعلی"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">نام خانوادگی (کاربران جدید)</label>
-                    <input
-                      value={otpLastName}
-                      onChange={(e) => setOtpLastName(e.target.value)}
-                      placeholder="اختیاری برای اعضای فعلی"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
-                    />
-                  </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">نام (برای کاربران جدید)</label>
+                  <input
+                    value={otpFullName}
+                    onChange={(e) => setOtpFullName(e.target.value)}
+                    placeholder="اختیاری برای اعضای فعلی"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
+                  />
                 </div>
               </>
             )}

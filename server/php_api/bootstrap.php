@@ -5,7 +5,7 @@
 declare(strict_types=1);
 
 const TIKAMA_APP_VERSION = '4.0.0';
-const TIKAMA_SCHEMA_VERSION = '2026.12.17-v3';
+const TIKAMA_SCHEMA_VERSION = '2026.12.19-v4';
 
 function tikama_root_dir(): string
 {
@@ -292,11 +292,13 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
                        'media_library.title',
                        'events.summary_html',
                        'discounts.max_discount_toman',
-                       'cms_pages.draft_title'
+                       'cms_pages.draft_title',
+                       'hero_banners.event_id',
+                       'session_tags.label'
                    )"
             );
             $sentinelStmt->execute([$dbName]);
-            if ((int)$sentinelStmt->fetchColumn() === 6) {
+            if ((int)$sentinelStmt->fetchColumn() === 8) {
                 return;
             }
         }
@@ -383,6 +385,16 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
         $pdo->exec("CREATE TABLE IF NOT EXISTS ticket_checkins (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  ticket_number VARCHAR(16) NOT NULL,\n  order_id BIGINT UNSIGNED NULL,\n  session_id BIGINT UNSIGNED NOT NULL,\n  tickets_count INT NOT NULL DEFAULT 1,\n  operator_user_id BIGINT UNSIGNED NULL,\n  operator_name VARCHAR(180) NOT NULL DEFAULT '',\n  method VARCHAR(32) NOT NULL DEFAULT 'manual',\n  checked_in_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  INDEX idx_checkin_number (ticket_number),\n  CONSTRAINT fk_checkin_session FOREIGN KEY (session_id) REFERENCES event_sessions(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
     } catch (Throwable $e) {
         tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table ticket_checkins failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS event_slug_redirects (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  event_id BIGINT UNSIGNED NOT NULL,\n  old_slug VARCHAR(190) NOT NULL UNIQUE,\n  new_slug VARCHAR(190) NOT NULL,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  INDEX idx_esr_old (old_slug),\n  CONSTRAINT fk_esr_ev FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table event_slug_redirects failed: ' . $e->getMessage()]);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS session_tags (\n  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,\n  session_id BIGINT UNSIGNED NOT NULL,\n  label VARCHAR(64) NOT NULL,\n  color VARCHAR(32) NOT NULL DEFAULT 'violet',\n  sort_order INT NOT NULL DEFAULT 0,\n  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n  INDEX idx_session_tags_sess (session_id, sort_order, id),\n  CONSTRAINT fk_stag_sess FOREIGN KEY (session_id) REFERENCES event_sessions(id) ON DELETE CASCADE\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Ensure table session_tags failed: ' . $e->getMessage()]);
     }
 
     $columnSpecs = [
@@ -599,6 +611,13 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'online_sale_status' => 'ENUM(\'disabled\',\'scheduled\',\'active\',\'paused\',\'sold_out\') NOT NULL DEFAULT \'active\'',
             'timer_enabled' => 'TINYINT(1) NOT NULL DEFAULT 0',
             'status' => 'ENUM(\'on_sale\',\'paused\',\'sold_out\',\'cancelled\',\'scheduled\',\'closed\') NOT NULL DEFAULT \'on_sale\'',
+        ],
+        'session_tags' => [
+            'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'label' => 'VARCHAR(64) NOT NULL DEFAULT \'\'',
+            'color' => 'VARCHAR(32) NOT NULL DEFAULT \'violet\'',
+            'sort_order' => 'INT NOT NULL DEFAULT 0',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
         ],
         'hall_seats' => [
             'session_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
@@ -1035,6 +1054,7 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
         ],
         'hero_banners' => [
+            'event_id' => 'BIGINT UNSIGNED NULL',
             'title' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
             'subtitle' => 'TEXT NULL',
             'button_text' => 'VARCHAR(120) DEFAULT \'مشاهده جزئیات\'',
@@ -1053,6 +1073,12 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'ends_at' => 'DATETIME NULL',
             'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
             'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP',
+        ],
+        'event_slug_redirects' => [
+            'event_id' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0',
+            'old_slug' => 'VARCHAR(190) NOT NULL DEFAULT \'\'',
+            'new_slug' => 'VARCHAR(190) NOT NULL DEFAULT \'\'',
+            'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
         ],
         'ticket_templates' => [
             'event_id' => 'BIGINT UNSIGNED NULL',
@@ -1326,6 +1352,15 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'idx_error_logs_created' => 'created_at',
             'idx_error_logs_source_level' => 'source, level',
         ],
+        'event_slug_redirects' => [
+            'idx_esr_old' => 'old_slug',
+        ],
+        'hero_banners' => [
+            'idx_hero_banners_event' => 'event_id',
+        ],
+        'session_tags' => [
+            'idx_session_tags_sess' => 'session_id, sort_order, id',
+        ],
     ];
 
     $existingTables = [];
@@ -1394,6 +1429,25 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
                 ]);
             }
         }
+    }
+
+    // One-time non-destructive migration of legacy active badges into session_tags
+    try {
+        $migStmt = $pdo->prepare("SELECT config_value FROM system_config WHERE config_key = 'session_tags_migrated_v1' LIMIT 1");
+        $migStmt->execute();
+        if ((string)$migStmt->fetchColumn() !== '1' && !empty($existingTables['session_tags'])) {
+            $pdo->exec(
+                "INSERT INTO session_tags (session_id, label, color, sort_order)
+                 SELECT s.id, TRIM(s.badge_text), COALESCE(NULLIF(TRIM(s.badge_color), ''), 'violet'), 0
+                 FROM event_sessions s
+                 WHERE s.badge_active = 1
+                   AND TRIM(COALESCE(s.badge_text, '')) != ''
+                   AND NOT EXISTS (SELECT 1 FROM session_tags st WHERE st.session_id = s.id)"
+            );
+            $pdo->exec("INSERT INTO system_config (config_key, config_value) VALUES ('session_tags_migrated_v1', '1') ON DUPLICATE KEY UPDATE config_value = '1'");
+        }
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Session tags legacy migration failed: ' . $e->getMessage()]);
     }
 
     try {
@@ -1466,6 +1520,103 @@ function tikama_slugify(string $raw): string
     $clean = preg_replace('/[\s\-]+/u', '-', $clean) ?? '';
     $clean = trim($clean, '-');
     return $clean !== '' ? $clean : ('item-' . bin2hex(random_bytes(3)));
+}
+
+function tikama_reserved_event_slugs(): array
+{
+    return [
+        'api', 'uploads', 'assets', 'install', 'public', 'storage', 'superadmin',
+        'salers', 'scanner', 'login', 'account', 'archive', 'payment-result',
+        'faq', 'contact', 'terms', 'about', 'shows', 'sitemap', 'robots',
+    ];
+}
+
+function tikama_normalize_custom_slug(string $raw): string
+{
+    $ascii = tikama_digits_ascii(trim($raw));
+    $s = strtolower($ascii);
+    $s = preg_replace('/[\s_]+/', '-', $s) ?? $s;
+    $s = preg_replace('/[^a-z0-9\-]+/', '', $s) ?? $s;
+    $s = preg_replace('/-+/', '-', $s) ?? $s;
+    return trim($s, '-');
+}
+
+function tikama_validate_custom_slug(string $slug): ?string
+{
+    if ($slug === '') {
+        return null;
+    }
+    if (strlen($slug) < 2 || strlen($slug) > 120) {
+        return 'آدرس اختصاصی رویداد باید بین ۲ تا ۱۲۰ کاراکتر باشد.';
+    }
+    if (!preg_match('/^[a-z0-9]+(?:-[a-z0-9]+)*$/', $slug)) {
+        return 'آدرس اختصاصی فقط می‌تواند شامل حروف کوچک انگلیسی، اعداد و خط تیره (-) باشد و نباید با خط تیره شروع یا تمام شود.';
+    }
+    if (in_array($slug, tikama_reserved_event_slugs(), true)) {
+        return 'این آدرس جزء مسیرهای رزروشده سیستم است و قابل انتخاب نیست.';
+    }
+    return null;
+}
+
+function tikama_is_event_slug_taken(PDO $pdo, string $slug, ?int $excludeEventId = null): bool
+{
+    $stmt = $excludeEventId
+        ? $pdo->prepare('SELECT id FROM events WHERE slug = ? AND id != ? LIMIT 1')
+        : $pdo->prepare('SELECT id FROM events WHERE slug = ? LIMIT 1');
+    $stmt->execute($excludeEventId ? [$slug, $excludeEventId] : [$slug]);
+    if ($stmt->fetchColumn()) {
+        return true;
+    }
+    try {
+        $rStmt = $excludeEventId
+            ? $pdo->prepare('SELECT id FROM event_slug_redirects WHERE old_slug = ? AND event_id != ? LIMIT 1')
+            : $pdo->prepare('SELECT id FROM event_slug_redirects WHERE old_slug = ? LIMIT 1');
+        $rStmt->execute($excludeEventId ? [$slug, $excludeEventId] : [$slug]);
+        if ($rStmt->fetchColumn()) {
+            return true;
+        }
+    } catch (Throwable) {
+    }
+    return false;
+}
+
+function tikama_resolve_unique_event_slug(PDO $pdo, string $rawSlug, ?int $excludeEventId = null): string
+{
+    $base = tikama_normalize_custom_slug($rawSlug);
+    if ($base === '' || in_array($base, tikama_reserved_event_slugs(), true)) {
+        $base = 'event-' . time();
+    }
+    $candidate = substr($base, 0, 110);
+    if (!tikama_is_event_slug_taken($pdo, $candidate, $excludeEventId)) {
+        return $candidate;
+    }
+    for ($i = 2; $i <= 50; $i++) {
+        $alt = substr($base, 0, 100) . '-' . $i;
+        if (!tikama_is_event_slug_taken($pdo, $alt, $excludeEventId)) {
+            return $alt;
+        }
+    }
+    return substr($base, 0, 96) . '-' . bin2hex(random_bytes(3));
+}
+
+function tikama_record_slug_redirect(PDO $pdo, int $eventId, string $oldSlug, string $newSlug): void
+{
+    $oldClean = tikama_normalize_custom_slug($oldSlug);
+    $newClean = tikama_normalize_custom_slug($newSlug);
+    if ($eventId <= 0 || $oldClean === '' || $newClean === '' || $oldClean === $newClean) {
+        return;
+    }
+    try {
+        // Remove any stale redirect from newSlug to an older slug
+        $pdo->prepare('DELETE FROM event_slug_redirects WHERE old_slug = ?')->execute([$newClean]);
+        // Collapse redirect chains so every older slug of this event jumps directly to newSlug in 1 hop
+        $pdo->prepare('UPDATE event_slug_redirects SET new_slug = ? WHERE event_id = ?')->execute([$newClean, $eventId]);
+        $pdo->prepare(
+            'INSERT INTO event_slug_redirects (event_id, old_slug, new_slug) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE event_id = VALUES(event_id), new_slug = VALUES(new_slug)'
+        )->execute([$eventId, $oldClean, $newClean]);
+    } catch (Throwable) {
+    }
 }
 
 function tikama_sanitize_html(?string $html): string
@@ -2139,41 +2290,252 @@ function tikama_evaluate_session_availability(array $event, array $session, stri
 
 function tikama_extract_hall_seats(array $mapRow): array
 {
-    $seatsRaw = json_decode((string)($mapRow['seats_json'] ?? '[]'), true);
+    $seatsRaw = $mapRow['seats'] ?? null;
+    if (!is_array($seatsRaw)) {
+        $seatsRaw = json_decode((string)($mapRow['seats_json'] ?? '[]'), true);
+    }
     if (!is_array($seatsRaw)) {
         $seatsRaw = [];
     }
-    $disabled = json_decode((string)($mapRow['disabled_seats_json'] ?? '[]'), true);
+
+    $disabled = $mapRow['disabled_seats'] ?? null;
+    if (!is_array($disabled)) {
+        $disabled = json_decode((string)($mapRow['disabled_seats_json'] ?? '[]'), true);
+    }
     $disabledSet = is_array($disabled) ? array_flip(array_map('strval', $disabled)) : [];
 
+    $sectionsRaw = $mapRow['sections'] ?? null;
+    if (!is_array($sectionsRaw)) {
+        $sectionsRaw = json_decode((string)($mapRow['sections_json'] ?? '[]'), true);
+    }
+    $sections = is_array($sectionsRaw) ? $sectionsRaw : [];
+
+    $rowsRaw = $mapRow['rows'] ?? null;
+    if (!is_array($rowsRaw)) {
+        $rowsRaw = json_decode((string)($mapRow['rows_json'] ?? '[]'), true);
+    }
+    $rows = is_array($rowsRaw) ? $rowsRaw : [];
+
+    $secById = [];
+    foreach ($sections as $sec) {
+        if (is_array($sec) && !empty($sec['id'])) {
+            $secById[(string)$sec['id']] = $sec;
+        }
+    }
+    $rowById = [];
+    foreach ($rows as $rw) {
+        if (is_array($rw) && !empty($rw['id'])) {
+            $rowById[(string)$rw['id']] = $rw;
+        }
+    }
+
     $out = [];
-    foreach ($seatsRaw as $s) {
-        if (!is_array($s)) {
+    $seenCodes = [];
+    if (!empty($seatsRaw)) {
+        foreach ($seatsRaw as $s) {
+            if (!is_array($s)) {
+                continue;
+            }
+            $rawNum = trim((string)($s['seat_number'] ?? ''));
+            if ($rawNum === '' || $rawNum === '0') {
+                continue;
+            }
+            $rowObj = (!empty($s['row_id']) && isset($rowById[(string)$s['row_id']])) ? $rowById[(string)$s['row_id']] : null;
+            $secId = (string)($s['section_id'] ?? ($rowObj['section_id'] ?? ''));
+            $secObj = ($secId !== '' && isset($secById[$secId])) ? $secById[$secId] : null;
+            $rowLabel = trim((string)($s['row_label'] ?? ($rowObj['name'] ?? 'A'))) ?: 'A';
+            $code = trim((string)($s['seat_code'] ?? $s['code'] ?? "{$rowLabel}-{$rawNum}"));
+            if ($code === '' || isset($disabledSet[$code]) || !empty($s['disabled']) || (isset($s['is_active']) && $s['is_active'] === false)) {
+                continue;
+            }
+            if (isset($seenCodes[$code])) {
+                $code = "{$rowLabel}-{$rawNum}-" . (count($out) + 1);
+            }
+            $seenCodes[$code] = true;
+            $out[] = [
+                'section_name' => (string)($s['section_name'] ?? ($secObj['name'] ?? 'همکف')),
+                'row_label' => $rowLabel,
+                'seat_number' => (int)$rawNum,
+                'seat_code' => $code,
+                'pos_x' => (int)round((float)($s['pos_x'] ?? $s['x'] ?? 0)),
+                'pos_y' => (int)round((float)($s['pos_y'] ?? $s['y'] ?? 0)),
+                'section_color' => (string)($s['section_color'] ?? $s['color'] ?? ($secObj['color'] ?? '#7C3AED')),
+                'is_guest_zone' => (!empty($s['is_guest_zone']) || ($secObj['zone_type'] ?? '') === 'guest') ? 1 : 0,
+                'row_id' => (string)($s['row_id'] ?? ($rowObj['id'] ?? $rowLabel)),
+                'section_id' => (string)($s['section_id'] ?? ($secObj['id'] ?? 'default')),
+                'seat_size' => (int)($s['seat_size'] ?? $s['size'] ?? ($rowObj['seat_size'] ?? 32)),
+                'rotation' => (float)($s['rotation'] ?? ($rowObj['rotation'] ?? 0)),
+            ];
+        }
+        return $out;
+    }
+
+    // Legacy fallback: generate seats from sections definition if seats_json is empty
+    foreach ($sections as $sIdx => $sec) {
+        if (!is_array($sec)) {
             continue;
         }
-        $code = (string)($s['seat_code'] ?? $s['code'] ?? '');
-        if ($code === '' && isset($s['row_label'], $s['seat_number'])) {
-            $code = $s['row_label'] . '-' . $s['seat_number'];
+        $rowLabels = is_array($sec['row_labels'] ?? null) ? $sec['row_labels'] : [];
+        $seatsPerRow = max(1, (int)($sec['seats_per_row'] ?? 0));
+        $yOffset = 70 + $sIdx * 240;
+        foreach ($rowLabels as $rIdx => $rLbl) {
+            $rStr = trim((string)$rLbl);
+            if ($rStr === '') {
+                continue;
+            }
+            for ($sn = 1; $sn <= $seatsPerRow; $sn++) {
+                $code = "{$rStr}-{$sn}";
+                if (isset($disabledSet[$code])) {
+                    continue;
+                }
+                $out[] = [
+                    'section_name' => (string)($sec['name'] ?? 'همکف'),
+                    'row_label' => $rStr,
+                    'seat_number' => $sn,
+                    'seat_code' => $code,
+                    'pos_x' => 70 + ($sn - 1) * 44,
+                    'pos_y' => $yOffset + $rIdx * 48,
+                    'section_color' => (string)($sec['color'] ?? '#7C3AED'),
+                    'is_guest_zone' => ($sec['zone_type'] ?? '') === 'guest' ? 1 : 0,
+                    'row_id' => "{$sec['id']}-{$rStr}",
+                    'section_id' => (string)($sec['id'] ?? 'default'),
+                    'seat_size' => 32,
+                    'rotation' => 0.0,
+                ];
+            }
         }
-        if ($code === '' || isset($disabledSet[$code])) {
-            continue;
-        }
-        $out[] = [
-            'section_name' => (string)($s['section_name'] ?? 'همکف'),
-            'row_label' => (string)($s['row_label'] ?? 'A'),
-            'seat_number' => (int)($s['seat_number'] ?? 1),
-            'seat_code' => $code,
-            'pos_x' => (int)($s['pos_x'] ?? $s['x'] ?? 0),
-            'pos_y' => (int)($s['pos_y'] ?? $s['y'] ?? 0),
-            'section_color' => (string)($s['section_color'] ?? '#7C3AED'),
-            'is_guest_zone' => !empty($s['is_guest_zone']) ? 1 : 0,
-            'row_id' => (string)($s['row_id'] ?? ''),
-            'section_id' => (string)($s['section_id'] ?? ''),
-            'seat_size' => (int)($s['seat_size'] ?? 32),
-            'rotation' => (float)($s['rotation'] ?? 0),
-        ];
     }
     return $out;
+}
+
+function tikama_compute_session_fill_stats(PDO $pdo, array $event, array $sessions): array
+{
+    if (empty($sessions)) {
+        return [];
+    }
+    $paidCountStmt = $pdo->prepare(
+        "SELECT COUNT(*) FROM tickets t
+         WHERE t.session_id = ? AND t.deleted_at IS NULL AND t.status IN ('valid', 'used')
+           AND (t.order_id IS NULL OR EXISTS (SELECT 1 FROM orders o WHERE o.id = t.order_id AND o.status IN ('paid', 'completed')))"
+    );
+    $seatCapStmt = $pdo->prepare(
+        "SELECT COUNT(*) FROM hall_seats WHERE session_id = ? AND status != 'permanent_locked'"
+    );
+    $seatTotalStmt = $pdo->prepare('SELECT COUNT(*) FROM hall_seats WHERE session_id = ?');
+
+    foreach ($sessions as &$s) {
+        $sid = (int)$s['id'];
+        $paidCountStmt->execute([$sid]);
+        $soldPaid = (int)$paidCountStmt->fetchColumn();
+        $seatTotalStmt->execute([$sid]);
+        $seatTotal = (int)$seatTotalStmt->fetchColumn();
+        $effCap = (int)($s['capacity'] ?? 0);
+        if ($seatTotal > 0 && (($s['sale_type'] ?? '') === 'seated' || !empty($event['has_seat_map']) || $effCap <= 0)) {
+            $seatCapStmt->execute([$sid]);
+            $unlockedSeats = (int)$seatCapStmt->fetchColumn();
+            if ($unlockedSeats > 0) {
+                $effCap = $unlockedSeats;
+            }
+        }
+        $fillPct = $effCap > 0 ? min(100, (int)round(($soldPaid / $effCap) * 100)) : 0;
+        $s['sold_count_paid'] = $soldPaid;
+        $s['capacity_effective'] = $effCap;
+        $s['fill_percent'] = $fillPct;
+    }
+    unset($s);
+    return $sessions;
+}
+
+function tikama_sync_event_hero_banner(PDO $pdo, int $eventId, ?bool $showInSlider, string $prevTitle = ''): void
+{
+    if ($eventId <= 0) {
+        return;
+    }
+    $evStmt = $pdo->prepare('SELECT id, title, slug, cover_image, poster_image, summary, summary_html FROM events WHERE id = ? LIMIT 1');
+    $evStmt->execute([$eventId]);
+    $ev = $evStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$ev) {
+        return;
+    }
+
+    $bStmt = $pdo->prepare('SELECT * FROM hero_banners WHERE event_id = ? ORDER BY id ASC');
+    $bStmt->execute([$eventId]);
+    $existingList = $bStmt->fetchAll(PDO::FETCH_ASSOC);
+    $existing = $existingList[0] ?? null;
+
+    // De-duplicate legacy extra rows if any
+    if (count($existingList) > 1) {
+        for ($i = 1; $i < count($existingList); $i++) {
+            $pdo->prepare('DELETE FROM hero_banners WHERE id = ?')->execute([(int)$existingList[$i]['id']]);
+        }
+    }
+
+    $desktopImg = trim((string)($ev['cover_image'] ?: $ev['poster_image'] ?: ''));
+    $mobileImg = trim((string)($ev['poster_image'] ?: $desktopImg));
+    $targetUrl = '/shows/' . (string)$ev['slug'];
+    $evTitle = trim((string)$ev['title']);
+
+    if ($showInSlider === false) {
+        if ($existing) {
+            $pdo->prepare('UPDATE hero_banners SET is_active = 0, target_url = ?, updated_at = NOW() WHERE id = ?')
+                ->execute([$targetUrl, (int)$existing['id']]);
+        }
+        return;
+    }
+
+    if ($showInSlider === null) {
+        if ($existing) {
+            $newTitle = ((string)$existing['title'] === '' || ($prevTitle !== '' && (string)$existing['title'] === $prevTitle))
+                ? $evTitle
+                : (string)$existing['title'];
+            $pdo->prepare(
+                'UPDATE hero_banners SET title = ?, target_url = ?, link_url = ?, desktop_image_url = ?, desktop_image = ?, mobile_image_url = ?, mobile_image = ?, updated_at = NOW() WHERE id = ?'
+            )->execute([
+                $newTitle,
+                $targetUrl,
+                $targetUrl,
+                $desktopImg !== '' ? $desktopImg : (string)$existing['desktop_image_url'],
+                $desktopImg !== '' ? $desktopImg : (string)$existing['desktop_image'],
+                $mobileImg !== '' ? $mobileImg : (string)$existing['mobile_image_url'],
+                $mobileImg !== '' ? $mobileImg : (string)$existing['mobile_image'],
+                (int)$existing['id'],
+            ]);
+        }
+        return;
+    }
+
+    // $showInSlider === true
+    if ($desktopImg === '' && $mobileImg === '') {
+        return;
+    }
+
+    if ($existing) {
+        $newTitle = ((string)$existing['title'] === '' || ($prevTitle !== '' && (string)$existing['title'] === $prevTitle))
+            ? $evTitle
+            : (string)$existing['title'];
+        $pdo->prepare(
+            'UPDATE hero_banners SET title = ?, target_url = ?, link_url = ?, desktop_image_url = ?, desktop_image = ?, mobile_image_url = ?, mobile_image = ?, is_active = 1, updated_at = NOW() WHERE id = ?'
+        )->execute([$newTitle, $targetUrl, $targetUrl, $desktopImg, $desktopImg, $mobileImg, $mobileImg, (int)$existing['id']]);
+    } else {
+        $maxOrder = (int)$pdo->query('SELECT COALESCE(MAX(sort_order), -1) FROM hero_banners')->fetchColumn();
+        $pdo->prepare(
+            'INSERT INTO hero_banners (event_id, title, subtitle, button_text, cta_text, target_url, link_url, desktop_image_url, desktop_image, mobile_image_url, mobile_image, display_duration_ms, sort_order, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 5000, ?, 1)'
+        )->execute([
+            $eventId,
+            $evTitle,
+            '',
+            'مشاهده',
+            'مشاهده',
+            $targetUrl,
+            $targetUrl,
+            $desktopImg,
+            $desktopImg,
+            $mobileImg,
+            $mobileImg,
+            $maxOrder + 1,
+        ]);
+    }
 }
 
 function tikama_sanitize_seats_for_caller(array $seats, ?array $user): array
@@ -2195,6 +2557,38 @@ function tikama_sanitize_seats_for_caller(array $seats, ?array $user): array
         }
         return $s;
     }, $seats);
+}
+
+if (!function_exists('tikama_serialize_hero_banner')) {
+    function tikama_serialize_hero_banner(array $row): array
+    {
+        $desktop = (string)($row['desktop_image_url'] ?: ($row['desktop_image'] ?? ''));
+        $mobile = (string)($row['mobile_image_url'] ?: ($row['mobile_image'] ?? '') ?: $desktop);
+        $target = (string)($row['target_url'] ?: ($row['link_url'] ?? ''));
+        $btn = (string)($row['button_text'] ?: ($row['cta_text'] ?? 'مشاهده'));
+        $dur = (int)($row['display_duration_ms'] ?: ($row['duration_ms'] ?? 5000));
+        return [
+            'id' => (int)$row['id'],
+            'event_id' => !empty($row['event_id']) ? (int)$row['event_id'] : null,
+            'title' => (string)($row['title'] ?? ''),
+            'subtitle' => (string)($row['subtitle'] ?? ''),
+            'button_text' => $btn,
+            'cta_label' => $btn,
+            'target_url' => $target,
+            'link_url' => $target,
+            'desktop_image_url' => $desktop,
+            'desktop_image' => $desktop,
+            'mobile_image_url' => $mobile,
+            'mobile_image' => $mobile,
+            'display_duration_ms' => max(1500, $dur),
+            'starts_at' => $row['starts_at'] ?? null,
+            'ends_at' => $row['ends_at'] ?? null,
+            'sort_order' => (int)($row['sort_order'] ?? 0),
+            'is_active' => (int)($row['is_active'] ?? 1),
+            'created_at' => $row['created_at'] ?? null,
+            'updated_at' => $row['updated_at'] ?? null,
+        ];
+    }
 }
 
 function tikama_hydrate_payment_gateway(array $gw, array $env): array
@@ -2434,3 +2828,177 @@ function tikama_stream_xlsx(string $filename, string $sheetName, array $headers,
     echo $bytes;
     exit;
 }
+
+function tikama_normalize_tag_color(?string $raw): string
+{
+    $c = strtolower(trim((string)$raw));
+    return in_array($c, ['violet', 'rose', 'amber', 'emerald', 'sky', 'slate'], true) ? $c : 'violet';
+}
+
+function tikama_attach_session_tags(PDO $pdo, array $sessions): array
+{
+    if (empty($sessions)) {
+        return [];
+    }
+    $ids = array_values(array_unique(array_filter(array_map(static fn ($s) => (int)($s['id'] ?? 0), $sessions), static fn ($n) => $n > 0)));
+    if (empty($ids)) {
+        return array_map(static function ($s) {
+            $s['tags'] = [];
+            return $s;
+        }, $sessions);
+    }
+    $bySess = [];
+    try {
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare("SELECT id, session_id, label, color, sort_order, created_at FROM session_tags WHERE session_id IN ({$ph}) AND TRIM(COALESCE(label, '')) != '' ORDER BY sort_order ASC, id ASC");
+        $stmt->execute($ids);
+        while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $sid = (int)$row['session_id'];
+            $row['id'] = (int)$row['id'];
+            $row['session_id'] = $sid;
+            $row['sort_order'] = (int)$row['sort_order'];
+            $row['color'] = tikama_normalize_tag_color((string)($row['color'] ?? 'violet'));
+            $bySess[$sid][] = $row;
+        }
+    } catch (Throwable) {
+        // Ignore if session_tags not created yet on a read before sync
+    }
+    foreach ($sessions as &$s) {
+        $sid = (int)($s['id'] ?? 0);
+        $s['tags'] = $bySess[$sid] ?? [];
+    }
+    unset($s);
+    return $sessions;
+}
+
+function tikama_sync_session_tags(PDO $pdo, int $sessionId, mixed $rawTags): array
+{
+    if (!is_array($rawTags)) {
+        $rows = tikama_attach_session_tags($pdo, [['id' => $sessionId]]);
+        return $rows[0]['tags'] ?? [];
+    }
+    $pdo->prepare('DELETE FROM session_tags WHERE session_id = ?')->execute([$sessionId]);
+    $ins = $pdo->prepare('INSERT INTO session_tags (session_id, label, color, sort_order) VALUES (?, ?, ?, ?)');
+    $idx = 0;
+    foreach ($rawTags as $t) {
+        if (!is_array($t)) {
+            continue;
+        }
+        $label = mb_substr(trim((string)($t['label'] ?? '')), 0, 64, 'UTF-8');
+        if ($label === '') {
+            continue;
+        }
+        $color = tikama_normalize_tag_color((string)($t['color'] ?? 'violet'));
+        $sortOrder = isset($t['sort_order']) ? (int)$t['sort_order'] : $idx;
+        $ins->execute([$sessionId, $label, $color, $sortOrder]);
+        $idx++;
+    }
+    $rows = tikama_attach_session_tags($pdo, [['id' => $sessionId]]);
+    return $rows[0]['tags'] ?? [];
+}
+
+function tikama_validate_and_compute_discount(
+    PDO $pdo,
+    string $rawCode,
+    int $eventId,
+    int $sessionId,
+    array $seatIds,
+    int $quantity,
+    int $fallbackSubtotal,
+    string $buyerMobile = ''
+): array {
+    $code = strtoupper(trim(tikama_digits_ascii($rawCode)));
+    if ($code === '') {
+        return ['valid' => false, 'status' => 400, 'error' => 'لطفاً کد تخفیف را وارد کنید.'];
+    }
+    $stmt = $pdo->prepare('SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1 LIMIT 1');
+    $stmt->execute([$code]);
+    $disc = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$disc) {
+        return ['valid' => false, 'status' => 404, 'error' => 'کد تخفیف معتبر نیست یا غیرفعال شده است.'];
+    }
+
+    $resolvedEventId = $eventId;
+    $authoritativeSubtotal = max(0, $fallbackSubtotal);
+    if ($sessionId > 0) {
+        $sStmt = $pdo->prepare('SELECT id, event_id, price_toman, sale_type FROM event_sessions WHERE id = ? LIMIT 1');
+        $sStmt->execute([$sessionId]);
+        $sess = $sStmt->fetch(PDO::FETCH_ASSOC);
+        if ($sess) {
+            $resolvedEventId = (int)$sess['event_id'];
+            $cleanSeatIds = array_values(array_filter(array_map('intval', $seatIds), static fn ($n) => $n > 0));
+            if (!empty($cleanSeatIds)) {
+                $ph = implode(',', array_fill(0, count($cleanSeatIds), '?'));
+                $seatStmt = $pdo->prepare("SELECT price_toman FROM hall_seats WHERE session_id = ? AND id IN ({$ph})");
+                $seatStmt->execute(array_merge([$sessionId], $cleanSeatIds));
+                $seatPrices = $seatStmt->fetchAll(PDO::FETCH_COLUMN);
+                if (count($seatPrices) === count($cleanSeatIds)) {
+                    $authoritativeSubtotal = array_sum(array_map('intval', $seatPrices));
+                }
+            } else {
+                $qty = max(1, min(20, $quantity));
+                $authoritativeSubtotal = max(0, (int)$sess['price_toman']) * $qty;
+            }
+        }
+    }
+
+    if (!empty($disc['starts_at']) && strtotime((string)$disc['starts_at']) > time()) {
+        return ['valid' => false, 'status' => 400, 'error' => 'زمان شروع استفاده از این کد تخفیف هنوز فرا نرسیده است.'];
+    }
+    if (!empty($disc['ends_at']) && strtotime((string)$disc['ends_at']) < time()) {
+        return ['valid' => false, 'status' => 400, 'error' => 'مهلت استفاده از این کد تخفیف به پایان رسیده است.'];
+    }
+    if ((int)$disc['max_uses'] > 0 && (int)$disc['used_count'] >= (int)$disc['max_uses']) {
+        return ['valid' => false, 'status' => 400, 'error' => 'ظرفیت استفاده از این کد تخفیف به پایان رسیده است.'];
+    }
+
+    $deStmt = $pdo->prepare('SELECT event_id FROM discount_events WHERE discount_id = ?');
+    $deStmt->execute([(int)$disc['id']]);
+    $mappedEvIds = array_map('intval', $deStmt->fetchAll(PDO::FETCH_COLUMN));
+    if (empty($mappedEvIds) && !empty($disc['event_id'])) {
+        $mappedEvIds = [(int)$disc['event_id']];
+    }
+    $appliesAll = array_key_exists('applies_to_all_events', $disc) && $disc['applies_to_all_events'] !== null
+        ? ((int)$disc['applies_to_all_events'] === 1)
+        : empty($mappedEvIds);
+    if (!$appliesAll && ($resolvedEventId <= 0 || !in_array($resolvedEventId, $mappedEvIds, true))) {
+        return ['valid' => false, 'status' => 400, 'error' => 'این کد تخفیف برای رویداد انتخاب‌شده معتبر نیست.'];
+    }
+
+    $perLimit = max(0, (int)($disc['per_customer_limit'] ?? 0));
+    if ($perLimit > 0 && $buyerMobile !== '') {
+        $cntStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM orders
+             WHERE UPPER(discount_code) = UPPER(?) AND buyer_mobile = ? AND status IN ('pending_payment', 'paid', 'completed')"
+        );
+        $cntStmt->execute([(string)$disc['code'], $buyerMobile]);
+        if ((int)$cntStmt->fetchColumn() >= $perLimit) {
+            return ['valid' => false, 'status' => 400, 'error' => 'سقف استفاده مجاز شما از این کد تخفیف تکمیل شده است.'];
+        }
+    }
+
+    $val = max(0, (int)$disc['value']);
+    $rawDiscount = $disc['type'] === 'percent'
+        ? (int)round($authoritativeSubtotal * min(100, $val) / 100)
+        : min($authoritativeSubtotal, $val);
+    $maxDisc = max(0, (int)($disc['max_discount_toman'] ?? 0));
+    $discountToman = ($disc['type'] === 'percent' && $maxDisc > 0) ? min($rawDiscount, $maxDisc) : $rawDiscount;
+    $discountToman = max(0, min($authoritativeSubtotal, $discountToman));
+    $finalTotalToman = max(0, $authoritativeSubtotal - $discountToman);
+
+    return [
+        'valid' => true,
+        'discount' => $disc,
+        'code' => (string)$disc['code'],
+        'type' => (string)$disc['type'],
+        'value' => $val,
+        'max_discount_toman' => $maxDisc,
+        'subtotalToman' => $authoritativeSubtotal,
+        'discountToman' => $discountToman,
+        'finalTotalToman' => $finalTotalToman,
+        'subtotal_toman' => $authoritativeSubtotal,
+        'discount_toman' => $discountToman,
+        'final_toman' => $finalTotalToman,
+    ];
+}
+

@@ -13,11 +13,9 @@ interface CustomerAccountViewProps {
   onUserUpdated: (u: AuthUser) => void;
 }
 
-function splitName(fullName?: string): { first: string; last: string } {
-  const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return { first: '', last: '' };
-  if (parts.length === 1) return { first: parts[0], last: '' };
-  return { first: parts[0], last: parts.slice(1).join(' ') };
+function resolveUserFullName(u: AuthUser): string {
+  const combined = `${u.first_name || ''} ${u.last_name || ''}`.trim();
+  return (u.full_name || combined || '').trim();
 }
 
 export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
@@ -37,9 +35,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [qrModalTicket, setQrModalTicket] = useState<IssuedTicket | null>(null);
 
-  const initNames = splitName(user.full_name);
-  const [firstName, setFirstName] = useState(user.first_name || initNames.first);
-  const [lastName, setLastName] = useState(user.last_name || initNames.last);
+  const [fullName, setFullName] = useState(resolveUserFullName(user));
   const [email, setEmail] = useState(user.email || '');
   const [unreadSupport, setUnreadSupport] = useState(0);
   const [msg, setMsg] = useState('');
@@ -67,9 +63,9 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
     const res = await apiRequest<{ user: AuthUser }>('/api/customer/profile', {
       method: 'PUT',
       body: JSON.stringify({
-        first_name: firstName.trim(),
-        last_name: lastName.trim(),
-        full_name: `${firstName.trim()} ${lastName.trim()}`.trim(),
+        first_name: fullName.trim(),
+        last_name: '',
+        full_name: fullName.trim(),
         email,
       }),
     });
@@ -83,7 +79,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white">حساب کاربری {user.full_name}</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
-            شماره موبایل: {user.mobile} · بلیت‌های فعال: {formatNumberFa(data.tickets.filter((t) => t.status === 'valid').length)}
+            شماره موبایل: {toPersianDigits(user.mobile)} · بلیت‌های فعال: {formatNumberFa(data.tickets.filter((t) => t.status === 'valid').length)}
           </p>
         </div>
 
@@ -171,7 +167,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
                           <div className="space-y-0.5 text-xs">
                             <div className="font-bold text-slate-900 dark:text-white">{first.event_title}</div>
                             <div className="text-slate-500 dark:text-slate-400 font-data">
-                              شماره بلیت: <strong className="text-slate-900 dark:text-white tracking-wider" dir="ltr">{group.ticketNumber}</strong>
+                              شماره بلیت: <strong className="text-slate-900 dark:text-white tracking-wider" dir="ltr">{toPersianDigits(group.ticketNumber)}</strong>
                               {' · '}
                               {formatNumberFa(group.tickets.length)} صندلی ({formatNumberFa(group.tickets.length)} صفحه PDF)
                             </div>
@@ -205,7 +201,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
                                     صفحه {formatNumberFa(idx + 1)} از {formatNumberFa(group.tickets.length)}
                                     {t.sale_type !== 'capacity' ? ` — ردیف ${toPersianDigits(t.row_label || '—')}، صندلی ${toPersianDigits(t.seat_number || t.seat_label)}` : ''}
                                   </span>
-                                  <span className="font-data" dir="ltr">#{group.ticketNumber}</span>
+                                  <span className="font-data" dir="ltr">#{toPersianDigits(group.ticketNumber)}</span>
                                 </div>
                               )}
                               <OfficialTicketCard
@@ -244,7 +240,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
                     const orderCodeDisplay = o.ticket_number || o.order_number;
                     return (
                       <tr key={o.id} className="hover:bg-slate-50 dark:hover:bg-white/[0.02]">
-                        <td className="p-4 font-data font-bold tracking-wider" dir="ltr">{orderCodeDisplay}</td>
+                        <td className="p-4 font-data font-bold tracking-wider" dir="ltr">{toPersianDigits(orderCodeDisplay)}</td>
                         <td className="p-4 font-medium text-slate-900 dark:text-white">{o.event_title}</td>
                         <td className="p-4 tabular-nums text-slate-500">{formatJalaliFromIso(o.created_at)}</td>
                         <td className="p-4 tabular-nums">{formatNumberFa(o.ticket_count)}</td>
@@ -325,32 +321,21 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
 
           {tab === 'profile' && (
             <form onSubmit={saveProfile} className="max-w-lg p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-xs text-slate-500">نام</label>
-                  <input
-                    required
-                    value={firstName}
-                    onChange={(e) => setFirstName(e.target.value)}
-                    className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs text-slate-500">نام خانوادگی</label>
-                  <input
-                    required
-                    value={lastName}
-                    onChange={(e) => setLastName(e.target.value)}
-                    className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm"
-                  />
-                </div>
+              <div className="space-y-1">
+                <label className="text-xs text-slate-500">نام</label>
+                <input
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-sm"
+                />
               </div>
               <div className="space-y-1">
                 <label className="text-xs text-slate-500">شماره تلفن همراه (شناسه یکتای حساب)</label>
                 <input
                   disabled
                   dir="ltr"
-                  value={user.mobile}
+                  value={toPersianDigits(user.mobile)}
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-sm font-data opacity-70"
                 />
               </div>
@@ -422,7 +407,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
               <div>
                 شماره بلیت:{' '}
                 <strong className="text-slate-900 dark:text-white tracking-widest" dir="ltr">
-                  {qrModalTicket.ticket_number || qrModalTicket.ticket_code}
+                  {toPersianDigits(qrModalTicket.ticket_number || qrModalTicket.ticket_code)}
                 </strong>
               </div>
             </div>

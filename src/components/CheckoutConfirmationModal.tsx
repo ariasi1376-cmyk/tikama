@@ -11,7 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
-import { apiRequest, formatNumberFa, formatToman, setAuthToken } from '../lib/api';
+import { apiRequest, formatNumberFa, formatToman, setAuthToken, toPersianDigits } from '../lib/api';
 import type { AuthUser, EventItem, EventSession, HallSeat, IssuedTicket, OrderRecord } from '../types/tikama';
 
 interface CheckoutConfirmationModalProps {
@@ -47,11 +47,10 @@ function normalizeIranMobileClient(input: string): string {
   return /^09\d{9}$/.test(n) ? n : '';
 }
 
-function splitName(fullName?: string): { first: string; last: string } {
-  const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return { first: '', last: '' };
-  if (parts.length === 1) return { first: parts[0], last: '' };
-  return { first: parts[0], last: parts.slice(1).join(' ') };
+function resolveDisplayName(u?: AuthUser | null): string {
+  if (!u) return '';
+  const combined = `${u.first_name || ''} ${u.last_name || ''}`.trim();
+  return (u.full_name || combined || '').trim();
 }
 
 export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps> = ({
@@ -70,9 +69,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
   onPaymentFailed,
   onSeatConflict,
 }) => {
-  const initialNames = splitName(user?.full_name);
-  const [firstName, setFirstName] = useState(user?.first_name || initialNames.first);
-  const [lastName, setLastName] = useState(user?.last_name || initialNames.last);
+  const [fullName, setFullName] = useState(resolveDisplayName(user));
   const [mobile, setMobile] = useState(user?.mobile || '');
 
   // OTP state
@@ -135,9 +132,8 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
       setSelectedGatewayId((prev) => prev || defGw.id);
     }
     if (user) {
-      const parts = splitName(user.full_name);
-      setFirstName((prev) => prev || user.first_name || parts.first);
-      setLastName((prev) => prev || user.last_name || parts.last);
+      const resolved = resolveDisplayName(user);
+      setFullName((prev) => prev || resolved);
       setMobile((prev) => prev || user.mobile || '');
     }
   }, [isOpen, user, gateways]);
@@ -156,6 +152,20 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
       (userNormalizedMobile === normalizedMobile || (canSellOffline && channel !== 'online'))
   );
 
+  const seatIdsKey = useMemo(() => selectedSeats.map((s) => s.id).join(','), [selectedSeats]);
+
+  // Reset applied discount automatically whenever selection changes so totals stay exact
+  useEffect(() => {
+    setAppliedDiscount(null);
+  }, [session.id, seatIdsKey, quantity]);
+
+  const seatIdsKey = useMemo(() => selectedSeats.map((s) => s.id).join(','), [selectedSeats]);
+
+  // Reset applied discount automatically whenever selection changes so totals stay exact
+  useEffect(() => {
+    setAppliedDiscount(null);
+  }, [session.id, seatIdsKey, quantity]);
+
   const ticketCount = hasSeatMap ? selectedSeats.length : quantity;
   const localSubtotalToman = useMemo(() => {
     if (hasSeatMap) return selectedSeats.reduce((sum, s) => sum + Number(s.price_toman || 0), 0);
@@ -171,12 +181,12 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
   async function handleRequestOtp() {
     setErrorMsg('');
     setOtpStatusMsg('');
-    if (!firstName.trim() || !lastName.trim()) {
-      setErrorMsg('لطفاً ابتدا نام و نام خانوادگی خود را وارد کنید.');
+    if (!fullName.trim()) {
+      setErrorMsg('لطفاً ابتدا نام خود را وارد کنید.');
       return;
     }
     if (!normalizedMobile) {
-      setErrorMsg('شماره تلفن همراه معتبر ایران وارد کنید (مثال: 09123456789).');
+      setErrorMsg('شماره تلفن همراه معتبر ایران وارد کنید (مثال: ۰۹۱۲۳۴۵۶۷۸۹).');
       return;
     }
     setOtpBusy(true);
@@ -216,8 +226,9 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
         body: JSON.stringify({
           mobile: otpSentForMobile || normalizedMobile,
           code: cleanCode,
-          first_name: firstName.trim(),
-          last_name: lastName.trim(),
+          full_name: fullName.trim(),
+          first_name: fullName.trim(),
+          last_name: '',
         }),
       });
       setAuthToken(res.token);
@@ -225,9 +236,9 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
       setOtpSentForMobile('');
       setPreviewOtp('');
       setOtpCode('');
-      if (res.existingAccount && res.user.first_name && res.user.last_name) {
-        setFirstName(res.user.first_name);
-        setLastName(res.user.last_name);
+      if (res.existingAccount) {
+        const existingName = resolveDisplayName(res.user);
+        if (existingName) setFullName(existingName);
       }
       setInfoMsg(
         res.accountCreated
@@ -242,34 +253,54 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
   }
 
   async function handleApplyDiscount() {
-    if (!discountInput.trim()) return;
+    const cleanCode = normalizeDigits(discountInput).trim().toUpperCase();
+    if (!cleanCode) return;
     setErrorMsg('');
     setInfoMsg('');
     setDiscountBusy(true);
     try {
       const res = await apiRequest<{
-        valid: boolean;
-        code: string;
-        subtotalToman: number;
-        discountToman: number;
-        finalTotalToman: number;
+        valid?: boolean;
+        message?: string;
+        code?: string;
+        subtotalToman?: number;
+        discountToman?: number;
+        finalTotalToman?: number;
+        subtotal_toman?: number;
+        discount_toman?: number;
+        final_toman?: number;
       }>('/api/discounts/validate', {
         method: 'POST',
         body: JSON.stringify({
-          code: discountInput.trim(),
+          code: cleanCode,
           eventId: event.id,
           sessionId: session.id,
           seatIds: hasSeatMap ? selectedSeats.map((s) => s.id) : undefined,
           quantity: hasSeatMap ? undefined : quantity,
+          subtotal: localSubtotalToman,
+          buyerMobile: normalizedMobile || undefined,
         }),
       });
+      if (res.valid === false) {
+        setAppliedDiscount(null);
+        setErrorMsg(res.message || 'کد تخفیف معتبر نیست.');
+        return;
+      }
+      const subtotalToman = Number(res.subtotalToman ?? res.subtotal_toman ?? localSubtotalToman);
+      const discountToman = Number(res.discountToman ?? res.discount_toman ?? 0);
+      const finalTotalToman = Math.max(
+        0,
+        Number(res.finalTotalToman ?? res.final_toman ?? subtotalToman - discountToman)
+      );
+      const resolvedCode = String(res.code || cleanCode).toUpperCase();
       setAppliedDiscount({
-        code: res.code,
-        subtotalToman: res.subtotalToman,
-        discountToman: res.discountToman,
-        finalTotalToman: res.finalTotalToman,
+        code: resolvedCode,
+        subtotalToman,
+        discountToman,
+        finalTotalToman,
       });
-      setInfoMsg(`کد تخفیف ${res.code} با موفقیت از سمت سرور بررسی و اعمال شد.`);
+      setDiscountInput(resolvedCode);
+      setInfoMsg(`کد تخفیف ${resolvedCode} با موفقیت اعمال شد (${formatToman(discountToman)} تخفیف).`);
     } catch (err: any) {
       setAppliedDiscount(null);
       setErrorMsg(err.message);
@@ -304,12 +335,12 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
     setErrorMsg('');
     setInfoMsg('');
 
-    if (!firstName.trim() || !lastName.trim()) {
-      setErrorMsg('وارد کردن نام و نام خانوادگی الزامی است.');
+    if (!fullName.trim()) {
+      setErrorMsg('وارد کردن نام الزامی است.');
       return;
     }
     if (!normalizedMobile) {
-      setErrorMsg('شماره تلفن همراه واردشده معتبر نیست (فرمت صحیح: 09XXXXXXXXX).');
+      setErrorMsg('شماره تلفن همراه واردشده معتبر نیست (فرمت صحیح: ۰۹XXXXXXXXX).');
       return;
     }
     if (!isMobileVerified) {
@@ -321,17 +352,21 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
     try {
       const idempotencyKey = `ord-${session.id}-${normalizedMobile}-${selectedSeats.map((s) => s.id).join('_') || quantity}-${Date.now()}`;
       const res = await apiRequest<{
+        ok?: boolean;
+        paid?: boolean;
         order: OrderRecord;
-        payment: NonNullable<typeof paymentMeta>;
+        payment?: NonNullable<typeof paymentMeta>;
+        tickets?: IssuedTicket[];
+        refId?: string;
       }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify({
           sessionId: session.id,
           seatIds: hasSeatMap ? selectedSeats.map((s) => s.id) : undefined,
           quantity: hasSeatMap ? undefined : quantity,
-          buyerFirstName: firstName.trim(),
-          buyerLastName: lastName.trim(),
-          buyerName: `${firstName.trim()} ${lastName.trim()}`.trim(),
+          buyerFirstName: fullName.trim(),
+          buyerLastName: '',
+          buyerName: fullName.trim(),
           buyerMobile: normalizedMobile,
           discountCode: appliedDiscount?.code || undefined,
           gatewayId: selectedGatewayId,
@@ -340,16 +375,34 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
           idempotencyKey,
         }),
       });
-      setPendingOrder(res.order);
-      setPaymentMeta(res.payment);
 
-      if (res.payment.mode === 'external_redirect' && res.payment.redirectUrl) {
-        setRedirectingToBank(true);
-        setInfoMsg(`سفارش ${res.order.order_number} ثبت شد. در حال انتقال امن به درگاه ${res.payment.gatewayName}...`);
-        window.setTimeout(() => launchExternalGatewayRedirect(res.payment), 250);
-      } else {
-        setInfoMsg(`سفارش ${res.order.order_number} با مبلغ نهایی محاسبه‌شده توسط سرور ثبت شد.`);
+      // Handle 100%-discount (0-toman) orders settled immediately on the server without gateway redirect
+      if (
+        res.paid ||
+        (res.order &&
+          Number(res.order.total_toman) <= 0 &&
+          (res.order.status === 'paid' || res.order.status === 'completed'))
+      ) {
+        onOrderPaid({
+          order: res.order,
+          tickets: res.tickets || [],
+          refId: res.refId || res.order.order_number || '',
+        });
+        onClose();
+        return;
       }
+
+      setPendingOrder(res.order);
+      if (res.payment) {
+        setPaymentMeta(res.payment);
+        if (res.payment.mode === 'external_redirect' && res.payment.redirectUrl) {
+          setRedirectingToBank(true);
+          setInfoMsg(`سفارش ${toPersianDigits(res.order.order_number)} ثبت شد. در حال انتقال امن به درگاه ${res.payment.gatewayName}...`);
+          window.setTimeout(() => launchExternalGatewayRedirect(res.payment!), 250);
+          return;
+        }
+      }
+      setInfoMsg(`سفارش ${toPersianDigits(res.order.order_number)} با مبلغ نهایی محاسبه‌شده توسط سرور ثبت شد.`);
     } catch (err: any) {
       setErrorMsg(err.message);
       if (String(err?.message || '').includes('صندلی')) {
@@ -430,7 +483,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
               {pendingOrder ? 'درگاه پرداخت امن و استعلام تراکنش' : 'تأیید اطلاعات خرید و رزرو بلیت'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {event.title} · {session.jalali_date} ساعت {session.start_time}
+              {event.title} · {toPersianDigits(session.jalali_date)} ساعت {toPersianDigits(session.start_time)}
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -478,13 +531,13 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                   </div>
                   <div className="font-data">
                     <span className="text-slate-500">تاریخ سانس: </span>
-                    <strong className="text-slate-900 dark:text-white">{session.jalali_date}</strong>
+                    <strong className="text-slate-900 dark:text-white">{toPersianDigits(session.jalali_date)}</strong>
                   </div>
                   <div className="font-data">
                     <span className="text-slate-500">ساعت سانس: </span>
                     <strong className="text-slate-900 dark:text-white">
-                      {session.start_time}
-                      {session.end_time ? ` تا ${session.end_time}` : ''}
+                      {toPersianDigits(session.start_time)}
+                      {session.end_time ? ` تا ${toPersianDigits(session.end_time)}` : ''}
                     </strong>
                   </div>
                 </div>
@@ -502,7 +555,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                       {selectedSeats.map((s) => (
                         <div key={s.id} className="py-1.5 flex items-center justify-between gap-2">
                           <span className="text-slate-700 dark:text-slate-200 font-data">
-                            جایگاه {s.section_name} · ردیف {s.row_label} · صندلی <strong>{s.seat_code}</strong>
+                            جایگاه {s.section_name} · ردیف {toPersianDigits(s.row_label)} · صندلی <strong>{toPersianDigits(s.seat_code)}</strong>
                           </span>
                           <span className="font-data font-semibold text-slate-900 dark:text-white shrink-0">
                             {formatToman(s.price_toman)}
@@ -564,7 +617,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                 {/* Financial Totals */}
                 <div className="pt-3 border-t border-slate-200 dark:border-white/10 space-y-1.5">
                   <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-                    <span>مبلغ کل بلیت‌ها</span>
+                    <span>جمع اولیه ({formatNumberFa(ticketCount)} بلیت)</span>
                     <span className="font-data font-semibold text-slate-900 dark:text-white">{formatToman(displayedSubtotal)}</span>
                   </div>
                   <div className="flex items-center justify-between text-emerald-600 dark:text-emerald-400">
@@ -574,7 +627,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                     </span>
                   </div>
                   <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-white/10 text-sm font-extrabold text-slate-900 dark:text-white">
-                    <span>مبلغ نهایی قابل پرداخت</span>
+                    <span>مبلغ قابل پرداخت</span>
                     <span className="font-data text-[var(--tikama-primary)]">{formatToman(displayedFinalTotal)}</span>
                   </div>
                 </div>
@@ -592,31 +645,17 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                      نام <span className="text-rose-500">*</span>
-                    </label>
-                    <input
-                      required
-                      value={firstName}
-                      onChange={(e) => setFirstName(e.target.value)}
-                      placeholder="مثلاً: آرش"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/15 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[var(--tikama-primary)]"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                      نام خانوادگی <span className="text-rose-500">*</span>
-                    </label>
-                    <input
-                      required
-                      value={lastName}
-                      onChange={(e) => setLastName(e.target.value)}
-                      placeholder="مثلاً: کاظمی"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/15 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[var(--tikama-primary)]"
-                    />
-                  </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                    نام <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    required
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="مثلاً: آرش کاظمی"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/15 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[var(--tikama-primary)]"
+                  />
                 </div>
 
                 <div className="space-y-2">
@@ -668,10 +707,10 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                 {!isMobileVerified && otpSentForMobile && (
                   <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/15 space-y-3">
                     <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
-                      <div>{otpStatusMsg || `کد تأیید ۶ رقمی به شماره ${otpSentForMobile} ارسال شد.`}</div>
+                      <div>{otpStatusMsg || `کد تأیید ۶ رقمی به شماره ${toPersianDigits(otpSentForMobile)} ارسال شد.`}</div>
                       {previewOtp && (
                         <div className="font-data font-extrabold text-sm text-emerald-600 dark:text-emerald-400">
-                          کد تأیید آزمایشی: {previewOtp}
+                          کد تأیید آزمایشی: {toPersianDigits(previewOtp)}
                         </div>
                       )}
                     </div>
@@ -754,7 +793,7 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
 
               <button
                 type="submit"
-                disabled={busy || !isMobileVerified || !firstName.trim() || !lastName.trim() || !normalizedMobile}
+                disabled={busy || !isMobileVerified || !fullName.trim() || !normalizedMobile}
                 style={{ backgroundColor: 'var(--tikama-button)' }}
                 className="w-full py-3.5 rounded-xl text-sm font-bold text-white hover:opacity-95 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
               >
@@ -763,8 +802,10 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                   {!isMobileVerified
                     ? 'ابتدا شماره موبایل خود را با کد OTP تأیید کنید'
                     : busy
-                      ? 'در حال ثبت سفارش و اتصال به درگاه...'
-                      : `انتقال به درگاه پرداخت (${formatToman(displayedFinalTotal)})`}
+                      ? 'در حال ثبت سفارش...'
+                      : displayedFinalTotal === 0
+                        ? 'تکمیل خرید و دریافت فوری بلیت (رایگان / تخفیف ۱۰۰٪)'
+                        : `انتقال به درگاه پرداخت (${formatToman(displayedFinalTotal)})`}
                 </span>
               </button>
             </form>
@@ -777,12 +818,12 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                     <ShieldCheck className="w-4 h-4 text-emerald-500" />
                     <span>{paymentMeta?.gatewayName || 'درگاه پرداخت امن تیکاما'}</span>
                   </span>
-                  <span className="font-data text-slate-500">{pendingOrder.order_number}</span>
+                  <span className="font-data text-slate-500">{toPersianDigits(pendingOrder.order_number)}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">خریدار</span>
                   <span className="font-semibold text-slate-900 dark:text-white">
-                    {pendingOrder.buyer_name} ({pendingOrder.buyer_mobile})
+                    {pendingOrder.buyer_name} ({toPersianDigits(pendingOrder.buyer_mobile)})
                   </span>
                 </div>
                 <div className="flex justify-between">

@@ -10,7 +10,7 @@ import { PaymentResultView } from './components/PaymentResultView';
 import { PublicStorefront } from './components/PublicStorefront';
 import { SalesRepPanel } from './components/SalesRepPanel';
 import { SuperAdminPanel } from './components/admin/SuperAdminPanel';
-import { apiRequest, applyBrandIdentityToDocument, brandAssetUrl, setAuthToken } from './lib/api';
+import { apiRequest, applyBrandIdentityToDocument, brandAssetUrl, setAuthToken, toPersianDigits } from './lib/api';
 import type { AuthUser, BrandSettings, Category, EventItem, HeaderMenu, HomepageSection, PublicSettings, SellerPanelSection, SystemStatus } from './types/tikama';
 
 type ActiveView =
@@ -70,8 +70,7 @@ const CustomerOtpLoginPage: React.FC<{
   const [mobile, setMobile] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [code, setCode] = useState('');
-  const [firstName, setFirstName] = useState('');
-  const [lastName, setLastName] = useState('');
+  const [fullName, setFullName] = useState('');
   const [previewOtp, setPreviewOtp] = useState('');
   const [notice, setNotice] = useState('');
   const [err, setErr] = useState('');
@@ -108,8 +107,9 @@ const CustomerOtpLoginPage: React.FC<{
         body: JSON.stringify({
           mobile,
           code,
-          first_name: firstName.trim() || undefined,
-          last_name: lastName.trim() || undefined,
+          full_name: fullName.trim() || undefined,
+          first_name: fullName.trim() || undefined,
+          last_name: '',
         }),
       });
       setAuthToken(res.token);
@@ -143,7 +143,7 @@ const CustomerOtpLoginPage: React.FC<{
         {notice && (
           <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 space-y-1">
             <div>{notice}</div>
-            {previewOtp && <div className="font-data font-bold text-sm">کد ورود تولیدشده: {previewOtp}</div>}
+            {previewOtp && <div className="font-data font-bold text-sm">کد ورود تولیدشده: {toPersianDigits(previewOtp)}</div>}
           </div>
         )}
 
@@ -195,25 +195,14 @@ const CustomerOtpLoginPage: React.FC<{
                   className="w-full px-4 py-3 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm font-data tracking-widest text-[#0E1320] dark:text-white focus:outline-none focus:border-[#3B6BFF]"
                 />
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-xs text-slate-600 dark:text-slate-300">نام (کاربران جدید)</label>
-                  <input
-                    value={firstName}
-                    onChange={(e) => setFirstName(e.target.value)}
-                    placeholder="اختیاری"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs text-slate-600 dark:text-slate-300">نام خانوادگی (کاربران جدید)</label>
-                  <input
-                    value={lastName}
-                    onChange={(e) => setLastName(e.target.value)}
-                    placeholder="اختیاری"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
-                  />
-                </div>
+              <div className="space-y-1">
+                <label className="text-xs text-slate-600 dark:text-slate-300">نام (کاربران جدید)</label>
+                <input
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="نام و نام خانوادگی (اختیاری)"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 text-sm text-[#0E1320] dark:text-white"
+                />
               </div>
             </>
           )}
@@ -958,6 +947,13 @@ export default function App() {
             setBestsellersRefreshKey((k) => k + 1);
           }}
           onOpenEventSlug={openShowBySlug}
+          onReplaceEventSlug={(nextSlug, sessionId) => {
+            setView({ type: 'event', slugOrId: nextSlug, initialSessionId: sessionId ?? null });
+            const nextUrl = sessionId
+              ? `/shows/${encodeURIComponent(nextSlug)}/session/${sessionId}`
+              : `/shows/${encodeURIComponent(nextSlug)}`;
+            window.history.replaceState({}, '', nextUrl);
+          }}
           onRequireAuth={(fromReview) => {
             if (fromReview) {
               setPostLoginReturnView(view);

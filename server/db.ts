@@ -487,9 +487,11 @@ export function extractRealSeatsFromHallMap(mapRow: any): HallMapSeatSpec[] {
     try { return JSON.parse(mapRow.rows_json || '[]'); } catch { return []; }
   })();
   const explicitSeats: any[] = (() => {
+    if (Array.isArray(mapRow.seats)) return mapRow.seats;
     try { return JSON.parse(mapRow.seats_json || '[]'); } catch { return []; }
   })();
   const disabledSeats: string[] = (() => {
+    if (Array.isArray(mapRow.disabled_seats)) return mapRow.disabled_seats;
     try { return JSON.parse(mapRow.disabled_seats_json || '[]'); } catch { return []; }
   })();
 
@@ -1100,6 +1102,15 @@ export function initDatabase() {
       status TEXT NOT NULL DEFAULT 'on_sale' CHECK (status IN ('on_sale', 'paused', 'sold_out', 'cancelled', 'scheduled', 'closed'))
     );
 
+    CREATE TABLE IF NOT EXISTS session_tags (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      color TEXT NOT NULL DEFAULT 'violet',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS hall_seats (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
@@ -1614,6 +1625,7 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_hero_banners_active ON hero_banners(is_active, sort_order);
     CREATE INDEX IF NOT EXISTS idx_cms_versions_page ON cms_page_versions(page_slug, version_number);
     CREATE INDEX IF NOT EXISTS idx_faq_items_sort ON faq_items(is_active, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_session_tags_sess ON session_tags(session_id, sort_order, id);
   `);
 
   seedInitialDefaults();
@@ -2436,7 +2448,24 @@ function runNonDestructiveMigrations() {
     );
     CREATE INDEX IF NOT EXISTS idx_sms_campaigns_status ON sms_campaigns(status, next_retry_at);
     CREATE INDEX IF NOT EXISTS idx_sms_camp_rec_status ON sms_campaign_recipients(campaign_id, status);
+  `);
 
+  ensureColumn('hero_banners', 'event_id', 'INTEGER');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS event_slug_redirects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      old_slug TEXT UNIQUE NOT NULL,
+      new_slug TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_esr_old ON event_slug_redirects(old_slug);
+    CREATE INDEX IF NOT EXISTS idx_esr_event ON event_slug_redirects(event_id);
+    CREATE INDEX IF NOT EXISTS idx_hero_banners_event ON hero_banners(event_id);
+  `);
+
+  db.exec(`
     CREATE TABLE IF NOT EXISTS error_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       source TEXT NOT NULL DEFAULT 'backend',
@@ -2456,12 +2485,47 @@ function runNonDestructiveMigrations() {
     CREATE INDEX IF NOT EXISTS idx_error_logs_created ON error_logs(created_at);
     CREATE INDEX IF NOT EXISTS idx_error_logs_source_level ON error_logs(source, level);
   `);
+
+  // Phase 6: Unlimited independent multi-tags per session (non-destructive migration)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_tags (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id INTEGER NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      color TEXT NOT NULL DEFAULT 'violet',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_tags_sess ON session_tags(session_id, sort_order, id);
+  `);
+  const migratedFlag = db
+    .prepare(`SELECT value FROM system_config WHERE key = 'session_tags_migrated_v1'`)
+    .get() as { value: string } | undefined;
+  if (!migratedFlag || migratedFlag.value !== '1') {
+    const legacySessions = db
+      .prepare(
+        `SELECT s.id, s.badge_text, s.badge_color
+         FROM event_sessions s
+         WHERE s.badge_active = 1
+           AND TRIM(COALESCE(s.badge_text, '')) != ''
+           AND NOT EXISTS (SELECT 1 FROM session_tags st WHERE st.session_id = s.id)`
+      )
+      .all() as { id: number; badge_text: string; badge_color: string }[];
+    const insTag = db.prepare(`INSERT INTO session_tags (session_id, label, color, sort_order) VALUES (?, ?, ?, 0)`);
+    for (const ls of legacySessions) {
+      const cleanLabel = String(ls.badge_text || '').trim().slice(0, 64);
+      if (cleanLabel) {
+        insTag.run(ls.id, cleanLabel, normalizeTagColor(ls.badge_color));
+      }
+    }
+    db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('session_tags_migrated_v1', '1', datetime('now'))`).run();
+  }
 }
 
 function seedInitialDefaults() {
   const setCfg = db.prepare('INSERT OR IGNORE INTO system_config (key, value) VALUES (?, ?)');
   setCfg.run('app_version', '3.0.0');
-  setCfg.run('schema_version', '2026.12.11');
+  db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('schema_version', '2026.12.19-v4', datetime('now'))`).run();
   setCfg.run('installation_locked', '0');
   setCfg.run('seat_color_available', '#10B981');
   setCfg.run('seat_color_sold', '#EF4444');
@@ -3005,19 +3069,108 @@ export function generateUnique8DigitTicketNumber(orderId: number | null = null, 
 const DISCOUNT_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 /**
- * Generates a cryptographically strong, unambiguous, unique discount code (e.g. TKM-7K9P4X2M)
+ * Normalizes Persian (۰-۹) and Arabic-Indic (٠-٩) digits to ASCII 0-9 cleanly.
+ */
+export function normalizeDigitsToAscii(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+}
+
+const VALID_TAG_COLORS = new Set(['violet', 'rose', 'amber', 'emerald', 'sky', 'slate']);
+
+export function normalizeTagColor(raw: unknown): string {
+  const c = String(raw || 'violet').trim().toLowerCase();
+  return VALID_TAG_COLORS.has(c) ? c : 'violet';
+}
+
+export interface SessionTagRecord {
+  id: number;
+  session_id: number;
+  label: string;
+  color: string;
+  sort_order: number;
+  created_at?: string;
+}
+
+export function getSessionTags(sessionId: number): SessionTagRecord[] {
+  return db
+    .prepare(
+      `SELECT id, session_id, label, color, sort_order, created_at
+       FROM session_tags
+       WHERE session_id = ? AND TRIM(COALESCE(label, '')) != ''
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all(sessionId) as SessionTagRecord[];
+}
+
+export function attachTagsToSessions<T extends Record<string, any>>(sessions: T[]): (T & { tags: SessionTagRecord[] })[] {
+  if (!Array.isArray(sessions) || sessions.length === 0) return [];
+  const ids = Array.from(new Set(sessions.map((s) => Number(s.id)).filter((n) => Number.isFinite(n) && n > 0)));
+  if (ids.length === 0) return sessions.map((s) => ({ ...s, tags: [] }));
+  const ph = ids.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT id, session_id, label, color, sort_order, created_at
+       FROM session_tags
+       WHERE session_id IN (${ph}) AND TRIM(COALESCE(label, '')) != ''
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all(...ids) as SessionTagRecord[];
+  const bySess = new Map<number, SessionTagRecord[]>();
+  for (const r of rows) {
+    const sid = Number(r.session_id);
+    const list = bySess.get(sid) || [];
+    list.push({
+      ...r,
+      id: Number(r.id),
+      session_id: sid,
+      color: normalizeTagColor(r.color),
+      sort_order: Number(r.sort_order || 0),
+    });
+    bySess.set(sid, list);
+  }
+  return sessions.map((s) => ({ ...s, tags: bySess.get(Number(s.id)) || [] }));
+}
+
+export function syncSessionTags(
+  sessionId: number,
+  rawTags: Array<{ label?: unknown; color?: unknown; sort_order?: unknown }> | undefined | null
+): SessionTagRecord[] {
+  if (!Array.isArray(rawTags)) return getSessionTags(sessionId);
+  db.prepare(`DELETE FROM session_tags WHERE session_id = ?`).run(sessionId);
+  const ins = db.prepare(`INSERT INTO session_tags (session_id, label, color, sort_order) VALUES (?, ?, ?, ?)`);
+  let idx = 0;
+  for (const t of rawTags) {
+    if (!t || typeof t !== 'object') continue;
+    const label = String(t.label ?? '').trim().slice(0, 64);
+    if (!label) continue;
+    const color = normalizeTagColor(t.color);
+    const sortOrder = t.sort_order !== undefined && t.sort_order !== null ? Number(t.sort_order) : idx;
+    ins.run(sessionId, label, color, Number.isFinite(sortOrder) ? sortOrder : idx);
+    idx += 1;
+  }
+  return getSessionTags(sessionId);
+}
+
+/**
+ * Generates a strictly 6-character alphanumeric random discount code matching /^[A-Za-z0-9]{6}$/
  * verified against existing discounts in the database with automatic collision retry.
  */
-export function generateUniqueDiscountCode(prefix = 'TKM', length = 8): string {
+export function generateUniqueDiscountCode(prefix = '', length = 6): string {
+  const safeLen = Math.max(4, Number(length || 6));
   const existsStmt = db.prepare(`SELECT 1 FROM discounts WHERE UPPER(code) = ?`);
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    const bytes = crypto.randomBytes(length);
+    const bytes = crypto.randomBytes(safeLen);
     let body = '';
-    for (let i = 0; i < length; i += 1) {
+    for (let i = 0; i < safeLen; i += 1) {
       body += DISCOUNT_ALPHABET[bytes[i] % DISCOUNT_ALPHABET.length];
     }
-    const candidate = prefix ? `${prefix}-${body}` : body;
-    if (!existsStmt.get(candidate.toUpperCase())) {
+    const candidate = prefix ? `${prefix}${body}` : body;
+    if (/^[A-Za-z0-9]{6}$/.test(candidate) && !existsStmt.get(candidate.toUpperCase())) {
+      return candidate;
+    }
+    if (prefix && !existsStmt.get(candidate.toUpperCase())) {
       return candidate;
     }
   }

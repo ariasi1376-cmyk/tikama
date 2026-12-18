@@ -35,6 +35,7 @@ import {
 } from './server/auth.ts';
 import { buildCpanelInstallerZip, INSTALLER_ZIP_PATH } from './server/cpanelBuilder.ts';
 import {
+  attachTagsToSessions,
   buildVenueSnapshot,
   db,
   DB_PATH,
@@ -46,12 +47,14 @@ import {
   generateUniqueDiscountCode,
   generateUniqueSupportTicketCode,
   getEventPricingRules,
+  getSessionTags,
   getSystemSettingsMap,
   initDatabase,
   instantiateSessionSeatsFromSnapshot,
   maskSecret,
   normalizeSessionControls,
   resolveSafeNeshanUrl,
+  syncSessionTags,
   toJalaliDate,
   writeAuditLog,
   writeErrorLog,
@@ -62,6 +65,14 @@ import {
   sanitizeSeatsForCaller,
   syncEventArchiveStates,
 } from './server/extensions.ts';
+import {
+  attachSessionFillStats,
+  isEventSlugTaken,
+  normalizeCustomSlug,
+  resolveUniqueEventSlug,
+  syncEventHeroBanner,
+  validateCustomSlug,
+} from './server/slugAndBanner.ts';
 import { formatJalaliSessionDate } from './server/jalali.ts';
 import { getEffectiveTicketTemplate } from './server/pdfTicket.ts';
 import { getPaymentAdapter, listRegisteredPaymentAdapters } from './server/connect/paymentAdapters.ts';
@@ -103,7 +114,7 @@ backfillContactsFromDatabase();
 initSmsCampaignWorker();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 
 app.use(express.json({ limit: '4mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
@@ -599,8 +610,8 @@ app.post('/api/auth/otp-verify', (req, res) => {
   const code = normalizeDigitsToAscii(String(req.body?.code || '')).replace(/\s+/g, '');
   const firstName = String(req.body?.first_name || '').trim();
   const lastName = String(req.body?.last_name || '').trim();
-  const rawFullName = String(req.body?.full_name || '').trim();
-  const combinedName = `${firstName} ${lastName}`.trim() || rawFullName;
+  const rawFullName = String(req.body?.full_name || req.body?.name || '').trim();
+  const combinedName = rawFullName || `${firstName} ${lastName}`.trim();
 
   if (!mobile) {
     res.status(400).json({ error: 'شماره موبایل معتبر ایران وارد کنید.' });
@@ -672,11 +683,14 @@ app.post('/api/auth/otp-verify', (req, res) => {
         if (!userRow.is_active) {
           throw new Error('ACCOUNT_INACTIVE');
         }
-        if (!userRow.first_name && !userRow.last_name && firstName && lastName && (!userRow.full_name || userRow.full_name.startsWith('کاربر '))) {
+        if (combinedName && (!userRow.full_name || userRow.full_name.startsWith('کاربر '))) {
+          const nameParts = combinedName.split(/\s+/);
+          const fName = firstName || nameParts[0] || '';
+          const lName = lastName || (nameParts.length > 1 ? nameParts.slice(1).join(' ') : '');
           db.prepare(`UPDATE users SET first_name = ?, last_name = ?, full_name = ? WHERE id = ?`).run(
-            firstName,
-            lastName,
-            `${firstName} ${lastName}`.trim(),
+            fName,
+            lName,
+            combinedName,
             userRow.id
           );
         }
@@ -813,6 +827,16 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     .get(isNumeric ? Number(param) : param) as Record<string, unknown> | undefined;
 
   if (!event) {
+    if (!isNumeric) {
+      const normalizedParam = normalizeCustomSlug(param) || param.toLowerCase();
+      const redir = db
+        .prepare('SELECT new_slug FROM event_slug_redirects WHERE old_slug = ? OR old_slug = ? LIMIT 1')
+        .get(param, normalizedParam) as { new_slug: string } | undefined;
+      if (redir?.new_slug) {
+        res.json({ redirect_to: redir.new_slug, message: 'این رویداد به آدرس جدید منتقل شده است.' });
+        return;
+      }
+    }
     res.status(404).json({ error: 'رویداد مورد نظر یافت نشد.' });
     return;
   }
@@ -846,10 +870,15 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     )
     .all(event.id) as any[];
 
-  const sessions = sessionsRaw.map((s) => ({
-    ...s,
-    availability: evaluateSessionAvailability(s, null, { channel: 'online' }),
-  }));
+  const sessions = attachTagsToSessions(
+    attachSessionFillStats(
+      event,
+      sessionsRaw.map((s) => ({
+        ...s,
+        availability: evaluateSessionAvailability(s, null, { channel: 'online' }),
+      }))
+    )
+  );
 
   const reviews = db
     .prepare(
@@ -997,18 +1026,53 @@ app.get('/api/sessions/:id/seats', (req, res) => {
   }
 
   const event = db
-    .prepare('SELECT has_seat_map, hall_map_id, hall_map_snapshot_json FROM events WHERE id = ?')
-    .get(session.event_id) as { has_seat_map: number; hall_map_id: number | null; hall_map_snapshot_json: string } | undefined;
-  const isSeated = session.sale_type ? session.sale_type === 'seated' : Boolean(event?.has_seat_map);
-  if (isSeated) {
-    generateSeatsForSession(sessionId, session.price_toman, 6, 10);
+    .prepare('SELECT id, has_seat_map, hall_map_id, hall_map_snapshot_json FROM events WHERE id = ?')
+    .get(session.event_id) as { id: number; has_seat_map: number; hall_map_id: number | null; hall_map_snapshot_json: string } | undefined;
+
+  const existingSeatsCount = (db.prepare('SELECT COUNT(*) as c FROM hall_seats WHERE session_id = ?').get(sessionId) as { c: number }).c;
+  const resolvedMapId = Number(session.hall_map_id || event?.hall_map_id || 0) || null;
+  const isSeated =
+    existingSeatsCount > 0 ||
+    session.sale_type === 'seated' ||
+    (session.sale_type !== 'capacity' && (Boolean(event?.has_seat_map) || Boolean(resolvedMapId)));
+
+  if (isSeated && existingSeatsCount === 0) {
+    let hydrated = false;
+    const snapRawInit = session.hall_map_snapshot_json || event?.hall_map_snapshot_json || '';
+    if (snapRawInit) {
+      try {
+        const parsedInit = JSON.parse(snapRawInit);
+        const seatsSpec = extractRealSeatsFromHallMap(parsedInit);
+        if (seatsSpec.length > 0) {
+          instantiateSessionSeatsFromSnapshot(sessionId, seatsSpec, session.price_toman, [], getEventPricingRules(Number(session.event_id), Number(session.price_toman || 0)));
+          hydrated = true;
+        }
+      } catch {
+        hydrated = false;
+      }
+    }
+    if (!hydrated && resolvedMapId) {
+      const hmInit = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(resolvedMapId) as any;
+      if (hmInit) {
+        const seatsSpec = extractRealSeatsFromHallMap(hmInit);
+        if (seatsSpec.length > 0) {
+          instantiateSessionSeatsFromSnapshot(sessionId, seatsSpec, session.price_toman, [], getEventPricingRules(Number(session.event_id), Number(session.price_toman || 0)));
+          hydrated = true;
+        }
+      }
+    }
+    if (!hydrated) {
+      generateSeatsForSession(sessionId, session.price_toman, 6, 10);
+    }
   }
+
   const seats = sanitizeSeatsForCaller(sessionId, req.authUser);
   const availability = evaluateSessionAvailability(
     session,
     req.authUser,
     !caller || caller.role === 'customer' ? { channel: 'online' } : undefined
   );
+  const [sessionWithStats] = attachSessionFillStats(event || {}, [session]);
   const cfg = getSystemSettingsMap();
 
   let hallMapLayout: {
@@ -1031,19 +1095,22 @@ app.get('/api/sessions/:id/seats', (req, res) => {
   if (snapRaw) {
     try {
       const parsed = JSON.parse(snapRaw);
+      const aislesVal = parsed.aisles ?? (typeof parsed.aisles_json === 'string' ? JSON.parse(parsed.aisles_json || '[]') : []);
+      const rowsVal = parsed.rows ?? (typeof parsed.rows_json === 'string' ? JSON.parse(parsed.rows_json || '[]') : []);
+      const secsVal = parsed.sections ?? (typeof parsed.sections_json === 'string' ? JSON.parse(parsed.sections_json || '[]') : []);
       hallMapLayout = {
         stage_label: parsed.stage_label || 'صحنه اجرا / STAGE',
         canvas_width: Number(parsed.canvas_width || 960),
         canvas_height: Number(parsed.canvas_height || 620),
-        aisles: Array.isArray(parsed.aisles) ? parsed.aisles : [],
-        rows: Array.isArray(parsed.rows) ? parsed.rows : [],
-        sections: Array.isArray(parsed.sections) ? parsed.sections : [],
+        aisles: Array.isArray(aislesVal) ? aislesVal : [],
+        rows: Array.isArray(rowsVal) ? rowsVal : [],
+        sections: Array.isArray(secsVal) ? secsVal : [],
       };
     } catch {
       // keep default
     }
-  } else if (session.hall_map_id || event?.hall_map_id) {
-    const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(session.hall_map_id || event?.hall_map_id) as any;
+  } else if (resolvedMapId) {
+    const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(resolvedMapId) as any;
     if (hm) {
       hallMapLayout = {
         stage_label: hm.stage_label || 'صحنه اجرا / STAGE',
@@ -1056,8 +1123,9 @@ app.get('/api/sessions/:id/seats', (req, res) => {
     }
   }
 
+  const [sessionWithTags] = attachTagsToSessions([sessionWithStats || session]);
   res.json({
-    session,
+    session: sessionWithTags || sessionWithStats || session,
     hasSeatMap: isSeated,
     seats,
     aisles: hallMapLayout.aisles,
@@ -1077,11 +1145,19 @@ app.get('/api/sessions/:id/seats', (req, res) => {
 // =========================================================================
 
 app.post('/api/discounts/validate', (req, res) => {
-  const code = String(req.body?.code || '').trim().toUpperCase();
-  const eventId = Number(req.body?.eventId || 0);
-  const sessionId = Number(req.body?.sessionId || 0);
-  const seatIds: number[] = Array.isArray(req.body?.seatIds) ? req.body.seatIds.map(Number).filter((n: number) => n > 0) : [];
-  const qty = Math.max(1, Math.min(20, Number(req.body?.quantity || 1)));
+  const code = normalizeDigitsToAscii(String(req.body?.code || '')).trim().toUpperCase();
+  const eventId = Number(normalizeDigitsToAscii(String(req.body?.eventId ?? req.body?.event_id ?? 0)) || 0);
+  const sessionId = Number(normalizeDigitsToAscii(String(req.body?.sessionId ?? req.body?.session_id ?? 0)) || 0);
+  const rawSeatList = Array.isArray(req.body?.seatIds)
+    ? req.body.seatIds
+    : Array.isArray(req.body?.seat_ids)
+      ? req.body.seat_ids
+      : [];
+  const seatIds: number[] = rawSeatList
+    .map((x: unknown) => Number(normalizeDigitsToAscii(String(x ?? ''))))
+    .filter((n: number) => Number.isFinite(n) && n > 0);
+  const rawQty = Number(normalizeDigitsToAscii(String(req.body?.quantity ?? 1)));
+  const qty = Math.max(1, Math.min(20, Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1));
 
   if (!code) {
     res.status(400).json({ error: 'لطفاً کد تخفیف را وارد کنید.' });
@@ -1114,7 +1190,10 @@ app.post('/api/discounts/validate', (req, res) => {
 
   // Compute authoritative subtotal on Backend whenever sessionId is supplied (NEVER trust frontend prices!)
   let resolvedEventId = eventId;
-  let authoritativeSubtotal = Math.max(0, Number(req.body?.subtotal ?? req.body?.subtotalToman ?? 0));
+  const rawSubtotalInput = Number(
+    normalizeDigitsToAscii(req.body?.subtotal ?? req.body?.subtotalToman ?? req.body?.subtotal_toman ?? 0)
+  );
+  let authoritativeSubtotal = Math.max(0, Number.isFinite(rawSubtotalInput) ? Math.round(rawSubtotalInput) : 0);
   if (sessionId > 0) {
     const sess = db.prepare(`SELECT id, event_id, price_toman, sale_type FROM event_sessions WHERE id = ?`).get(sessionId) as
       | { id: number; event_id: number; price_toman: number; sale_type: string }
@@ -1135,7 +1214,11 @@ app.post('/api/discounts/validate', (req, res) => {
     }
   }
 
-  const check = validateDiscountRecord(d, resolvedEventId, req.authUser?.mobile || normalizeIranMobile(String(req.body?.buyerMobile || '')));
+  const check = validateDiscountRecord(
+    d,
+    resolvedEventId,
+    req.authUser?.mobile || normalizeIranMobile(String(req.body?.buyerMobile ?? req.body?.buyer_mobile ?? ''))
+  );
   if (!check.valid) {
     res.status(400).json({ error: check.error });
     return;
@@ -1144,9 +1227,16 @@ app.post('/api/discounts/validate', (req, res) => {
   const rawDiscountToman =
     d.type === 'percent' ? Math.round((authoritativeSubtotal * d.value) / 100) : Math.min(authoritativeSubtotal, d.value);
   const maxDiscToman = Math.max(0, Number(d.max_discount_toman || 0));
-  const discountToman = d.type === 'percent' && maxDiscToman > 0 ? Math.min(rawDiscountToman, maxDiscToman) : rawDiscountToman;
+  const discountToman = Math.max(
+    0,
+    Math.min(
+      authoritativeSubtotal,
+      d.type === 'percent' && maxDiscToman > 0 ? Math.min(rawDiscountToman, maxDiscToman) : rawDiscountToman
+    )
+  );
   const finalTotalToman = Math.max(0, authoritativeSubtotal - discountToman);
   res.json({
+    ok: true,
     valid: true,
     code: d.code,
     type: d.type,
@@ -1155,6 +1245,9 @@ app.post('/api/discounts/validate', (req, res) => {
     subtotalToman: authoritativeSubtotal,
     discountToman,
     finalTotalToman,
+    subtotal_toman: authoritativeSubtotal,
+    discount_toman: discountToman,
+    final_toman: finalTotalToman,
   });
 });
 
@@ -1191,10 +1284,10 @@ app.post('/api/orders', async (req, res) => {
   const cleanMobile = normalizeIranMobile(String(buyerMobile || ''));
   const cleanFirstName = String(buyerFirstName || '').trim();
   const cleanLastName = String(buyerLastName || '').trim();
-  const cleanFullName = `${cleanFirstName} ${cleanLastName}`.trim() || String(buyerName || '').trim();
+  const cleanFullName = String(buyerName || '').trim() || `${cleanFirstName} ${cleanLastName}`.trim();
 
   if (!sessionId || !cleanFullName || !cleanMobile) {
-    res.status(400).json({ error: 'نام، نام خانوادگی، شماره موبایل معتبر ایران و سانس الزامی هستند.' });
+    res.status(400).json({ error: 'نام، شماره موبایل معتبر ایران و سانس الزامی هستند.' });
     return;
   }
 
@@ -1318,8 +1411,9 @@ app.post('/api/orders', async (req, res) => {
 
       let discountToman = 0;
       let cleanCode = '';
-      if (discountCode) {
-        cleanCode = String(discountCode).trim().toUpperCase();
+      const rawDiscountInput = discountCode ?? (req.body?.discount_code as string | undefined);
+      if (rawDiscountInput && String(rawDiscountInput).trim()) {
+        cleanCode = normalizeDigitsToAscii(String(rawDiscountInput)).trim().toUpperCase();
         const disc = db.prepare(`SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1`).get(cleanCode) as
           | {
               id: number;
@@ -1342,8 +1436,16 @@ app.post('/api/orders', async (req, res) => {
         if (!check.valid) throw new Error(check.error);
         const rawDiscAmt = disc.type === 'percent' ? Math.round((subtotal * disc.value) / 100) : Math.min(subtotal, disc.value);
         const maxDiscCap = Math.max(0, Number(disc.max_discount_toman || 0));
-        discountToman = disc.type === 'percent' && maxDiscCap > 0 ? Math.min(rawDiscAmt, maxDiscCap) : rawDiscAmt;
-        db.prepare(`UPDATE discounts SET used_count = used_count + 1 WHERE id = ?`).run(disc.id);
+        discountToman = Math.max(
+          0,
+          Math.min(subtotal, disc.type === 'percent' && maxDiscCap > 0 ? Math.min(rawDiscAmt, maxDiscCap) : rawDiscAmt)
+        );
+        const updDisc = db
+          .prepare(`UPDATE discounts SET used_count = used_count + 1 WHERE id = ? AND (max_uses = 0 OR used_count < max_uses)`)
+          .run(disc.id);
+        if (updDisc.changes !== 1) {
+          throw new Error('سقف استفاده از این کد تخفیف به پایان رسیده است.');
+        }
       }
 
       const totalToman = Math.max(0, subtotal - discountToman);
@@ -1465,8 +1567,23 @@ app.post('/api/orders', async (req, res) => {
     });
 
     const result = createOrderTx.immediate();
+    const ordObj = result.order as Record<string, any>;
+    if (Number(ordObj.total_toman || 0) === 0 && ordObj.status === 'pending_payment') {
+      const settleZeroTx = db.transaction(() =>
+        finalizeOrderSettlementTx(
+          Number(ordObj.id),
+          'success',
+          String(ordObj.payment_authority || ''),
+          req.authUser ? { id: req.authUser.id, full_name: req.authUser.full_name } : null,
+          req.ip,
+          `FREE-${ordObj.order_number}`
+        )
+      );
+      const settled = settleZeroTx.immediate();
+      res.json({ ok: true, paid: true, ...settled });
+      return;
+    }
     if (finalPaymentMethod === 'online_gateway') {
-      const ordObj = result.order as Record<string, any>;
       const gwRow = ordObj.gateway_id
         ? (db.prepare('SELECT * FROM payment_gateways WHERE id = ?').get(ordObj.gateway_id) as Record<string, any> | undefined)
         : undefined;
@@ -2951,12 +3068,12 @@ app.post('/api/customer/favorites/:eventId', requireAuth, (req, res) => {
 });
 
 app.put('/api/customer/profile', requireAuth, (req, res) => {
-  const { first_name, last_name, full_name, email } = req.body || {};
+  const { first_name, last_name, full_name, name, email } = req.body || {};
   const fName = String(first_name || '').trim();
   const lName = String(last_name || '').trim();
-  const finalFull = `${fName} ${lName}`.trim() || String(full_name || '').trim();
+  const finalFull = String(full_name || name || '').trim() || `${fName} ${lName}`.trim();
   if (!finalFull) {
-    res.status(400).json({ error: 'نام و نام خانوادگی الزامی است.' });
+    res.status(400).json({ error: 'نام الزامی است.' });
     return;
   }
   const parts = finalFull.split(/\s+/);
@@ -3270,19 +3387,36 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
     res.status(400).json({ error: 'عنوان، دسته‌بندی، سالن و شهر رویداد الزامی هستند.' });
     return;
   }
-  const slug = (b.slug || `event-${Date.now()}`).toLowerCase().replace(/[^a-z0-9-]/g, '-');
-  const cover = b.cover_image || '/src/assets/images/hero_concert_stage_1796331385306.jpg';
+  const requestedSlugRaw = String(b.slug || '').trim();
+  let slug = '';
+  if (requestedSlugRaw) {
+    slug = normalizeCustomSlug(requestedSlugRaw);
+    const slugErr = validateCustomSlug(slug);
+    if (slugErr) {
+      res.status(400).json({ error: slugErr });
+      return;
+    }
+    if (isEventSlugTaken(slug)) {
+      res.status(409).json({ error: 'این آدرس اختصاصی قبلاً برای رویداد دیگری ثبت شده است.' });
+      return;
+    }
+  } else {
+    slug = resolveUniqueEventSlug(String(b.title));
+  }
+
+  const cover = String(b.cover_image || '/src/assets/images/hero_concert_stage_1796331385306.jpg').trim();
+  const poster = String(b.poster_image || cover).trim();
   const venueSnap = buildVenueSnapshot(b);
   const info = db
     .prepare(
       `INSERT INTO events (
-        title, slug, category_id, organizer, director, artists, cover_image, summary, description,
+        title, slug, category_id, organizer, director, artists, cover_image, poster_image, summary, description,
         venue_source, venue_name, complex_name, province, city, district, address, postal_code, venue_phone, venue_description,
         neshan_code, neshan_url, geo_lat, geo_lng, venue_snapshot_json,
         start_date, end_date, jalali_date_label, duration_minutes, age_limit,
         rules, contact_info, total_capacity, base_price_toman, commission_override_percent,
         has_seat_map, sale_status, is_featured, is_bestseller, is_recommended, is_special_offer, seo_title, seo_description
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       b.title,
@@ -3292,8 +3426,9 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
       b.director || '',
       b.artists || '',
       cover,
+      poster,
       b.summary || '',
-      b.description || b.summary || '',
+      b.description || '',
       venueSnap.venue_source,
       venueSnap.venue_name,
       venueSnap.complex_name,
@@ -3314,7 +3449,7 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
       b.jalali_date_label || toJalaliDate(new Date()),
       Number(b.duration_minutes || 90),
       b.age_limit || 'همه سنین',
-      b.rules || '۳۰ دقیقه قبل از شروع در سالن حضور داشته باشید.',
+      b.rules !== undefined ? String(b.rules).trim() : '',
       b.contact_info || venueSnap.venue_phone || '021-88901234',
       Number(b.total_capacity || 60),
       Number(b.base_price_toman || 350000),
@@ -3344,7 +3479,7 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
       b.first_session_title || 'سانس افتتاحیه',
       b.start_date || new Date().toISOString().slice(0, 10),
       b.jalali_date_label || toJalaliDate(new Date()),
-      b.start_time || '۲۰:۰۰',
+      b.start_time || '20:00',
       b.has_seat_map ? 60 : Number(b.total_capacity || 100),
       Number(b.base_price_toman || 350000),
       firstCtrl.access_status,
@@ -3358,8 +3493,12 @@ app.post('/api/admin/events', requireSuperAdmin, (req, res) => {
     generateSeatsForSession(Number(sInfo.lastInsertRowid), Number(b.base_price_toman || 350000), 6, 10);
   }
 
-  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_created', 'event', eventId, { title: b.title }, req.ip);
-  res.json({ ok: true, id: eventId });
+  if (b.show_in_slider && (cover || poster)) {
+    syncEventHeroBanner(eventId, true, String(b.title));
+  }
+
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'event_created', 'event', eventId, { title: b.title, slug }, req.ip);
+  res.json({ ok: true, id: eventId, slug });
 });
 
 app.put('/api/admin/events/:id/status', requireSuperAdmin, (req, res) => {
@@ -3453,7 +3592,7 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
         b.sale_ends_at || null,
         String(b.badge_text || ''),
         String(b.badge_color || 'violet'),
-        b.badge_text && b.badge_active !== false ? 1 : 0,
+        0,
         b.allow_late_rep_sale ? 1 : 0,
         ctrl.access_status,
         ctrl.rep_access_enabled,
@@ -3462,6 +3601,9 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
         ctrl.status
       );
     const sessionId = Number(info.lastInsertRowid);
+    if (Array.isArray(b.tags)) {
+      syncSessionTags(sessionId, b.tags);
+    }
     if (isSeated) {
       if (snapshotSeats && snapshotSeats.length > 0) {
         instantiateSessionSeatsFromSnapshot(sessionId, snapshotSeats, undefined, [], evRules);
@@ -3481,33 +3623,50 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
   const newSessionId = tx.immediate();
   syncEventArchiveStates(eventId);
   const createdSession = db.prepare('SELECT * FROM event_sessions WHERE id = ?').get(newSessionId) as any;
+  const createdTags = getSessionTags(newSessionId);
   writeAuditLog(
     req.authUser!.id,
     req.authUser!.full_name,
     'session_created',
     'session',
     newSessionId,
-    { eventId, title, access_status: ctrl.access_status, rep_access_enabled: ctrl.rep_access_enabled, online_sale_status: ctrl.online_sale_status },
+    { eventId, title, access_status: ctrl.access_status, rep_access_enabled: ctrl.rep_access_enabled, online_sale_status: ctrl.online_sale_status, tagsCount: createdTags.length },
     req.ip
   );
   res.json({
     ok: true,
     id: newSessionId,
-    session: createdSession ? { ...createdSession, availability: evaluateSessionAvailability(createdSession, req.authUser) } : null,
+    session: createdSession
+      ? { ...createdSession, tags: createdTags, availability: evaluateSessionAvailability(createdSession, req.authUser) }
+      : null,
   });
 });
 
 app.post('/api/admin/categories', requireSuperAdmin, (req, res) => {
-  const { name, slug } = req.body || {};
-  if (!name || !String(name).trim()) {
+  const { name, slug, icon, sort_order } = req.body || {};
+  const cleanName = String(name || '').trim();
+  if (!cleanName) {
     res.status(400).json({ error: 'نام دسته‌بندی الزامی است.' });
     return;
   }
-  const cleanSlug = String(slug || `cat-${Date.now()}`).toLowerCase().replace(/[^a-z0-9-]/g, '-');
-  const info = db.prepare(`INSERT INTO categories (name, slug, sort_order, is_active) VALUES (?, ?, 99, 1)`).run(String(name).trim(), cleanSlug);
-  const created = db.prepare('SELECT * FROM categories WHERE id = ?').get(Number(info.lastInsertRowid));
-  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'category_created', 'category', Number(info.lastInsertRowid), { name: String(name).trim(), slug: cleanSlug }, req.ip);
-  res.json({ ok: true, category: created });
+  const baseRawSlug = String(slug || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  let cleanSlug = baseRawSlug || `cat-${Date.now().toString(36)}`;
+  let suffix = 1;
+  while (db.prepare('SELECT 1 FROM categories WHERE slug = ?').get(cleanSlug)) {
+    cleanSlug = `${baseRawSlug || 'cat'}-${Date.now().toString(36)}-${suffix++}`;
+  }
+  const cleanIcon = String(icon || 'Ticket').trim() || 'Ticket';
+  const cleanSort = Number.isFinite(Number(sort_order)) ? Number(sort_order) : 99;
+  const info = db
+    .prepare(`INSERT INTO categories (name, slug, icon, sort_order, is_active) VALUES (?, ?, ?, ?, 1)`)
+    .run(cleanName, cleanSlug, cleanIcon, cleanSort);
+  const newId = Number(info.lastInsertRowid);
+  const created = db.prepare('SELECT * FROM categories WHERE id = ?').get(newId);
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'category_created', 'category', newId, { name: cleanName, slug: cleanSlug }, req.ip);
+  res.status(201).json({ ok: true, id: newId, category: created });
 });
 
 app.put('/api/admin/categories/:id', requireSuperAdmin, (req, res) => {
@@ -3918,7 +4077,7 @@ app.post('/api/admin/permission-groups', requireSuperAdmin, (req, res) => {
 // Discounts Management (Multi-Event Scope, Random Generator, Unlimited 0, Edit & Delete)
 app.get('/api/admin/discounts/generate-code', requireSuperAdmin, (_req, res) => {
   try {
-    const code = generateUniqueDiscountCode('TKM', 8);
+    const code = generateUniqueDiscountCode('', 6);
     res.json({ code });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'خطا در تولید کد تخفیف' });
@@ -3985,9 +4144,9 @@ app.get('/api/admin/discounts', requireSuperAdmin, (_req, res) => {
 
 app.post('/api/admin/discounts', requireSuperAdmin, (req, res) => {
   const b = req.body || {};
-  const cleanCode = String(b.code || '').trim().toUpperCase();
+  const cleanCode = normalizeDigitsToAscii(String(b.code || '')).trim().toUpperCase();
   const discType = b.type === 'fixed' ? 'fixed' : 'percent';
-  const discValue = Number(b.value || 0);
+  const discValue = Number(normalizeDigitsToAscii(b.value ?? 0));
 
   if (cleanCode.length < 2 || !Number.isFinite(discValue) || discValue <= 0) {
     res.status(400).json({ error: 'کد تخفیف معتبر و مقدار مثبت الزامی است.' });
@@ -4012,9 +4171,9 @@ app.post('/api/admin/discounts', requireSuperAdmin, (req, res) => {
     return;
   }
 
-  const maxUses = Math.max(0, Number(b.max_uses ?? 0));
-  const maxDiscountToman = Math.max(0, Number(b.max_discount_toman ?? 0));
-  const perCustomerLimit = Math.max(0, Number(b.per_customer_limit ?? 0));
+  const maxUses = Math.max(0, Number(normalizeDigitsToAscii(b.max_uses ?? 0)) || 0);
+  const maxDiscountToman = Math.max(0, Number(normalizeDigitsToAscii(b.max_discount_toman ?? 0)) || 0);
+  const perCustomerLimit = Math.max(0, Number(normalizeDigitsToAscii(b.per_customer_limit ?? 0)) || 0);
   const isActive = b.is_active === false || b.is_active === 0 ? 0 : 1;
 
   try {
@@ -4087,9 +4246,10 @@ app.put('/api/admin/discounts/:id', requireSuperAdmin, (req, res) => {
     return;
   }
 
-  const cleanCode = b.code !== undefined ? String(b.code).trim().toUpperCase() : existing.code;
+  const cleanCode =
+    b.code !== undefined ? normalizeDigitsToAscii(String(b.code)).trim().toUpperCase() : existing.code;
   const discType = b.type !== undefined ? (b.type === 'fixed' ? 'fixed' : 'percent') : existing.type;
-  const discValue = b.value !== undefined ? Number(b.value) : Number(existing.value);
+  const discValue = b.value !== undefined ? Number(normalizeDigitsToAscii(b.value)) : Number(existing.value);
 
   if (cleanCode.length < 2 || !Number.isFinite(discValue) || discValue <= 0) {
     res.status(400).json({ error: 'کد تخفیف معتبر و مقدار مثبت الزامی است.' });
@@ -4114,11 +4274,16 @@ app.put('/api/admin/discounts/:id', requireSuperAdmin, (req, res) => {
     return;
   }
 
-  const maxUses = b.max_uses !== undefined ? Math.max(0, Number(b.max_uses)) : Number(existing.max_uses ?? 0);
+  const maxUses =
+    b.max_uses !== undefined ? Math.max(0, Number(normalizeDigitsToAscii(b.max_uses)) || 0) : Number(existing.max_uses ?? 0);
   const maxDiscountToman =
-    b.max_discount_toman !== undefined ? Math.max(0, Number(b.max_discount_toman)) : Math.max(0, Number(existing.max_discount_toman ?? 0));
+    b.max_discount_toman !== undefined
+      ? Math.max(0, Number(normalizeDigitsToAscii(b.max_discount_toman)) || 0)
+      : Math.max(0, Number(existing.max_discount_toman ?? 0));
   const perCustomerLimit =
-    b.per_customer_limit !== undefined ? Math.max(0, Number(b.per_customer_limit)) : Number(existing.per_customer_limit ?? 0);
+    b.per_customer_limit !== undefined
+      ? Math.max(0, Number(normalizeDigitsToAscii(b.per_customer_limit)) || 0)
+      : Number(existing.per_customer_limit ?? 0);
   const startsAt = b.starts_at !== undefined ? b.starts_at || null : existing.starts_at;
   const endsAt = b.ends_at !== undefined ? b.ends_at || null : existing.ends_at;
   const isActive = b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active;
@@ -5118,6 +5283,27 @@ app.delete('/api/admin/error-logs', requireSuperAdmin, (_req, res) => {
   res.json({ ok: true, deleted: info.changes });
 });
 
+// Permanent HTTP 301 Redirects for renamed /shows/<old_slug> URLs before SPA middleware
+app.get(/^\/shows\/([^/?#]+)(\/.*)?$/, (req, res, next) => {
+  const rawSlug = decodeURIComponent(String(req.params[0] || '')).trim();
+  const trailing = String(req.params[1] || '');
+  if (!rawSlug || /^\d+$/.test(rawSlug)) {
+    next();
+    return;
+  }
+  const normalized = normalizeCustomSlug(rawSlug) || rawSlug.toLowerCase();
+  const redir = db
+    .prepare('SELECT new_slug FROM event_slug_redirects WHERE old_slug = ? OR old_slug = ? LIMIT 1')
+    .get(rawSlug, normalized) as { new_slug: string } | undefined;
+  if (redir?.new_slug && redir.new_slug !== rawSlug) {
+    const qIdx = req.originalUrl.indexOf('?');
+    const qs = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+    res.redirect(301, `/shows/${encodeURIComponent(redir.new_slug)}${trailing}${qs}`);
+    return;
+  }
+  next();
+});
+
 // Unknown /api/* routes return JSON 404 instead of SPA HTML fallback
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'مسیر API یافت نشد.' });
@@ -5154,7 +5340,7 @@ app.use((err: any, req: express.Request, res: express.Response, _next: express.N
 async function startServer() {
   // Ensure release/TIKAMA-INSTALLER.zip exists without overwriting a full ZIP when dist/ is absent
   const startupDistDir = path.resolve(process.cwd(), 'dist');
-  if (fs.existsSync(startupDistDir) || !fs.existsSync(INSTALLER_ZIP_PATH)) {
+  if (process.env.TIKAMA_SKIP_AUTO_ZIP !== '1' && (fs.existsSync(startupDistDir) || !fs.existsSync(INSTALLER_ZIP_PATH))) {
     buildCpanelInstallerZip().catch(() => {});
   }
 

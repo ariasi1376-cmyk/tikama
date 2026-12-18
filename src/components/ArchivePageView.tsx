@@ -1,6 +1,6 @@
 import { Archive, ArrowRight, Calendar, ChevronLeft, ChevronRight, MapPin, Search, SlidersHorizontal, Ticket, X } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
-import { apiRequest, formatNumberFa } from '../lib/api';
+import { apiRequest, formatNumberFa, normalizeMediaUrl, toPersianDigits } from '../lib/api';
 import type { EventItem } from '../types/tikama';
 
 interface ArchiveCategoryStat {
@@ -281,12 +281,21 @@ export const ArchivePageView: React.FC<ArchivePageViewProps> = ({ onOpenEvent, o
                     className="group relative aspect-[3/4] w-full rounded-2xl overflow-hidden bg-[#121620] text-right transition-all duration-200 hover:-translate-y-0.5 hover:shadow-2xl focus-visible:outline-2 focus-visible:outline-[#3B6BFF] cursor-pointer"
                   >
                     {posterSrc ? (
-                      <img
-                        src={posterSrc}
-                        alt={ev.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover grayscale-[20%] group-hover:grayscale-0 transition-all duration-500 ease-out group-hover:scale-[1.03]"
-                      />
+                      <>
+                        <img
+                          src={normalizeMediaUrl(posterSrc)}
+                          alt=""
+                          aria-hidden="true"
+                          referrerPolicy="no-referrer"
+                          className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-35 pointer-events-none"
+                        />
+                        <img
+                          src={normalizeMediaUrl(posterSrc)}
+                          alt={ev.title}
+                          referrerPolicy="no-referrer"
+                          className="relative z-[1] w-full h-full object-contain grayscale-[20%] group-hover:grayscale-0 transition-all duration-500 ease-out group-hover:scale-[1.02]"
+                        />
+                      </>
                     ) : (
                       <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#161B28] to-[#090B10] text-[#8F99AD]">
                         <Ticket className="w-9 h-9" />
@@ -312,7 +321,7 @@ export const ArchivePageView: React.FC<ArchivePageViewProps> = ({ onOpenEvent, o
                         {(ev.last_session_jalali || ev.jalali_date_label) && (
                           <span className="shrink-0 hidden sm:inline-flex items-center gap-1 text-[10px] text-slate-400 tabular-nums">
                             <Calendar className="w-3 h-3" />
-                            {ev.last_session_jalali || ev.jalali_date_label}
+                            {toPersianDigits(ev.last_session_jalali || ev.jalali_date_label)}
                           </span>
                         )}
                       </div>

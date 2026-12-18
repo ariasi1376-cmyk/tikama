@@ -220,6 +220,84 @@ export function brandAssetUrl(url: string | undefined, version: number | undefin
   return `${url}${sep}v=${version || 1}`;
 }
 
+export function normalizeMediaUrl(raw: string | null | undefined): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^(https?:\/\/|data:|blob:)/i.test(s)) return s;
+  if (s.startsWith('//')) return `https:${s}`;
+  return s.startsWith('/') ? s : `/${s.replace(/^\.?\//, '')}`;
+}
+
+export const RESERVED_EVENT_SLUGS = new Set([
+  'admin',
+  'salers',
+  'sales',
+  'rep',
+  'reps',
+  'seller',
+  'sellers',
+  'scanner',
+  'api',
+  'uploads',
+  'assets',
+  'install',
+  'installer',
+  'shows',
+  'events',
+  'event',
+  'account',
+  'profile',
+  'login',
+  'logout',
+  'auth',
+  'checkout',
+  'payment',
+  'payments',
+  'contact',
+  'about',
+  'faq',
+  'rules',
+  'terms',
+  'privacy',
+  'archive',
+  'past-events',
+  'ticket',
+  'tickets',
+  'support',
+  'blog',
+  'news',
+  'superadmin',
+  'payment-result',
+  'public',
+  'storage',
+  'sitemap',
+  'robots',
+]);
+
+export function normalizeCustomSlugClient(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/[^a-z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function validateCustomSlugClient(slug: string): string | null {
+  if (!slug) return null; // Empty means auto-generate on save
+  if (slug.length < 2 || slug.length > 90) {
+    return 'آدرس اختصاصی باید بین ۲ تا ۹۰ کاراکتر باشد.';
+  }
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+    return 'آدرس اختصاصی فقط می‌تواند شامل حروف کوچک انگلیسی، اعداد و خط تیره (-) باشد.';
+  }
+  if (RESERVED_EVENT_SLUGS.has(slug)) {
+    return 'این آدرس جزء مسیرهای رزروشده سیستم است و قابل انتخاب نیست.';
+  }
+  return null;
+}
+
 export function applyBrandIdentityToDocument(brand: BrandSettings) {
   const root = document.documentElement;
   if (brand.primary_color) root.style.setProperty('--tikama-primary', brand.primary_color);

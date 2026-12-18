@@ -1,6 +1,6 @@
 import { ArrowLeft, Calendar, Flame, MapPin, Search, Ticket, X } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { apiRequest, formatNumberFa } from '../lib/api';
+import { apiRequest, formatNumberFa, normalizeMediaUrl, toPersianDigits } from '../lib/api';
 import type {
   BestsellerItem,
   BrandSettings,
@@ -313,9 +313,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                       }}
                       className="w-full px-3.5 py-2.5 flex items-center gap-3 text-right hover:bg-slate-50 dark:hover:bg-white/[0.04] transition cursor-pointer"
                     >
-                      <div className="w-10 h-13 rounded-lg overflow-hidden bg-[#181D2B] shrink-0">
+                      <div className="w-10 h-13 rounded-lg overflow-hidden bg-[#181D2B] shrink-0 flex items-center justify-center">
                         {thumb ? (
-                          <img src={thumb} alt={item.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                          <img src={normalizeMediaUrl(thumb)} alt={item.title} referrerPolicy="no-referrer" className="w-full h-full object-contain" />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center text-[#8F99AD]">
                             <Ticket className="w-4 h-4" />
@@ -552,14 +552,23 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   onClick={() => onOpenEvent(ev)}
                   className="group relative aspect-[3/4] w-full rounded-2xl overflow-hidden bg-[#121620] text-right transition-all duration-200 hover:-translate-y-0.5 hover:shadow-2xl focus-visible:outline-2 focus-visible:outline-[#3B6BFF] cursor-pointer"
                 >
-                  {/* Full-bleed proportional portrait poster */}
+                  {/* Aspect-Preserving Poster with Subtle Ambient Frame */}
                   {posterSrc ? (
-                    <img
-                      src={posterSrc}
-                      alt={ev.title}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.035]"
-                    />
+                    <>
+                      <img
+                        src={normalizeMediaUrl(posterSrc)}
+                        alt=""
+                        aria-hidden="true"
+                        referrerPolicy="no-referrer"
+                        className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-35 pointer-events-none"
+                      />
+                      <img
+                        src={normalizeMediaUrl(posterSrc)}
+                        alt={ev.title}
+                        referrerPolicy="no-referrer"
+                        className="relative z-[1] w-full h-full object-contain transition-transform duration-500 ease-out group-hover:scale-[1.025]"
+                      />
+                    </>
                   ) : (
                     <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#181E2E] to-[#090B10] text-[#8F99AD]">
                       <Ticket className="w-10 h-10" />
@@ -641,13 +650,13 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
                   {/* Poster Thumbnail */}
                   {bestsellers.showImage && (
-                    <div className="w-11 h-14 sm:w-12 sm:h-16 rounded-xl overflow-hidden bg-slate-200 dark:bg-[#090B10] shrink-0">
+                    <div className="w-11 h-14 sm:w-12 sm:h-16 rounded-xl overflow-hidden bg-slate-200 dark:bg-[#090B10] shrink-0 flex items-center justify-center">
                       {item.cover_image ? (
                         <img
-                          src={item.cover_image}
+                          src={normalizeMediaUrl(item.cover_image)}
                           alt={item.event_title}
                           referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-300"
                         />
                       ) : (
                         <div className="w-full h-full flex items-center justify-center text-slate-400">
@@ -668,7 +677,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                       <span className="truncate">{item.venue_name}</span>
                       {item.city && <span>· {item.city}</span>}
                       {item.next_session_label && (
-                        <span className="hidden sm:inline tabular-nums text-slate-400">· {item.next_session_label}</span>
+                        <span className="hidden sm:inline tabular-nums text-slate-400">· {toPersianDigits(item.next_session_label)}</span>
                       )}
                     </div>
                   </div>
@@ -748,12 +757,21 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     className="group relative aspect-[3/4] w-full rounded-2xl overflow-hidden bg-[#121620] text-right transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl cursor-pointer"
                   >
                     {posterSrc ? (
-                      <img
-                        src={posterSrc}
-                        alt={ev.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover grayscale-[25%] group-hover:grayscale-0 transition-all duration-500 group-hover:scale-[1.03]"
-                      />
+                      <>
+                        <img
+                          src={normalizeMediaUrl(posterSrc)}
+                          alt=""
+                          aria-hidden="true"
+                          referrerPolicy="no-referrer"
+                          className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-35 pointer-events-none"
+                        />
+                        <img
+                          src={normalizeMediaUrl(posterSrc)}
+                          alt={ev.title}
+                          referrerPolicy="no-referrer"
+                          className="relative z-[1] w-full h-full object-contain grayscale-[25%] group-hover:grayscale-0 transition-all duration-500 group-hover:scale-[1.02]"
+                        />
+                      </>
                     ) : (
                       <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#161B28] to-[#090B10] text-[#8F99AD]">
                         <Ticket className="w-9 h-9" />
@@ -766,7 +784,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         {(ev.last_session_jalali || ev.jalali_date_label) && (
                           <span className="inline-flex items-center gap-1 tabular-nums truncate">
                             <Calendar className="w-3 h-3 shrink-0" />
-                            {ev.last_session_jalali || ev.jalali_date_label}
+                            {toPersianDigits(ev.last_session_jalali || ev.jalali_date_label)}
                           </span>
                         )}
                       </div>
@@ -833,7 +851,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               {brand.brand_name}
             </div>
             <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
-              {brand.slogan} · {brand.contact_phone} · {brand.contact_email}
+              {brand.slogan} · {toPersianDigits(brand.contact_phone)} · {brand.contact_email}
             </p>
             <p className="text-xs text-[#8F99AD] dark:text-[#667085]">
               {brand.contact_address}

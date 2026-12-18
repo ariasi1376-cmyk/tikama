@@ -204,12 +204,28 @@ function tikama_handle_admin_events_routes(
         if ($name === '') {
             tikama_json_response(400, ['error' => 'نام دسته‌بندی الزامی است.']);
         }
-        $slug = trim((string)($b['slug'] ?? '')) ?: tikama_slugify($name);
-        $icon = trim((string)($b['icon'] ?? 'Ticket'));
-        $sort = (int)($b['sort_order'] ?? 0);
+        $rawSlug = trim((string)($b['slug'] ?? ''));
+        $baseSlug = $rawSlug !== '' ? strtolower(trim(preg_replace('/[^a-z0-9-]+/i', '-', $rawSlug) ?? '', '-')) : tikama_slugify($name);
+        if ($baseSlug === '' || strpos($baseSlug, 'event-') === 0) {
+            $baseSlug = 'cat-' . bin2hex(random_bytes(3));
+        }
+        $slug = $baseSlug;
+        $chkSlug = $pdo->prepare('SELECT 1 FROM categories WHERE slug = ? LIMIT 1');
+        $suffix = 1;
+        while (true) {
+            $chkSlug->execute([$slug]);
+            if (!$chkSlug->fetch()) {
+                break;
+            }
+            $slug = $baseSlug . '-' . (++$suffix);
+        }
+        $icon = trim((string)($b['icon'] ?? 'Ticket')) ?: 'Ticket';
+        $sort = isset($b['sort_order']) ? (int)$b['sort_order'] : 99;
         $pdo->prepare('INSERT INTO categories (name, slug, icon, sort_order, is_active) VALUES (?, ?, ?, ?, 1)')
             ->execute([$name, $slug, $icon, $sort]);
-        tikama_json_response(201, ['ok' => true, 'id' => (int)$pdo->lastInsertId()]);
+        $cid = (int)$pdo->lastInsertId();
+        $catRow = $pdo->query("SELECT * FROM categories WHERE id = {$cid} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        tikama_json_response(201, ['ok' => true, 'id' => $cid, 'category' => $catRow]);
     }
 
     if ($method === 'PUT' && preg_match('#^/api/admin/categories/(\d+)$#', $path, $m)) {
@@ -389,13 +405,53 @@ function tikama_handle_admin_events_routes(
         tikama_json_response(200, ['events' => $events, 'categories' => $cats]);
     }
 
+    if ($method === 'GET' && $path === '/api/admin/events/check-slug') {
+        tikama_require_super_admin($authUser);
+        $raw = trim((string)($_GET['slug'] ?? ''));
+        $excludeId = !empty($_GET['excludeEventId']) ? (int)$_GET['excludeEventId'] : null;
+        if ($raw === '') {
+            tikama_json_response(200, ['valid' => true, 'available' => true, 'normalized' => '', 'url_preview' => '/shows/']);
+        }
+        $normalized = tikama_normalize_custom_slug($raw);
+        $err = tikama_validate_custom_slug($normalized);
+        if ($err !== null || $normalized === '') {
+            tikama_json_response(200, [
+                'valid' => false,
+                'available' => false,
+                'normalized' => $normalized,
+                'error' => $err ?: 'آدرس اختصاصی معتبر نیست.',
+                'url_preview' => '/shows/' . $normalized,
+            ]);
+        }
+        $taken = tikama_is_event_slug_taken($pdo, $normalized, $excludeId);
+        tikama_json_response(200, [
+            'valid' => true,
+            'available' => !$taken,
+            'normalized' => $normalized,
+            'error' => $taken ? 'این آدرس قبلاً برای رویداد دیگری استفاده شده است.' : null,
+            'url_preview' => '/shows/' . $normalized,
+        ]);
+    }
+
     if ($method === 'POST' && $path === '/api/admin/events') {
         $u = tikama_require_super_admin($authUser);
         $b = tikama_json_body();
         if (empty($b['title']) || empty($b['category_id']) || empty($b['venue_name']) || empty($b['city'])) {
             tikama_json_response(400, ['error' => 'عنوان، دسته‌بندی، سالن و شهر رویداد الزامی هستند.']);
         }
-        $slug = trim((string)($b['slug'] ?? '')) ?: (tikama_slugify((string)$b['title']) . '-' . bin2hex(random_bytes(2)));
+        $rawSlug = trim((string)($b['slug'] ?? ''));
+        if ($rawSlug !== '') {
+            $slug = tikama_normalize_custom_slug($rawSlug);
+            $slugErr = tikama_validate_custom_slug($slug);
+            if ($slugErr !== null || $slug === '') {
+                tikama_json_response(400, ['error' => $slugErr ?: 'آدرس اختصاصی رویداد معتبر نیست.']);
+            }
+            if (tikama_is_event_slug_taken($pdo, $slug)) {
+                tikama_json_response(409, ['error' => 'این آدرس اختصاصی قبلاً برای رویداد دیگری ثبت شده است.']);
+            }
+        } else {
+            $slug = tikama_resolve_unique_event_slug($pdo, (string)$b['title']);
+        }
         $cover = (string)($b['cover_image'] ?? '/assets/aistudio/placeholder.jpg');
         $hallMapId = !empty($b['hall_map_id']) ? (int)$b['hall_map_id'] : null;
         $hallMap = $hallMapId ? $pdo->query("SELECT * FROM hall_maps WHERE id = {$hallMapId}")->fetch(PDO::FETCH_ASSOC) : null;
@@ -441,7 +497,7 @@ function tikama_handle_admin_events_routes(
                 $jalaliLabel,
                 (int)($b['duration_minutes'] ?? 90),
                 (string)($b['age_limit'] ?? 'همه سنین'),
-                (string)($b['rules'] ?? '۳۰ دقیقه قبل از شروع در سالن حضور داشته باشید.'),
+                trim((string)($b['rules'] ?? '')),
                 (string)($b['contact_info'] ?? ($b['venue_phone'] ?? '021-88901234')),
                 (int)($b['total_capacity'] ?? ($hallMap['total_seats'] ?? 60)),
                 $basePrice,
@@ -460,8 +516,8 @@ function tikama_handle_admin_events_routes(
             $sType = $hasSeatMap ? 'seated' : 'capacity';
             $cap = $hasSeatMap ? (!empty($hallSeatsTpl) ? count($hallSeatsTpl) : 60) : max(1, (int)($b['total_capacity'] ?? 100));
             $pdo->prepare(
-                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, sale_type, hall_map_id, access_status, rep_access_enabled, online_sale_status, timer_enabled, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, access_status, rep_access_enabled, online_sale_status, timer_enabled, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             )->execute([
                 $eventId,
                 (string)($b['first_session_title'] ?? 'سانس افتتاحیه'),
@@ -472,6 +528,7 @@ function tikama_handle_admin_events_routes(
                 $basePrice,
                 $sType,
                 $hallMapId,
+                $hallMap ? json_encode($hallMap, JSON_UNESCAPED_UNICODE) : null,
                 in_array(($b['access_status'] ?? ''), ['draft', 'reps_only', 'public'], true) ? $b['access_status'] : 'public',
                 isset($b['rep_access_enabled']) ? ((int)!empty($b['rep_access_enabled'])) : 1,
                 in_array(($b['online_sale_status'] ?? ''), ['disabled', 'scheduled', 'active', 'paused', 'sold_out'], true) ? $b['online_sale_status'] : 'active',
@@ -494,9 +551,12 @@ function tikama_handle_admin_events_routes(
                     }
                 }
             }
+            if (!empty($b['show_in_slider'])) {
+                tikama_sync_event_hero_banner($pdo, $eventId, true, trim((string)$b['title']));
+            }
             $pdo->commit();
-            tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'event_created', 'event', $eventId, ['title' => $b['title']]);
-            tikama_json_response(201, ['ok' => true, 'id' => $eventId]);
+            tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'event_created', 'event', $eventId, ['title' => $b['title'], 'slug' => $slug]);
+            tikama_json_response(201, ['ok' => true, 'id' => $eventId, 'slug' => $slug]);
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
@@ -535,7 +595,19 @@ function tikama_handle_admin_events_routes(
         if (empty($ev['title']) || empty($ev['category_id']) || empty($ev['venue_name']) || empty($ev['city'])) {
             tikama_json_response(400, ['error' => 'اطلاعات پایه مرحله اول (عنوان، دسته‌بندی، سالن و شهر) کامل نیست.']);
         }
-        $slug = trim((string)($ev['slug'] ?? '')) ?: tikama_slugify((string)$ev['title']) . '-' . bin2hex(random_bytes(2));
+        $rawSlug = trim((string)($ev['slug'] ?? ''));
+        if ($rawSlug !== '') {
+            $slug = tikama_normalize_custom_slug($rawSlug);
+            $slugErr = tikama_validate_custom_slug($slug);
+            if ($slugErr !== null || $slug === '') {
+                tikama_json_response(400, ['error' => $slugErr ?: 'آدرس اختصاصی رویداد معتبر نیست.']);
+            }
+            if (tikama_is_event_slug_taken($pdo, $slug)) {
+                tikama_json_response(409, ['error' => 'این آدرس اختصاصی قبلاً برای رویداد دیگری ثبت شده است.']);
+            }
+        } else {
+            $slug = tikama_resolve_unique_event_slug($pdo, (string)$ev['title']);
+        }
         $hallMapId = !empty($ev['hall_map_id']) ? (int)$ev['hall_map_id'] : null;
         $hallMap = $hallMapId ? $pdo->query("SELECT * FROM hall_maps WHERE id = {$hallMapId}")->fetch(PDO::FETCH_ASSOC) : null;
         $mapSnapshot = $hallMap ? json_encode($hallMap, JSON_UNESCAPED_UNICODE) : null;
@@ -544,8 +616,8 @@ function tikama_handle_admin_events_routes(
         $pdo->beginTransaction();
         try {
             $pdo->prepare(
-                'INSERT INTO events (title, slug, category_id, organizer, director, artists, cover_image, poster_image, summary, description, summary_html, description_html, pre_show_notice_html, hall_map_id, hall_map_snapshot_json, venue_name, complex_name, province, city, district, address, venue_phone, neshan_code, neshan_url, start_date, end_date, jalali_date_label, total_capacity, base_price_toman, has_seat_map, sale_status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO events (title, slug, category_id, organizer, director, artists, cover_image, poster_image, summary, description, summary_html, description_html, pre_show_notice_html, rules, hall_map_id, hall_map_snapshot_json, venue_name, complex_name, province, city, district, address, venue_phone, neshan_code, neshan_url, start_date, end_date, jalali_date_label, total_capacity, base_price_toman, has_seat_map, sale_status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             )->execute([
                 trim((string)$ev['title']),
                 $slug,
@@ -556,10 +628,11 @@ function tikama_handle_admin_events_routes(
                 (string)($ev['cover_image'] ?? '/assets/aistudio/placeholder.jpg'),
                 (string)($ev['poster_image'] ?? ($ev['cover_image'] ?? '')),
                 (string)($ev['summary'] ?? ''),
-                (string)($ev['description'] ?? ($ev['summary'] ?? '')),
+                (string)($ev['description'] ?? ''),
                 tikama_sanitize_html((string)($ev['summary_html'] ?? '')),
                 tikama_sanitize_html((string)($ev['description_html'] ?? '')),
                 tikama_sanitize_html((string)($ev['pre_show_notice_html'] ?? '')),
+                trim((string)($ev['rules'] ?? '')),
                 $hallMapId,
                 $mapSnapshot,
                 trim((string)$ev['venue_name']),
@@ -597,12 +670,18 @@ function tikama_handle_admin_events_routes(
                 $sType = ($s['sale_type'] ?? ($hallMap ? 'seated' : 'capacity')) === 'capacity' ? 'capacity' : 'seated';
                 $cap = $sType === 'seated' && !empty($hallSeatsTemplate) ? count($hallSeatsTemplate) : max(1, (int)($s['capacity'] ?? 100));
                 $sPrice = (int)($s['price_toman'] ?? $basePrice);
+                $jDate = (string)($s['jalali_date'] ?? tikama_to_jalali_date());
+                $sTime = (string)($s['start_time'] ?? '20:00');
+                $sTitle = trim((string)($s['title'] ?? ''));
+                if ($sTitle === '') {
+                    $sTitle = 'سانس ' . $jDate . ' ساعت ' . $sTime;
+                }
                 $insSess->execute([
                     $eventId,
-                    (string)($s['title'] ?? 'سانس اول'),
+                    $sTitle,
                     (string)($s['session_date'] ?? date('Y-m-d')),
-                    (string)($s['jalali_date'] ?? tikama_to_jalali_date()),
-                    (string)($s['start_time'] ?? '20:00'),
+                    $jDate,
+                    $sTime,
                     (string)($s['end_time'] ?? ''),
                     $cap,
                     $sPrice,
@@ -613,6 +692,9 @@ function tikama_handle_admin_events_routes(
                     (string)($s['online_sale_status'] ?? 'active'),
                 ]);
                 $sid = (int)$pdo->lastInsertId();
+                if (is_array($s['tags'] ?? null)) {
+                    tikama_sync_session_tags($pdo, $sid, $s['tags']);
+                }
                 if ($sType === 'seated' && !empty($hallSeatsTemplate)) {
                     foreach ($hallSeatsTemplate as $st) {
                         $insSeat->execute([
@@ -627,7 +709,10 @@ function tikama_handle_admin_events_routes(
             if (!empty($b['draftId'])) {
                 $pdo->prepare('DELETE FROM event_drafts WHERE id = ?')->execute([(int)$b['draftId']]);
             }
-            tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'event_wizard_committed', 'event', $eventId, ['title' => $ev['title']]);
+            if (!empty($ev['show_in_slider'])) {
+                tikama_sync_event_hero_banner($pdo, $eventId, true, trim((string)$ev['title']));
+            }
+            tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'event_wizard_committed', 'event', $eventId, ['title' => $ev['title'], 'slug' => $slug]);
             $pdo->commit();
             tikama_json_response(201, ['ok' => true, 'eventId' => $eventId, 'slug' => $slug]);
         } catch (Throwable $e) {
@@ -646,23 +731,66 @@ function tikama_handle_admin_events_routes(
             tikama_json_response(404, ['error' => 'رویداد یافت نشد.']);
         }
         $ev['issued_tickets_count'] = (int)$pdo->query("SELECT COUNT(*) FROM tickets WHERE event_id = {$id} AND deleted_at IS NULL")->fetchColumn();
-        tikama_json_response(200, ['event' => $ev]);
+        $bRow = $pdo->query("SELECT id, is_active, title, target_url FROM hero_banners WHERE event_id = {$id} ORDER BY id ASC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        $ev['show_in_slider'] = $bRow && (int)($bRow['is_active'] ?? 0) === 1;
+        $ev['linked_banner'] = $bRow ?: null;
+        $sStmt = $pdo->prepare(
+            'SELECT s.*, (SELECT COUNT(*) FROM tickets t WHERE t.session_id = s.id AND t.deleted_at IS NULL) AS issued_tickets_count
+             FROM event_sessions s WHERE s.event_id = ? ORDER BY s.session_date ASC, s.start_time ASC'
+        );
+        $sStmt->execute([$id]);
+        $sessRows = tikama_attach_session_tags($pdo, $sStmt->fetchAll(PDO::FETCH_ASSOC));
+        tikama_json_response(200, ['event' => $ev, 'sessions' => $sessRows]);
     }
 
     if ($method === 'PUT' && preg_match('#^/api/admin/events/(\d+)$#', $path, $m)) {
         $u = tikama_require_super_admin($authUser);
         $id = (int)$m[1];
+        $existing = $pdo->query("SELECT * FROM events WHERE id = {$id} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if (!$existing) {
+            tikama_json_response(404, ['error' => 'رویداد یافت نشد.']);
+        }
         $b = tikama_json_body();
+        $prevSlug = (string)($existing['slug'] ?? '');
+        $prevTitle = (string)($existing['title'] ?? '');
+
+        if (array_key_exists('slug', $b)) {
+            $rawSlug = trim((string)($b['slug'] ?? ''));
+            if ($rawSlug !== '') {
+                $normSlug = tikama_normalize_custom_slug($rawSlug);
+                $slugErr = tikama_validate_custom_slug($normSlug);
+                if ($slugErr !== null || $normSlug === '') {
+                    tikama_json_response(400, ['error' => $slugErr ?: 'آدرس اختصاصی رویداد معتبر نیست.']);
+                }
+                if ($normSlug !== $prevSlug && tikama_is_event_slug_taken($pdo, $normSlug, $id)) {
+                    tikama_json_response(409, ['error' => 'این آدرس اختصاصی قبلاً برای رویداد دیگری ثبت شده است.']);
+                }
+                $b['slug'] = $normSlug;
+            } else {
+                unset($b['slug']);
+            }
+        }
+
         $strCols = ['title', 'slug', 'organizer', 'director', 'artists', 'cover_image', 'poster_image', 'promo_video_url', 'summary', 'description', 'venue_name', 'complex_name', 'province', 'city', 'district', 'address', 'postal_code', 'venue_phone', 'venue_description', 'neshan_code', 'neshan_url', 'start_date', 'end_date', 'jalali_date_label', 'age_limit', 'rules', 'contact_info', 'sale_status', 'seo_title', 'seo_description'];
         $htmlCols = ['summary_html', 'description_html', 'pre_show_notice_html'];
         $intCols = ['category_id', 'duration_minutes', 'total_capacity', 'base_price_toman', 'has_seat_map', 'is_featured', 'is_bestseller', 'is_recommended', 'is_special_offer', 'exclude_from_bestsellers', 'hall_map_id'];
+
+        $hallMapRow = null;
+        $mapExplicit = array_key_exists('hall_map_id', $b) || array_key_exists('has_seat_map', $b);
+        $nextMapId = array_key_exists('hall_map_id', $b) ? (!empty($b['hall_map_id']) ? (int)$b['hall_map_id'] : null) : (!empty($existing['hall_map_id']) ? (int)$existing['hall_map_id'] : null);
+        if ($mapExplicit && $nextMapId) {
+            $hallMapRow = $pdo->query("SELECT * FROM hall_maps WHERE id = {$nextMapId} LIMIT 1")->fetch(PDO::FETCH_ASSOC) ?: null;
+            if ($hallMapRow && !array_key_exists('has_seat_map', $b)) {
+                $b['has_seat_map'] = 1;
+            }
+        }
 
         $sets = [];
         $vals = [];
         foreach ($strCols as $c) {
             if (array_key_exists($c, $b)) {
                 $sets[] = "`{$c}` = ?";
-                $vals[] = (string)$b[$c];
+                $vals[] = trim((string)$b[$c]);
             }
         }
         foreach ($htmlCols as $hc) {
@@ -677,12 +805,50 @@ function tikama_handle_admin_events_routes(
                 $vals[] = $b[$ic] === null || $b[$ic] === '' ? null : (int)$b[$ic];
             }
         }
+        if ($hallMapRow) {
+            $sets[] = '`hall_map_snapshot_json` = ?';
+            $vals[] = json_encode($hallMapRow, JSON_UNESCAPED_UNICODE);
+        }
         if (!empty($sets)) {
             $vals[] = $id;
             $pdo->prepare('UPDATE events SET ' . implode(', ', $sets) . ' WHERE id = ?')->execute($vals);
         }
-        tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'event_updated', 'event', $id);
-        tikama_json_response(200, ['ok' => true]);
+
+        $nextSlug = (string)($b['slug'] ?? $prevSlug);
+        if ($prevSlug !== '' && $nextSlug !== '' && $prevSlug !== $nextSlug) {
+            tikama_record_slug_redirect($pdo, $id, $prevSlug, $nextSlug);
+        }
+
+        if ($mapExplicit && $hallMapRow && (!array_key_exists('has_seat_map', $b) || !empty($b['has_seat_map']))) {
+            $seatsTpl = tikama_extract_hall_seats($hallMapRow);
+            $snapJson = json_encode($hallMapRow, JSON_UNESCAPED_UNICODE);
+            $sessRows = $pdo->query("SELECT id, price_toman FROM event_sessions WHERE event_id = {$id}")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($sessRows as $sr) {
+                $sid = (int)$sr['id'];
+                $tCnt = (int)$pdo->query("SELECT COUNT(*) FROM tickets WHERE session_id = {$sid} AND deleted_at IS NULL")->fetchColumn();
+                if ($tCnt === 0) {
+                    $pdo->exec("DELETE FROM hall_seats WHERE session_id = {$sid}");
+                    $pdo->prepare('UPDATE event_sessions SET sale_type = \'seated\', hall_map_id = ?, hall_map_snapshot_json = ?, capacity = ? WHERE id = ?')
+                        ->execute([$nextMapId, $snapJson, !empty($seatsTpl) ? count($seatsTpl) : 60, $sid]);
+                    if (!empty($seatsTpl)) {
+                        $insSeat = $pdo->prepare('INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation) VALUES (?, ?, ?, ?, ?, ?, \'available\', ?, ?, ?, ?, ?, ?, ?, ?)');
+                        $sPrice = (int)($sr['price_toman'] ?? $existing['base_price_toman'] ?? 0);
+                        foreach ($seatsTpl as $st) {
+                            $insSeat->execute([$sid, $st['section_name'], $st['row_label'], $st['seat_number'], $st['seat_code'], $sPrice, $st['pos_x'], $st['pos_y'], $st['section_color'], $st['is_guest_zone'], $st['row_id'], $st['section_id'], $st['seat_size'], $st['rotation']]);
+                        }
+                    }
+                }
+            }
+        }
+
+        $sliderChoice = array_key_exists('show_in_slider', $b) ? (bool)$b['show_in_slider'] : null;
+        tikama_sync_event_hero_banner($pdo, $id, $sliderChoice, $prevTitle);
+
+        tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'event_updated', 'event', $id, ['slug' => $nextSlug]);
+        $updatedEv = $pdo->query("SELECT * FROM events WHERE id = {$id} LIMIT 1")->fetch(PDO::FETCH_ASSOC) ?: [];
+        $bRow = $pdo->query("SELECT id, is_active FROM hero_banners WHERE event_id = {$id} ORDER BY id ASC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        $updatedEv['show_in_slider'] = $bRow && (int)($bRow['is_active'] ?? 0) === 1;
+        tikama_json_response(200, ['ok' => true, 'event' => $updatedEv]);
     }
 
     if ($method === 'PUT' && preg_match('#^/api/admin/events/(\d+)/status$#', $path, $m)) {
@@ -739,16 +905,17 @@ function tikama_handle_admin_events_routes(
             $params[] = $evId;
         }
         if ($search !== '') {
-            $where[] = '(s.title LIKE ? OR e.title LIKE ?)';
+            $where[] = '(s.title LIKE ? OR s.jalali_date LIKE ? OR s.start_time LIKE ? OR e.title LIKE ?)';
             $lk = '%' . $search . '%';
-            array_push($params, $lk, $lk);
+            array_push($params, $lk, $lk, $lk, $lk);
         }
         $stmt = $pdo->prepare(
             'SELECT s.*, e.title AS event_title FROM event_sessions s JOIN events e ON e.id = s.event_id
              WHERE ' . implode(' AND ', $where) . ' ORDER BY s.session_date DESC, s.start_time ASC'
         );
         $stmt->execute($params);
-        tikama_json_response(200, ['sessions' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $sessRows = tikama_attach_session_tags($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
+        tikama_json_response(200, ['sessions' => $sessRows]);
     }
 
     if ($method === 'POST' && preg_match('#^/api/admin/events/(\d+)/sessions$#', $path, $m)) {
@@ -765,16 +932,22 @@ function tikama_handle_admin_events_routes(
         $saleType = (($b['sale_type'] ?? ($hallMap ? 'seated' : 'capacity')) === 'capacity') ? 'capacity' : 'seated';
         $cap = ($saleType === 'seated' && !empty($seatsTpl)) ? count($seatsTpl) : max(1, (int)($b['capacity'] ?? 100));
         $price = (int)($b['price_toman'] ?? $ev['base_price_toman'] ?? 0);
+        $jDate = (string)($b['jalali_date'] ?? tikama_to_jalali_date());
+        $sTime = (string)($b['start_time'] ?? '20:00');
+        $sTitle = trim((string)($b['title'] ?? ''));
+        if ($sTitle === '') {
+            $sTitle = 'سانس ' . $jDate . ' ساعت ' . $sTime;
+        }
 
         $pdo->prepare(
             'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, access_status, online_sale_status, status)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
         )->execute([
             $evId,
-            (string)($b['title'] ?? 'سانس جدید'),
+            $sTitle,
             (string)($b['session_date'] ?? date('Y-m-d')),
-            (string)($b['jalali_date'] ?? tikama_to_jalali_date()),
-            (string)($b['start_time'] ?? '20:00'),
+            $jDate,
+            $sTime,
             (string)($b['end_time'] ?? ''),
             $cap,
             $price,
@@ -785,13 +958,20 @@ function tikama_handle_admin_events_routes(
             (string)($b['online_sale_status'] ?? 'active'),
         ]);
         $sid = (int)$pdo->lastInsertId();
+        if (is_array($b['tags'] ?? null)) {
+            tikama_sync_session_tags($pdo, $sid, $b['tags']);
+        }
         if ($saleType === 'seated' && !empty($seatsTpl)) {
             $insSeat = $pdo->prepare('INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation) VALUES (?, ?, ?, ?, ?, ?, \'available\', ?, ?, ?, ?, ?, ?, ?, ?)');
             foreach ($seatsTpl as $st) {
                 $insSeat->execute([$sid, $st['section_name'], $st['row_label'], $st['seat_number'], $st['seat_code'], $price, $st['pos_x'], $st['pos_y'], $st['section_color'], $st['is_guest_zone'], $st['row_id'], $st['section_id'], $st['seat_size'], $st['rotation']]);
             }
         }
-        tikama_json_response(201, ['ok' => true, 'id' => $sid]);
+        $createdSess = $pdo->query("SELECT * FROM event_sessions WHERE id = {$sid} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if ($createdSess) {
+            $createdSess = tikama_attach_session_tags($pdo, [$createdSess])[0];
+        }
+        tikama_json_response(201, ['ok' => true, 'id' => $sid, 'session' => $createdSess ?: null]);
     }
 
     if ($method === 'PUT' && preg_match('#^/api/admin/sessions/(\d+)$#', $path, $m)) {
@@ -816,7 +996,14 @@ function tikama_handle_admin_events_routes(
             $vals[] = $sid;
             $pdo->prepare('UPDATE event_sessions SET ' . implode(', ', $sets) . ' WHERE id = ?')->execute($vals);
         }
-        tikama_json_response(200, ['ok' => true]);
+        if (isset($b['tags']) && is_array($b['tags'])) {
+            tikama_sync_session_tags($pdo, $sid, $b['tags']);
+        }
+        $updSess = $pdo->query("SELECT * FROM event_sessions WHERE id = {$sid} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if ($updSess) {
+            $updSess = tikama_attach_session_tags($pdo, [$updSess])[0];
+        }
+        tikama_json_response(200, ['ok' => true, 'session' => $updSess ?: null]);
     }
 
     if ($method === 'DELETE' && preg_match('#^/api/admin/sessions/(\d+)$#', $path, $m)) {
@@ -847,6 +1034,12 @@ function tikama_handle_admin_events_routes(
             $orig['access_status'], $orig['rep_access_enabled'], $orig['online_sale_status'],
         ]);
         $newSid = (int)$pdo->lastInsertId();
+        $origTagsStmt = $pdo->prepare("SELECT label, color, sort_order FROM session_tags WHERE session_id = ? AND TRIM(COALESCE(label, '')) != '' ORDER BY sort_order ASC, id ASC");
+        $origTagsStmt->execute([$sid]);
+        $origTags = $origTagsStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (!empty($origTags)) {
+            tikama_sync_session_tags($pdo, $newSid, $origTags);
+        }
         $seats = $pdo->query("SELECT * FROM hall_seats WHERE session_id = {$sid}")->fetchAll(PDO::FETCH_ASSOC);
         $ins = $pdo->prepare('INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
         foreach ($seats as $st) {
@@ -854,6 +1047,64 @@ function tikama_handle_admin_events_routes(
             $ins->execute([$newSid, $st['section_name'], $st['row_label'], $st['seat_number'], $st['seat_code'], $st['price_toman'], $stStatus, $st['pos_x'], $st['pos_y'], $st['section_color'], $st['is_guest_zone'], $st['row_id'], $st['section_id'], $st['seat_size'], $st['rotation']]);
         }
         tikama_json_response(201, ['ok' => true, 'id' => $newSid]);
+    }
+
+    // 6B. Independent Unlimited Session Tags CRUD
+    if (preg_match('#^/api/admin/sessions/(\d+)/tags(?:/(\d+))?$#', $path, $m)) {
+        tikama_require_super_admin($authUser);
+        $sid = (int)$m[1];
+        $tagId = isset($m[2]) ? (int)$m[2] : 0;
+        $exists = $pdo->query("SELECT id FROM event_sessions WHERE id = {$sid} LIMIT 1")->fetchColumn();
+        if (!$exists) {
+            tikama_json_response(404, ['error' => 'سانس یافت نشد.']);
+        }
+        if ($method === 'GET' && $tagId === 0) {
+            $rows = tikama_attach_session_tags($pdo, [['id' => $sid]])[0]['tags'] ?? [];
+            tikama_json_response(200, ['tags' => $rows]);
+        }
+        if ($method === 'POST' && $tagId === 0) {
+            $b = tikama_json_body();
+            $label = mb_substr(trim((string)($b['label'] ?? '')), 0, 64);
+            if ($label === '') {
+                tikama_json_response(400, ['error' => 'عنوان تگ نمی‌تواند خالی باشد.']);
+            }
+            $color = tikama_normalize_tag_color($b['color'] ?? 'violet');
+            $maxSort = (int)$pdo->query("SELECT COALESCE(MAX(sort_order), -1) FROM session_tags WHERE session_id = {$sid}")->fetchColumn();
+            $sort = isset($b['sort_order']) ? (int)$b['sort_order'] : ($maxSort + 1);
+            $pdo->prepare('INSERT INTO session_tags (session_id, label, color, sort_order) VALUES (?, ?, ?, ?)')->execute([$sid, $label, $color, $sort]);
+            $newTagId = (int)$pdo->lastInsertId();
+            $tagRow = $pdo->query("SELECT * FROM session_tags WHERE id = {$newTagId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+            $rows = tikama_attach_session_tags($pdo, [['id' => $sid]])[0]['tags'] ?? [];
+            tikama_json_response(201, ['ok' => true, 'tag' => $tagRow, 'tags' => $rows]);
+        }
+        if ($method === 'PUT' && $tagId > 0) {
+            $existingTag = $pdo->prepare('SELECT * FROM session_tags WHERE id = ? AND session_id = ? LIMIT 1');
+            $existingTag->execute([$tagId, $sid]);
+            $tagObj = $existingTag->fetch(PDO::FETCH_ASSOC);
+            if (!$tagObj) {
+                tikama_json_response(404, ['error' => 'تگ مورد نظر یافت نشد.']);
+            }
+            $b = tikama_json_body();
+            $nextLabel = array_key_exists('label', $b) ? mb_substr(trim((string)$b['label']), 0, 64) : (string)$tagObj['label'];
+            if ($nextLabel === '') {
+                tikama_json_response(400, ['error' => 'عنوان تگ نمی‌تواند خالی باشد.']);
+            }
+            $nextColor = array_key_exists('color', $b) ? tikama_normalize_tag_color($b['color']) : tikama_normalize_tag_color($tagObj['color'] ?? 'violet');
+            $nextSort = array_key_exists('sort_order', $b) ? (int)$b['sort_order'] : (int)($tagObj['sort_order'] ?? 0);
+            $pdo->prepare('UPDATE session_tags SET label = ?, color = ?, sort_order = ? WHERE id = ? AND session_id = ?')->execute([$nextLabel, $nextColor, $nextSort, $tagId, $sid]);
+            $tagRow = $pdo->query("SELECT * FROM session_tags WHERE id = {$tagId} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+            $rows = tikama_attach_session_tags($pdo, [['id' => $sid]])[0]['tags'] ?? [];
+            tikama_json_response(200, ['ok' => true, 'tag' => $tagRow, 'tags' => $rows]);
+        }
+        if ($method === 'DELETE' && $tagId > 0) {
+            $del = $pdo->prepare('DELETE FROM session_tags WHERE id = ? AND session_id = ?');
+            $del->execute([$tagId, $sid]);
+            if ($del->rowCount() === 0) {
+                tikama_json_response(404, ['error' => 'تگ مورد نظر یافت نشد.']);
+            }
+            $rows = tikama_attach_session_tags($pdo, [['id' => $sid]])[0]['tags'] ?? [];
+            tikama_json_response(200, ['ok' => true, 'tags' => $rows]);
+        }
     }
 
     // 7. Pricing, Locks, Announcements, Content Blocks, Ticket Templates & Preview PDF
@@ -1751,18 +2002,21 @@ function tikama_handle_admin_events_routes(
     if (($method === 'GET' || $method === 'POST') && $path === '/api/admin/discounts/generate-code') {
         tikama_require_super_admin($authUser);
         $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        $code = 'TKM';
-        for ($attempt = 0; $attempt < 20; $attempt++) {
-            $cand = 'TKM';
-            for ($i = 0; $i < 8; $i++) {
+        $code = '';
+        for ($attempt = 0; $attempt < 40; $attempt++) {
+            $cand = '';
+            for ($i = 0; $i < 6; $i++) {
                 $cand .= $alphabet[random_int(0, strlen($alphabet) - 1)];
             }
-            $chk = $pdo->prepare('SELECT 1 FROM discounts WHERE code = ? LIMIT 1');
-            $chk->execute([$cand]);
+            $chk = $pdo->prepare('SELECT 1 FROM discounts WHERE UPPER(code) = ? LIMIT 1');
+            $chk->execute([strtoupper($cand)]);
             if (!$chk->fetch()) {
                 $code = $cand;
                 break;
             }
+        }
+        if ($code === '' || !preg_match('/^[A-Za-z0-9]{6}$/', $code)) {
+            tikama_json_response(500, ['error' => 'امکان تولید کد تخفیف ۶ کاراکتری یکتا فراهم نشد.']);
         }
         tikama_json_response(200, ['code' => $code]);
     }
@@ -1770,9 +2024,9 @@ function tikama_handle_admin_events_routes(
     if ($method === 'POST' && $path === '/api/admin/discounts') {
         tikama_require_super_admin($authUser);
         $b = tikama_json_body();
-        $code = strtoupper(trim((string)($b['code'] ?? '')));
+        $code = strtoupper(trim(tikama_digits_ascii((string)($b['code'] ?? ''))));
         $discType = (($b['type'] ?? 'percent') === 'fixed') ? 'fixed' : 'percent';
-        $discVal = (int)round((float)($b['value'] ?? 0));
+        $discVal = (int)round((float)tikama_digits_ascii((string)($b['value'] ?? '0')));
         if (strlen($code) < 2 || $discVal <= 0) {
             tikama_json_response(400, ['error' => 'کد تخفیف معتبر و مقدار مثبت الزامی است.']);
         }
@@ -1786,9 +2040,9 @@ function tikama_handle_admin_events_routes(
         if (!$appliesAll && empty($rawEvIds)) {
             tikama_json_response(400, ['error' => 'حداقل یک رویداد انتخاب کنید یا گزینه «همه رویدادها» را فعال نمایید.']);
         }
-        $maxUses = max(0, (int)($b['max_uses'] ?? 0));
-        $maxDiscountToman = max(0, (int)($b['max_discount_toman'] ?? 0));
-        $perCustLimit = max(0, (int)($b['per_customer_limit'] ?? 0));
+        $maxUses = max(0, (int)tikama_digits_ascii((string)($b['max_uses'] ?? '0')));
+        $maxDiscountToman = max(0, (int)tikama_digits_ascii((string)($b['max_discount_toman'] ?? '0')));
+        $perCustLimit = max(0, (int)tikama_digits_ascii((string)($b['per_customer_limit'] ?? '0')));
         $isActive = (!array_key_exists('is_active', $b) || !empty($b['is_active'])) ? 1 : 0;
         $endsAt = !empty($b['ends_at']) ? (string)$b['ends_at'] : (!empty($b['expires_at']) ? (string)$b['expires_at'] : null);
 
@@ -1863,15 +2117,21 @@ function tikama_handle_admin_events_routes(
                 tikama_audit_log($pdo, (int)$authUser['id'], (string)$authUser['full_name'], 'discount_toggle', 'discount', $dId, ['is_active' => $nextActive]);
                 tikama_json_response(200, ['ok' => true, 'is_active' => $nextActive]);
             }
-            $code = array_key_exists('code', $b) ? strtoupper(trim((string)$b['code'])) : (string)$existing['code'];
+            $code = array_key_exists('code', $b) ? strtoupper(trim(tikama_digits_ascii((string)$b['code']))) : (string)$existing['code'];
             $discType = array_key_exists('type', $b) ? (($b['type'] === 'fixed') ? 'fixed' : 'percent') : (string)$existing['type'];
-            $discVal = array_key_exists('value', $b) ? (int)round((float)$b['value']) : (int)$existing['value'];
+            $discVal = array_key_exists('value', $b) ? (int)round((float)tikama_digits_ascii((string)$b['value'])) : (int)$existing['value'];
+            if (strlen($code) < 2 || $discVal <= 0) {
+                tikama_json_response(400, ['error' => 'کد تخفیف معتبر و مقدار مثبت الزامی است.']);
+            }
+            if ($discType === 'percent' && $discVal > 100) {
+                tikama_json_response(400, ['error' => 'درصد تخفیف نمی‌تواند بیشتر از ۱۰۰ باشد.']);
+            }
             $rawEvIds = is_array($b['event_ids'] ?? null)
                 ? array_values(array_unique(array_filter(array_map('intval', $b['event_ids']), fn ($n) => $n > 0)))
                 : $pdo->query("SELECT event_id FROM discount_events WHERE discount_id = {$dId}")->fetchAll(PDO::FETCH_COLUMN);
             $appliesAll = array_key_exists('applies_to_all_events', $b) ? (bool)$b['applies_to_all_events'] : ((int)$existing['applies_to_all_events'] === 1);
             $endsAt = array_key_exists('ends_at', $b) ? ($b['ends_at'] ?: null) : (array_key_exists('expires_at', $b) ? ($b['expires_at'] ?: null) : $existing['ends_at']);
-            $maxDiscountToman = array_key_exists('max_discount_toman', $b) ? max(0, (int)$b['max_discount_toman']) : max(0, (int)($existing['max_discount_toman'] ?? 0));
+            $maxDiscountToman = array_key_exists('max_discount_toman', $b) ? max(0, (int)tikama_digits_ascii((string)$b['max_discount_toman'])) : max(0, (int)($existing['max_discount_toman'] ?? 0));
             $pdo->beginTransaction();
             try {
                 $pdo->prepare('UPDATE discounts SET code = ?, type = ?, value = ?, max_discount_toman = ?, event_id = ?, applies_to_all_events = ?, max_uses = ?, per_customer_limit = ?, starts_at = ?, ends_at = ?, is_active = ? WHERE id = ?')
@@ -1882,8 +2142,8 @@ function tikama_handle_admin_events_routes(
                         $maxDiscountToman,
                         (!$appliesAll && count($rawEvIds) === 1) ? (int)$rawEvIds[0] : null,
                         $appliesAll ? 1 : 0,
-                        array_key_exists('max_uses', $b) ? max(0, (int)$b['max_uses']) : (int)$existing['max_uses'],
-                        array_key_exists('per_customer_limit', $b) ? max(0, (int)$b['per_customer_limit']) : (int)$existing['per_customer_limit'],
+                        array_key_exists('max_uses', $b) ? max(0, (int)tikama_digits_ascii((string)$b['max_uses'])) : (int)$existing['max_uses'],
+                        array_key_exists('per_customer_limit', $b) ? max(0, (int)tikama_digits_ascii((string)$b['per_customer_limit'])) : (int)$existing['per_customer_limit'],
                         array_key_exists('starts_at', $b) ? ($b['starts_at'] ?: null) : $existing['starts_at'],
                         $endsAt,
                         array_key_exists('is_active', $b) ? (!empty($b['is_active']) ? 1 : 0) : (int)$existing['is_active'],

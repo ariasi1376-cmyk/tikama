@@ -250,6 +250,17 @@ CREATE TABLE IF NOT EXISTS event_sessions (
   CONSTRAINT fk_sess_event FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS session_tags (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  session_id BIGINT UNSIGNED NOT NULL,
+  label VARCHAR(64) NOT NULL,
+  color VARCHAR(32) NOT NULL DEFAULT 'violet',
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_session_tags_sess (session_id, sort_order, id),
+  CONSTRAINT fk_stag_session FOREIGN KEY (session_id) REFERENCES event_sessions(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS hall_seats (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   session_id BIGINT UNSIGNED NOT NULL,
@@ -780,9 +791,10 @@ CREATE TABLE IF NOT EXISTS event_content_blocks (
 
 CREATE TABLE IF NOT EXISTS hero_banners (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  event_id BIGINT UNSIGNED NULL,
   title VARCHAR(255) NOT NULL,
   subtitle TEXT,
-  button_text VARCHAR(120) DEFAULT 'مشاهده جزئیات',
+  button_text VARCHAR(120) DEFAULT 'مشاهده',
   target_url VARCHAR(255) DEFAULT '',
   desktop_image_url VARCHAR(255) DEFAULT '',
   mobile_image_url VARCHAR(255) DEFAULT '',
@@ -797,7 +809,8 @@ CREATE TABLE IF NOT EXISTS hero_banners (
   starts_at DATETIME NULL,
   ends_at DATETIME NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_hero_banners_event (event_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS ticket_templates (
@@ -1070,7 +1083,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
   ('app_version', '4.0.0'),
-  ('schema_version', '2026.12.17-v3'),
+  ('schema_version', '2026.12.19-v4'),
   ('timezone', 'Asia/Tehran'),
   ('default_site_fee_percent', '5');
 
@@ -1178,6 +1191,17 @@ CREATE TABLE IF NOT EXISTS error_logs (
   INDEX idx_error_logs_source_level (source, level)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS event_slug_redirects (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  event_id BIGINT UNSIGNED NOT NULL,
+  old_slug VARCHAR(190) NOT NULL UNIQUE,
+  new_slug VARCHAR(190) NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_esr_old (old_slug),
+  INDEX idx_esr_event (event_id),
+  CONSTRAINT fk_esr_event FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 INSERT IGNORE INTO cms_pages (slug, title, page_type, content, draft_title, draft_content, seo_title, seo_description, is_published, current_version, published_by_name) VALUES
   ('about', 'درباره تیکاما', 'page', '<p>تیکاما پلتفرم مستقل و نسل جدید فروش بلیت و مدیریت رویدادهای فرهنگی، هنری و سرگرمی است.</p>', 'درباره تیکاما', '<p>تیکاما پلتفرم مستقل و نسل جدید فروش بلیت و مدیریت رویدادهای فرهنگی، هنری و سرگرمی است.</p>', 'درباره تیکاما | پلتفرم فروش بلیت', 'آشنایی با ماموریت و معماری مستقل تیکاما', 1, 1, 'سیستم'),
   ('terms', 'قوانین و مقررات خرید بلیت', 'page', '<p>تمامی بلیت‌های صادرشده در تیکاما دارای شناسه یکتا و QR Code اختصاصی هستند.</p>', 'قوانین و مقررات خرید بلیت', '<p>تمامی بلیت‌های صادرشده در تیکاما دارای شناسه یکتا و QR Code اختصاصی هستند.</p>', 'قوانین و مقررات | تیکاما', 'شرایط خرید، استرداد و حضور در رویدادهای تیکاما', 1, 1, 'سیستم'),
@@ -1200,6 +1224,28 @@ INSERT IGNORE INTO system_config (config_key, config_value) VALUES
   ('seat_color_sold', '#EF4444'),
   ('seat_color_guest', '#8B5CF6'),
   ('pre_payment_warning_text', 'بعد از پرداخت امکان کنسلی و جابجایی نیست.\n\n● قبل از پرداخت VPN را خاموش کنید.');
+
+CREATE TABLE IF NOT EXISTS session_tags (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  session_id BIGINT UNSIGNED NOT NULL,
+  label VARCHAR(64) NOT NULL,
+  color VARCHAR(32) NOT NULL DEFAULT 'violet',
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_session_tags_sess (session_id, sort_order, id),
+  CONSTRAINT fk_stag2_session FOREIGN KEY (session_id) REFERENCES event_sessions(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO session_tags (session_id, label, color, sort_order)
+SELECT s.id, TRIM(s.badge_text), COALESCE(NULLIF(TRIM(s.badge_color), ''), 'violet'), 0
+FROM event_sessions s
+WHERE s.badge_active = 1
+  AND TRIM(COALESCE(s.badge_text, '')) != ''
+  AND NOT EXISTS (SELECT 1 FROM system_config sc WHERE sc.config_key = 'session_tags_migrated_v1' AND sc.config_value = '1')
+  AND NOT EXISTS (SELECT 1 FROM session_tags st WHERE st.session_id = s.id);
+
+INSERT INTO system_config (config_key, config_value) VALUES ('session_tags_migrated_v1', '1')
+ON DUPLICATE KEY UPDATE config_value = '1';
 `;
 
 function toSafeMysqlAddColumnDef(rawDef: string): string {
@@ -1240,11 +1286,12 @@ function buildFullSchemaSyncSql(): string {
     'cms_pages', 'cms_page_versions', 'faq_items', 'support_tickets',
     'support_messages', 'support_attachments', 'support_status_history',
     'media_library', 'discount_events', 'ticket_number_registry', 'ticket_checkins',
+    'event_slug_redirects', 'session_tags',
   ]);
 
   const lines: string[] = [
-    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.17-v3)',
-    '-- Idempotent upgrade across all 59 tables, columns, and indexes (MySQL 8.0+ / MariaDB 10.6+)',
+    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.19-v4)',
+    '-- Idempotent upgrade across all tables, columns, and indexes (MySQL 8.0+ / MariaDB 10.6+)',
     'SET NAMES utf8mb4;',
     'SET FOREIGN_KEY_CHECKS = 0;',
     '',
@@ -1333,7 +1380,7 @@ function buildFullSchemaSyncSql(): string {
   lines.push(...idxBlocks);
   lines.push('');
   lines.push(
-    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.17-v3') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
+    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.19-v4') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
   );
   lines.push('SET FOREIGN_KEY_CHECKS = 1;');
 
@@ -1962,7 +2009,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'cms_page_versions', 'faq_items', 'support_tickets', 'support_messages',
                 'support_attachments', 'support_status_history', 'media_library', 'user_favorites',
                 'system_backups', 'error_logs', 'event_reviews', 'site_terms_versions',
-                'newsletter_subscribers', 'schema_migrations',
+                'newsletter_subscribers', 'schema_migrations', 'session_tags', 'event_slug_redirects',
             ];
             $sentinelColumns = [
                 'payment_gateways.sort_order',
@@ -2925,9 +2972,10 @@ DirectoryIndex index.php public/index.html index.html
     RewriteRule ^ - [L]
 
     # --------------------------------------------------------------------------
-    # 5. ROOT HOMEPAGE — Handled by root index.php (auto-guides to /install if fresh)
+    # 5. ROOT & /shows/* SLUG 301 REDIRECT ROUTER -> index.php
     # --------------------------------------------------------------------------
     RewriteRule ^$ index.php [L]
+    RewriteRule ^shows(/.*)?$ index.php [QSA,L]
 
     # --------------------------------------------------------------------------
     # 6. SPA FRONTEND FALLBACK
@@ -2975,8 +3023,9 @@ const STORAGE_HTACCESS = `# TIKAMA Storage Security — Deny all public web acce
 
 const ROOT_INDEX_PHP = `<?php
 /**
- * TIKAMA Platform - Root Router & Installation Auto-Detector
+ * TIKAMA Platform - Root Router, /shows/<slug> 301 Redirector & Installation Auto-Detector
  * Automatically guides uninstalled setups to /install/index.php,
+ * resolves permanent 301 redirects for renamed /shows/<slug> URLs,
  * and seamlessly serves the SPA frontend when already configured.
  */
 declare(strict_types=1);
@@ -2990,6 +3039,35 @@ if (!is_file($lockFile) && !is_file($envFile)) {
     if (is_file($rootDir . '/install/index.php')) {
         header('Location: /install/index.php');
         exit;
+    }
+}
+
+// Permanent HTTP 301 Redirect check for renamed /shows/<old_slug> paths
+$reqUri = (string)($_SERVER['REQUEST_URI'] ?? '/');
+$reqPath = (string)(parse_url($reqUri, PHP_URL_PATH) ?: '/');
+if (preg_match('#^/shows/([^/?#]+)(/.*)?$#', $reqPath, $sm) && is_file($rootDir . '/api/bootstrap.php')) {
+    $requestedSlug = strtolower(trim(urldecode((string)$sm[1])));
+    $trailing = (string)($sm[2] ?? '');
+    if ($requestedSlug !== '' && !ctype_digit($requestedSlug)) {
+        try {
+            require_once $rootDir . '/api/bootstrap.php';
+            $env = tikama_load_env($envFile);
+            if (!empty($env['DB_DATABASE']) && !empty($env['DB_USERNAME'])) {
+                $pdo = tikama_pdo($env);
+                $stmt = $pdo->prepare('SELECT new_slug FROM event_slug_redirects WHERE old_slug = ? LIMIT 1');
+                $stmt->execute([$requestedSlug]);
+                $newSlug = (string)($stmt->fetchColumn() ?: '');
+                if ($newSlug !== '' && $newSlug !== $requestedSlug) {
+                    $qs = (string)parse_url($reqUri, PHP_URL_QUERY);
+                    $target = '/shows/' . rawurlencode($newSlug) . $trailing . ($qs !== '' ? ('?' . $qs) : '');
+                    header('Cache-Control: no-store');
+                    header('Location: ' . $target, true, 301);
+                    exit;
+                }
+            }
+        } catch (Throwable) {
+            // Fall through safely to SPA if redirect table isn't ready yet
+        }
     }
 }
 
