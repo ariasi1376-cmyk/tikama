@@ -1451,28 +1451,125 @@ if (!is_dir($storageDir)) {
 }
 $logFile = $storageDir . '/installer.log';
 $lockFile = $storageDir . '/installed.lock';
+$reqId = strtoupper(bin2hex(random_bytes(4)));
+$lastLogMeta = ['written' => false, 'path' => 'storage/installer.log', 'error' => ''];
 $isAjax = (isset($_GET['ajax']) && $_GET['ajax'] === '1')
     || (isset($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower((string)$_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest');
 
-function tikama_log(string $msg, string $logFile): void
+function tikama_sanitize_text(string $msg, array $secrets = []): string
 {
-    $sanitized = preg_replace('/(password|pass|pwd|secret|app_key)\\s*[:=]\\s*[^\\s,;]+/i', '$1=[REDACTED]', $msg) ?? $msg;
-    $line = '[' . date('Y-m-d H:i:s') . '] ' . $sanitized . PHP_EOL;
-    @file_put_contents($logFile, $line, FILE_APPEND | LOCK_EX);
+    $out = $msg;
+    foreach ($secrets as $sec) {
+        if (is_string($sec) && strlen($sec) >= 2) {
+            $out = str_replace($sec, '[REDACTED]', $out);
+        }
+    }
+    $out = preg_replace('/(password|db_pass|password_confirm|pass|pwd|secret|app_key|session_secret|data_encryption_key|encryption_key|token|authorization)\\s*([:=])\\s*([\\x27\\x22]?)[^\\s,;\\x27\\x22]+\\3/i', '$1$2[REDACTED]', $out) ?? $out;
+    return $out;
+}
+
+function tikama_log(string $msg, string $logFile, array $secrets = []): array
+{
+    global $reqId, $lastLogMeta;
+    $sanitized = tikama_sanitize_text($msg, $secrets);
+    $line = '[' . date('Y-m-d H:i:s') . "] [REQ-{$reqId}] " . $sanitized . PHP_EOL;
+
+    $dir = dirname($logFile);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0755, true);
+    }
+
+    $written = @file_put_contents($logFile, $line, FILE_APPEND | LOCK_EX);
+    if ($written === false) {
+        $written = @file_put_contents($logFile, $line, FILE_APPEND);
+    }
+    if ($written !== false) {
+        @chmod($logFile, 0640);
+        $lastLogMeta = ['written' => true, 'path' => 'storage/installer.log', 'error' => ''];
+        return $lastLogMeta;
+    }
+
+    $errInfo = error_get_last();
+    $primaryErr = $errInfo['message'] ?? 'storage/installer.log not writable';
+
+    // Fallback 1: system temp directory
+    $tmpLog = rtrim(str_replace(chr(92), '/', (string)sys_get_temp_dir()), '/') . '/tikama_installer.log';
+    $tmpWritten = @file_put_contents($tmpLog, $line, FILE_APPEND);
+    if ($tmpWritten !== false) {
+        @chmod($tmpLog, 0600);
+        @error_log('[TIKAMA Installer] ' . $sanitized);
+        $lastLogMeta = ['written' => true, 'path' => $tmpLog, 'error' => $primaryErr];
+        return $lastLogMeta;
+    }
+
+    // Fallback 2: PHP error_log
+    $sysLogged = @error_log('[TIKAMA Installer] ' . $sanitized);
+    $lastLogMeta = ['written' => $sysLogged, 'path' => $sysLogged ? 'php_error_log' : 'storage/installer.log', 'error' => $primaryErr];
+    return $lastLogMeta;
+}
+
+function tikama_extract_pdo_meta(Throwable $e, array $secrets = []): array
+{
+    $sqlstate = '';
+    $driverCode = '';
+    if ($e instanceof PDOException && is_array($e->errorInfo ?? null)) {
+        $sqlstate = (string)($e->errorInfo[0] ?? '');
+        $driverCode = (string)($e->errorInfo[1] ?? '');
+    }
+    $cleanMsg = tikama_sanitize_text($e->getMessage(), $secrets);
+    $parts = [];
+    if ($sqlstate !== '') $parts[] = "SQLSTATE[{$sqlstate}]";
+    if ($driverCode !== '') $parts[] = "Code={$driverCode}";
+    $parts[] = $cleanMsg;
+    return [
+        'sqlstate' => $sqlstate,
+        'driver_code' => $driverCode,
+        'technical_detail' => tikama_substr(implode(' | ', $parts), 0, 320),
+    ];
 }
 
 function tikama_json(int $status, array $payload): never
 {
+    global $reqId, $lastLogMeta;
+    if (!isset($payload['req_id'])) {
+        $payload['req_id'] = $reqId;
+    }
+    if (!isset($payload['logged'])) {
+        $payload['logged'] = !empty($lastLogMeta['written']);
+    }
+    if (!isset($payload['log_path'])) {
+        $payload['log_path'] = (string)($lastLogMeta['path'] ?? 'storage/installer.log');
+    }
+
     while (ob_get_level() > 0) {
         @ob_end_clean();
+    }
+    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES;
+    if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+    }
+    $encoded = json_encode($payload, $flags);
+    if ($encoded === false) {
+        $encErr = json_last_error_msg();
+        $encoded = json_encode([
+            'ok' => false,
+            'error' => 'خطا در رمزگذاری پاسخ JSON سرور.',
+            'technical_detail' => 'json_encode failed: ' . $encErr,
+            'req_id' => $reqId,
+            'logged' => !empty($lastLogMeta['written']),
+            'log_path' => (string)($lastLogMeta['path'] ?? 'storage/installer.log'),
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{"ok":false,"error":"JSON encoding error"}';
     }
     if (!headers_sent()) {
         http_response_code($status);
         header('Content-Type: application/json; charset=utf-8');
+        header('Content-Length: ' . strlen($encoded));
         header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
         header('X-Content-Type-Options: nosniff');
+        header('X-Tikama-Installer: 1');
+        header('X-Tikama-Request-Id: ' . $reqId);
     }
-    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    echo $encoded;
     exit;
 }
 
@@ -1504,23 +1601,39 @@ set_error_handler(static function (int $severity, string $message, string $file,
 });
 
 set_exception_handler(static function (Throwable $e) use ($logFile, $isAjax): never {
-    tikama_log('Uncaught Exception: ' . $e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine(), $logFile);
-    $safeMsg = 'خطای داخلی سرور هنگام اجرای عملیات نصب رخ داد. جزئیات فنی در فایل storage/installer.log ثبت شد.';
+    $lm = tikama_log('Uncaught Exception: ' . $e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine(), $logFile);
+    $safeMsg = 'خطای داخلی سرور هنگام اجرای عملیات نصب رخ داد.';
+    $detail = tikama_sanitize_text(basename($e->getFile()) . ':' . $e->getLine() . ' — ' . $e->getMessage());
     if ($isAjax) {
-        tikama_json(500, ['ok' => false, 'status' => 500, 'error' => $safeMsg]);
+        tikama_json(500, [
+            'ok' => false,
+            'status' => 500,
+            'error' => $safeMsg,
+            'technical_detail' => tikama_substr($detail, 0, 280),
+            'logged' => $lm['written'],
+            'log_path' => $lm['path'],
+        ]);
     }
-    tikama_render_fatal_html('خطای سیستمی در راه‌اندازی', $safeMsg);
+    tikama_render_fatal_html('خطای سیستمی در راه‌اندازی', $safeMsg . ' (' . $detail . ')');
 });
 
 register_shutdown_function(static function () use ($logFile, $isAjax): void {
     $err = error_get_last();
     if ($err && in_array($err['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true)) {
-        tikama_log('Fatal Shutdown: ' . $err['message'] . ' @ ' . basename($err['file']) . ':' . $err['line'], $logFile);
-        $safeMsg = 'اسکریپت نصب با خطای بحرانی متوقف شد. لطفاً پیش‌نیازهای PHP 8.2 یا گزارش storage/installer.log را بررسی کنید.';
+        $lm = tikama_log('Fatal Shutdown: ' . $err['message'] . ' @ ' . basename($err['file']) . ':' . $err['line'], $logFile);
+        $safeMsg = 'اسکریپت نصب با خطای بحرانی متوقف شد. لطفاً پیش‌نیازهای PHP 8.2 یا گزارش خطا را بررسی کنید.';
+        $detail = tikama_sanitize_text(basename($err['file']) . ':' . $err['line'] . ' — ' . $err['message']);
         if ($isAjax) {
-            tikama_json(500, ['ok' => false, 'status' => 500, 'error' => $safeMsg]);
+            tikama_json(500, [
+                'ok' => false,
+                'status' => 500,
+                'error' => $safeMsg,
+                'technical_detail' => tikama_substr($detail, 0, 280),
+                'logged' => $lm['written'],
+                'log_path' => $lm['path'],
+            ]);
         }
-        tikama_render_fatal_html('توقف غیرمنتظره نصاب', $safeMsg);
+        tikama_render_fatal_html('توقف غیرمنتظره نصاب', $safeMsg . ' (' . $detail . ')');
     }
 });
 
@@ -1534,6 +1647,7 @@ if (!is_file($storageHtaccess) && is_writable($storageDir)) {
 
 // Check installation lock BEFORE doing anything else
 if (is_file($lockFile)) {
+    tikama_log('Installer access blocked because storage/installed.lock exists (isAjax=' . ($isAjax ? '1' : '0') . ')', $logFile);
     if ($isAjax) {
         tikama_json(403, [
             'ok' => false,
@@ -1633,11 +1747,36 @@ function tikama_load_state(string $stateFile): array
     return is_array($parsed) ? array_merge($default, $parsed) : $default;
 }
 
-function tikama_save_state(string $stateFile, array $state): void
+function tikama_save_state(string $stateFile, array $state): bool
 {
+    global $logFile;
+    $dir = dirname($stateFile);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0755, true);
+    }
     $state['updated_at'] = date('c');
-    @file_put_contents($stateFile, json_encode($state, JSON_UNESCAPED_UNICODE), LOCK_EX);
+    $json = json_encode($state, JSON_UNESCAPED_UNICODE);
+    if ($json === false) {
+        tikama_log('State encode failed: ' . json_last_error_msg(), $logFile);
+        return false;
+    }
+    $ok = @file_put_contents($stateFile, $json, LOCK_EX);
+    if ($ok === false) {
+        $ok = @file_put_contents($stateFile, $json);
+    }
+    if ($ok === false) {
+        $err = error_get_last();
+        tikama_log('State save failed at ' . basename($stateFile) . ': ' . ($err['message'] ?? 'not writable'), $logFile);
+        return false;
+    }
     @chmod($stateFile, 0600);
+    return true;
+}
+
+function tikama_clean_input(string $v): string
+{
+    // Strip UTF-8 BOM, ZWNJ/LRM/RLM invisible bidi markers often copied from cPanel UI
+    return trim((string)(preg_replace('/^[\\x{FEFF}\\x{200B}-\\x{200F}\\x{202A}-\\x{202E}]+|[\\x{FEFF}\\x{200B}-\\x{200F}\\x{202A}-\\x{202E}]+$/u', '', $v) ?? $v));
 }
 
 function h(string $s): string
@@ -1860,27 +1999,45 @@ function tikama_connect_pdo(string $host, string $port, string $db, string $user
 function tikama_friendly_pdo_error(Throwable $e): string
 {
     $msg = $e->getMessage();
+    if (stripos($msg, '1044') !== false) {
+        return 'کاربر دیتابیس مجوز دسترسی به این دیتابیس را ندارد (کد 1044). در cPanel -> MySQL Databases گزینه Add User To Database با ALL PRIVILEGES را انجام دهید.';
+    }
     if (stripos($msg, 'Access denied') !== false || stripos($msg, '1045') !== false) {
         return 'نام کاربری یا رمز عبور دیتابیس نادرست است یا کاربر دسترسی کافی ندارد (کد 1045).';
     }
     if (stripos($msg, 'Unknown database') !== false || stripos($msg, '1049') !== false) {
         return 'دیتابیس با این نام در سرور یافت نشد. ابتدا در بخش MySQL Databases هاست cPanel دیتابیس را بسازید (کد 1049).';
     }
-    if (stripos($msg, 'Connection refused') !== false || stripos($msg, 'timed out') !== false || stripos($msg, 'No such file') !== false || stripos($msg, 'getaddrinfo') !== false) {
-        return 'امکان برقراری اتصال شبکه با سرور دیتابیس وجود ندارد. آدرس Host (معمولاً localhost) و پورت (3306) را بررسی کنید.';
+    if (stripos($msg, '2006') !== false || stripos($msg, '2013') !== false) {
+        return 'ارتباط با سرور MariaDB/MySQL حین اجرا قطع شد (کد 2006/2013). دوباره تلاش کنید یا وضعیت سرور دیتابیس را بررسی نمایید.';
     }
-    return 'خطا در اتصال به پایگاه داده MariaDB/MySQL. لطفاً مشخصات اتصال و دسترسی کاربر به دیتابیس را بررسی کنید.';
+    if (stripos($msg, 'Connection refused') !== false || stripos($msg, 'timed out') !== false || stripos($msg, 'No such file') !== false || stripos($msg, 'getaddrinfo') !== false || stripos($msg, '2002') !== false) {
+        return 'امکان برقراری اتصال شبکه با سرور دیتابیس وجود ندارد (کد 2002). آدرس Host (معمولاً localhost یا 127.0.0.1) و پورت (3306) را بررسی کنید.';
+    }
+    return 'خطا در اتصال به پایگاه داده MariaDB/MySQL. جزئیات فنی دقیق در بخش پایین نمایش داده شده است.';
 }
 
 function checkServerRequirements(string $rootDir): array
 {
-    @mkdir($rootDir . '/storage', 0755, true);
-    @mkdir($rootDir . '/storage/pdfs', 0755, true);
+    $storageDir = $rootDir . '/storage';
+    @mkdir($storageDir, 0755, true);
+    @mkdir($storageDir . '/pdfs', 0755, true);
     @mkdir($rootDir . '/uploads', 0755, true);
 
     $uploadsHt = $rootDir . '/uploads/.htaccess';
     if (!is_file($uploadsHt) && is_writable($rootDir . '/uploads')) {
         @file_put_contents($uploadsHt, "Options -Indexes\\n<FilesMatch \\"\\\\.(php|phtml|php[0-9]|phar|pl|py|cgi|sh)$\\">\\n    <IfModule mod_authz_core.c>\\n        Require all denied\\n    </IfModule>\\n    <IfModule !mod_authz_core.c>\\n        Order allow,deny\\n        Deny from all\\n    </IfModule>\\n</FilesMatch>\\n");
+    }
+
+    // Verify storage/installer.log can actually be created and appended
+    $logCheckPath = $storageDir . '/installer.log';
+    $logWritable = false;
+    if (is_dir($storageDir) && is_writable($storageDir)) {
+        $probe = @file_put_contents($logCheckPath, '', FILE_APPEND);
+        if ($probe !== false) {
+            $logWritable = true;
+            @chmod($logCheckPath, 0640);
+        }
     }
 
     $freeBytes = @disk_free_space($rootDir);
@@ -1904,7 +2061,8 @@ function checkServerRequirements(string $rootDir): array
         ['label' => 'افزونه‌های Mbstring و cURL', 'ok' => extension_loaded('mbstring') && extension_loaded('curl'), 'value' => (extension_loaded('mbstring') && extension_loaded('curl')) ? 'فعال' : 'ناقص', 'required' => true],
         ['label' => 'افزونه‌های Fileinfo و GD', 'ok' => extension_loaded('fileinfo') && extension_loaded('gd'), 'value' => (extension_loaded('fileinfo') && extension_loaded('gd')) ? 'فعال' : 'توصیه به فعال‌سازی', 'required' => false],
         ['label' => 'افزونه Zip (خروجی اکسل XLSX)', 'ok' => class_exists('ZipArchive'), 'value' => class_exists('ZipArchive') ? 'فعال' : 'توصیه به فعال‌سازی', 'required' => false],
-        ['label' => 'دسترسی نوشتن پوشه‌های اصلی و storage/ و uploads/', 'ok' => is_writable($rootDir) && is_writable($rootDir . '/storage') && is_writable($rootDir . '/uploads'), 'value' => (is_writable($rootDir) && is_writable($rootDir . '/storage')) ? 'قابل نوشتن (OK)' : 'نیاز به دسترسی 755', 'required' => true],
+        ['label' => 'دسترسی نوشتن پوشه‌های اصلی و storage/ و uploads/', 'ok' => is_writable($rootDir) && is_writable($storageDir) && is_writable($rootDir . '/uploads'), 'value' => (is_writable($rootDir) && is_writable($storageDir)) ? 'قابل نوشتن (OK)' : 'نیاز به دسترسی 755', 'required' => true],
+        ['label' => 'ایجاد و ثبت لاگ نصاب (storage/installer.log)', 'ok' => $logWritable, 'value' => $logWritable ? 'آماده و قابل نوشتن' : 'غیرقابل نوشتن (دسترسی storage را 755 کنید)', 'required' => false],
         ['label' => 'حافظه PHP (memory_limit >= 128M)', 'ok' => $memBytes >= 128 * 1024 * 1024, 'value' => $memLimit ?: 'نامشخص', 'required' => false],
         ['label' => 'زمان اجرا (max_execution_time)', 'ok' => $maxExec === 0 || $maxExec >= 30, 'value' => $maxExec === 0 ? 'نامحدود' : "{$maxExec} ثانیه", 'required' => false],
         ['label' => 'فضای آزاد دیسک (حداقل ۵۰ مگابایت)', 'ok' => $freeMb >= 50 || $freeBytes === false, 'value' => $freeBytes === false ? 'نامشخص' : "{$freeMb} MB", 'required' => true],
@@ -1924,6 +2082,7 @@ function checkServerRequirements(string $rootDir): array
         'items' => $items,
         'canProceed' => $allRequiredOk,
         'envExists' => $envExists,
+        'logWritable' => $logWritable,
         'documentRoot' => (string)($_SERVER['DOCUMENT_ROOT'] ?? $rootDir),
         'appRoot' => $rootDir,
     ];
@@ -1934,8 +2093,20 @@ function checkServerRequirements(string $rootDir): array
 // ============================================================================
 if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $raw = file_get_contents('php://input');
-    $input = (is_string($raw) && $raw !== '') ? (json_decode($raw, true) ?: $_POST) : $_POST;
-    $action = (string)($input['action'] ?? '');
+    $input = $_POST;
+    if (is_string($raw) && trim($raw) !== '') {
+        $decoded = json_decode($raw, true);
+        if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+            tikama_log('Invalid JSON request body: ' . json_last_error_msg(), $logFile);
+            tikama_json(400, [
+                'ok' => false,
+                'error' => 'درخواست ارسالی به سرور نامعتبر بود (JSON خراب). صفحه را بازخوانی و دوباره تلاش کنید.',
+                'technical_detail' => 'json_decode: ' . json_last_error_msg(),
+            ]);
+        }
+        $input = $decoded;
+    }
+    $action = trim((string)($input['action'] ?? ''));
     $state = tikama_load_state($stateFile);
 
     if ($action === 'check_server') {
@@ -1943,21 +2114,30 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($reqs['canProceed']) {
             $state['max_completed_step'] = max((int)$state['max_completed_step'], 1);
             $state['current_step'] = max((int)$state['current_step'], 2);
-            tikama_save_state($stateFile, $state);
+            if (!tikama_save_state($stateFile, $state)) {
+                tikama_json(500, [
+                    'ok' => false,
+                    'error' => 'امکان ذخیره وضعیت نصب در پوشه storage/ وجود ندارد. دسترسی پوشه storage را روی 755 تنظیم کنید.',
+                ]);
+            }
+        } else {
+            tikama_log('Stage 1 server check incomplete (required checks failed)', $logFile);
         }
         tikama_json(200, ['ok' => true, 'reqs' => $reqs, 'state' => ['current_step' => $state['current_step'], 'max_completed_step' => $state['max_completed_step']]]);
     }
 
     if ($action === 'test_db' || $action === 'save_db') {
-        $host = trim((string)($input['db_host'] ?? 'localhost'));
-        $port = trim((string)($input['db_port'] ?? '3306'));
-        $name = trim((string)($input['db_name'] ?? ''));
-        $user = trim((string)($input['db_user'] ?? ''));
+        $host = tikama_clean_input((string)($input['db_host'] ?? 'localhost'));
+        $port = tikama_clean_input((string)($input['db_port'] ?? '3306'));
+        $name = tikama_clean_input((string)($input['db_name'] ?? ''));
+        $user = tikama_clean_input((string)($input['db_user'] ?? ''));
         $pass = (string)($input['db_pass'] ?? '');
         $confirmNonEmpty = !empty($input['confirm_non_empty']);
+        $secrets = [$pass];
 
         $portNum = ctype_digit($port) ? (int)$port : 0;
         if ($host === '' || $name === '' || $user === '' || $portNum < 1 || $portNum > 65535) {
+            tikama_log("DB form validation failed: action={$action} host={$host} port={$port} db={$name} user={$user}", $logFile, $secrets);
             tikama_json(400, ['ok' => false, 'error' => 'لطفاً آدرس سرور، پورت معتبر (۱ تا ۶۵۵۳۵)، نام دیتابیس و نام کاربری را وارد کنید.']);
         }
         $hasExistingEnv = is_file($rootDir . '/.env');
@@ -1969,6 +2149,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $existingCount = count($tables);
 
             if ($action === 'test_db') {
+                tikama_log("DB test succeeded: host={$host}:{$port} db={$name} user={$user} version={$dbVersion} tables={$existingCount} env_exists=" . ($hasExistingEnv ? '1' : '0'), $logFile, $secrets);
                 $warnMsg = ($existingCount > 0 || $hasExistingEnv)
                     ? "اتصال موفق به {$dbVersion} برقرار شد. توجه: " .
                       ($existingCount > 0 ? "{$existingCount} جدول از قبل در این دیتابیس موجود است" : '') .
@@ -1986,16 +2167,22 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             if (($existingCount > 0 || $hasExistingEnv) && !$confirmNonEmpty) {
-                $reason = $existingCount > 0
-                    ? "در این دیتابیس {$existingCount} جدول از قبل وجود دارد"
-                    : 'فایل پیکربندی قبلی (.env) در هاست وجود دارد';
-                tikama_json(409, [
+                $reason = ($existingCount > 0 && $hasExistingEnv)
+                    ? "در این دیتابیس {$existingCount} جدول و همچنین فایل پیکربندی قبلی (.env) وجود دارد"
+                    : ($existingCount > 0
+                        ? "در این دیتابیس {$existingCount} جدول از قبل وجود دارد"
+                        : 'فایل پیکربندی قبلی (.env) در هاست وجود دارد');
+                tikama_log("DB save paused pending user confirmation: host={$host}:{$port} db={$name} user={$user} tables={$existingCount} env_exists=" . ($hasExistingEnv ? '1' : '0'), $logFile, $secrets);
+                // IMPORTANT: Return HTTP 200 (never 409) so Apache/LiteSpeed ErrorDocument 409,
+                // ProxyErrorOverride, or ModSecurity WAF never replaces the JSON body with HTML.
+                tikama_json(200, [
                     'ok' => false,
+                    'code' => 'CONFIRM_EXISTING_DB',
                     'needs_confirm' => true,
                     'db_version' => $dbVersion,
                     'existing_tables_count' => $existingCount,
                     'env_exists' => $hasExistingEnv,
-                    'error' => "{$reason}. برای حفظ داده‌های قبلی و اجرای غیرمخرب (بدون Drop)، تیک تأیید را فعال کنید.",
+                    'error' => "{$reason}. برای حفظ داده‌های قبلی و اجرای غیرمخرب (بدون Drop)، تیک تأیید پایین فرم را فعال کرده و دوباره روی «ذخیره اتصال و ادامه» کلیک کنید.",
                 ]);
             }
 
@@ -2009,8 +2196,14 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             ];
             $state['max_completed_step'] = max((int)$state['max_completed_step'], 2);
             $state['current_step'] = 3;
-            tikama_save_state($stateFile, $state);
+            if (!tikama_save_state($stateFile, $state)) {
+                tikama_json(500, [
+                    'ok' => false,
+                    'error' => 'اتصال دیتابیس برقرار شد، اما امکان ذخیره وضعیت موقت در پوشه storage/ وجود ندارد. دسترسی storage را روی 755 تنظیم کنید.',
+                ]);
+            }
 
+            tikama_log("DB config saved: host={$host}:{$port} db={$name} user={$user} version={$dbVersion} tables={$existingCount} confirm=" . ($confirmNonEmpty ? '1' : '0'), $logFile, $secrets);
             tikama_json(200, [
                 'ok' => true,
                 'db_version' => $dbVersion,
@@ -2018,16 +2211,25 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'next_step' => 3,
             ]);
         } catch (Throwable $e) {
-            tikama_log("DB connection error for host={$host} db={$name}: " . $e->getMessage(), $logFile);
-            tikama_json(400, ['ok' => false, 'error' => tikama_friendly_pdo_error($e)]);
+            $meta = tikama_extract_pdo_meta($e, $secrets);
+            tikama_log("DB connection error (action={$action}) host={$host}:{$port} db={$name} user={$user}: {$meta['technical_detail']}", $logFile, $secrets);
+            tikama_json(400, [
+                'ok' => false,
+                'error' => tikama_friendly_pdo_error($e),
+                'sqlstate' => $meta['sqlstate'],
+                'driver_code' => $meta['driver_code'],
+                'technical_detail' => $meta['technical_detail'],
+            ]);
         }
     }
 
     if ($action === 'run_migrations') {
         $c = $state['db'] ?? null;
         if (!is_array($c) || empty($c['name'])) {
+            tikama_log('run_migrations called without saved DB state', $logFile);
             tikama_json(400, ['ok' => false, 'error' => 'اطلاعات اتصال دیتابیس در وضعیت فعلی یافت نشد. لطفاً به مرحله ۲ بازگردید.']);
         }
+        $dbSecrets = [(string)($c['pass'] ?? '')];
         $pdo = null;
         $activeMigration = '';
         $executedCount = 0;
@@ -2050,6 +2252,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $migFiles = glob($rootDir . '/database/migrations/*.sql') ?: [];
             sort($migFiles, SORT_NATURAL);
             if (empty($migFiles)) {
+                tikama_log('No SQL migration files found under database/migrations/', $logFile);
                 tikama_json(500, ['ok' => false, 'error' => 'هیچ فایل Migration در مسیر database/migrations یافت نشد.']);
             }
 
@@ -2109,7 +2312,11 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             foreach ($migFiles as $sqlPath) {
                 $migName = basename($sqlPath);
                 $activeMigration = $migName;
-                $sqlRaw = (string)file_get_contents($sqlPath);
+                $sqlContent = @file_get_contents($sqlPath);
+                if ($sqlContent === false) {
+                    throw new RuntimeException("امکان خواندن فایل Migration ({$migName}) وجود ندارد.");
+                }
+                $sqlRaw = (string)$sqlContent;
                 $checksum = hash('sha256', $sqlRaw);
 
                 $chkMig = $pdo->prepare('SELECT status, checksum FROM schema_migrations WHERE migration_name = ? LIMIT 1');
@@ -2154,6 +2361,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $existingTables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
             $missing = array_values(array_diff($requiredTables, $existingTables));
             if (!empty($missing)) {
+                tikama_log('Migration post-check missing tables: ' . implode(', ', $missing), $logFile, $dbSecrets);
                 tikama_json(500, ['ok' => false, 'error' => 'برخی جداول کلیدی ایجاد نشدند: ' . implode(', ', $missing)]);
             }
 
@@ -2167,6 +2375,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $presentSentinels = $sentAfterStmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
             $missingSentinels = array_values(array_diff($sentinelColumns, $presentSentinels));
             if (!empty($missingSentinels)) {
+                tikama_log('Migration post-check missing sentinels: ' . implode(', ', $missingSentinels), $logFile, $dbSecrets);
                 tikama_json(500, ['ok' => false, 'error' => 'برخی ستون‌های کلیدی پس از Migration در دیتابیس یافت نشدند: ' . implode(', ', $missingSentinels)]);
             }
 
@@ -2184,7 +2393,10 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             ];
             $state['max_completed_step'] = max((int)$state['max_completed_step'], 3);
             $state['current_step'] = 4;
-            tikama_save_state($stateFile, $state);
+            if (!tikama_save_state($stateFile, $state)) {
+                tikama_json(500, ['ok' => false, 'error' => 'Migrationها اجرا شدند، اما ذخیره وضعیت در پوشه storage/ ناموفق بود.']);
+            }
+            tikama_log('Migrations completed: tables=' . count($existingTables) . " executed={$executedCount} indexes={$indexCount}", $logFile, $dbSecrets);
 
             tikama_json(200, [
                 'ok' => true,
@@ -2202,23 +2414,32 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 } catch (Throwable) {
                 }
             }
-            tikama_log('Migration failed' . ($activeMigration !== '' ? " [{$activeMigration}]" : '') . ': ' . $e->getMessage(), $logFile);
-            tikama_json(500, ['ok' => false, 'error' => 'خطا در ساخت جداول دیتابیس: ' . $e->getMessage()]);
+            $meta = tikama_extract_pdo_meta($e, $dbSecrets);
+            tikama_log('Migration failed' . ($activeMigration !== '' ? " [{$activeMigration}]" : '') . ': ' . $meta['technical_detail'], $logFile, $dbSecrets);
+            tikama_json(500, [
+                'ok' => false,
+                'error' => 'خطا در ساخت جداول دیتابیس در فایل ' . ($activeMigration !== '' ? $activeMigration : 'Migration'),
+                'technical_detail' => $meta['technical_detail'],
+                'sqlstate' => $meta['sqlstate'],
+                'driver_code' => $meta['driver_code'],
+            ]);
         }
     }
 
     if ($action === 'create_admin') {
         $c = $state['db'] ?? null;
         if (!is_array($c) || empty($c['name']) || empty($state['schema'])) {
+            tikama_log('create_admin called without completed DB/schema state', $logFile);
             tikama_json(400, ['ok' => false, 'error' => 'ابتدا مراحل اتصال و ساخت دیتابیس را تکمیل کنید.']);
         }
-        $fullName = trim((string)($input['full_name'] ?? ''));
-        $username = trim((string)($input['username'] ?? ''));
-        $mobileRaw = trim((string)($input['mobile'] ?? ''));
-        $email = trim((string)($input['email'] ?? ''));
+        $fullName = tikama_clean_input((string)($input['full_name'] ?? ''));
+        $username = tikama_clean_input((string)($input['username'] ?? ''));
+        $mobileRaw = tikama_clean_input((string)($input['mobile'] ?? ''));
+        $email = tikama_clean_input((string)($input['email'] ?? ''));
         $pass = (string)($input['password'] ?? '');
         $pass2 = (string)($input['password_confirm'] ?? '');
         $confirmReplaceAdmin = !empty($input['confirm_replace_admin']);
+        $adminSecrets = [$pass, $pass2, (string)($c['pass'] ?? '')];
         $mobile = normalize_iran_mobile($mobileRaw);
 
         if ($username === '' && $mobile !== '') {
@@ -2231,13 +2452,16 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if ($username !== '' && !preg_match('/^[a-zA-Z0-9_.\\-]{3,64}$/', $username)) {
+            tikama_log("create_admin invalid username: {$username}", $logFile, $adminSecrets);
             tikama_json(400, ['ok' => false, 'error' => 'نام کاربری مدیر باید ۳ تا ۶۴ کاراکتر و شامل حروف انگلیسی، اعداد یا کاراکترهای _ . - باشد.']);
         }
         $passLen = function_exists('mb_strlen') ? mb_strlen($pass, 'UTF-8') : strlen($pass);
         if ($fullName === '' || $mobile === '' || $passLen < 8 || $pass !== $pass2) {
+            tikama_log("create_admin validation failed for username={$username} mobile_valid=" . ($mobile !== '' ? '1' : '0'), $logFile, $adminSecrets);
             tikama_json(400, ['ok' => false, 'error' => 'نام مدیر، شماره موبایل معتبر ایران (۰۹xxxxxxxxx) و رمز عبور حداقل ۸ کاراکتر یکسان با تکرار آن الزامی است.']);
         }
         if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            tikama_log("create_admin invalid email: {$email}", $logFile, $adminSecrets);
             tikama_json(400, ['ok' => false, 'error' => 'فرمت ایمیل واردشده معتبر نیست.']);
         }
 
@@ -2251,10 +2475,13 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
             if (($existingAdminRow || $existingUser) && !$confirmReplaceAdmin) {
                 $targetLabel = $existingUser ? ((string)$existingUser['username']) : ((string)$existingAdminRow['username']);
-                tikama_json(409, [
+                tikama_log("create_admin paused pending confirmation for existing account: {$targetLabel}", $logFile, $adminSecrets);
+                // Return HTTP 200 (never 409) so server ErrorDocument 409 / WAF never replaces JSON body
+                tikama_json(200, [
                     'ok' => false,
+                    'code' => 'CONFIRM_EXISTING_ADMIN',
                     'needs_confirm_admin' => true,
-                    'error' => "حساب کاربری یا مدیر اصلی («{$targetLabel}») از قبل وجود دارد. برای جلوگیری از بازنویسی ناخواسته حساب واقعی، تیک تأیید را فعال کنید.",
+                    'error' => "حساب کاربری یا مدیر اصلی («{$targetLabel}») از قبل وجود دارد. برای جلوگیری از بازنویسی ناخواسته حساب واقعی، تیک تأیید را فعال کرده و دوباره ثبت کنید.",
                 ]);
             }
 
@@ -2277,29 +2504,42 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             ];
             $state['max_completed_step'] = max((int)$state['max_completed_step'], 4);
             $state['current_step'] = 5;
-            tikama_save_state($stateFile, $state);
+            if (!tikama_save_state($stateFile, $state)) {
+                tikama_json(500, ['ok' => false, 'error' => 'حساب مدیر ثبت شد، اما ذخیره وضعیت در پوشه storage/ ناموفق بود.']);
+            }
+            tikama_log("Super admin saved: username={$username}", $logFile, $adminSecrets);
 
             tikama_json(200, ['ok' => true, 'admin_username' => $username, 'next_step' => 5]);
         } catch (Throwable $e) {
-            tikama_log('Admin creation failed: ' . $e->getMessage(), $logFile);
-            tikama_json(500, ['ok' => false, 'error' => 'خطا در ثبت حساب مدیر اصلی در دیتابیس.']);
+            $meta = tikama_extract_pdo_meta($e, $adminSecrets);
+            tikama_log("Admin creation failed (username={$username}): {$meta['technical_detail']}", $logFile, $adminSecrets);
+            tikama_json(500, [
+                'ok' => false,
+                'error' => 'خطا در ثبت حساب مدیر اصلی در دیتابیس.',
+                'technical_detail' => $meta['technical_detail'],
+                'sqlstate' => $meta['sqlstate'],
+                'driver_code' => $meta['driver_code'],
+            ]);
         }
     }
 
     if ($action === 'save_settings') {
         $c = $state['db'] ?? null;
         if (!is_array($c) || empty($c['name']) || empty($state['admin'])) {
+            tikama_log('save_settings called without completed DB/admin state', $logFile);
             tikama_json(400, ['ok' => false, 'error' => 'ابتدا مراحل قبلی نصب را تکمیل کنید.']);
         }
-        $siteUrl = trim((string)($input['site_url'] ?? ''));
-        $siteName = trim((string)($input['site_name'] ?? 'TIKAMA | تیکاما'));
-        $timezone = trim((string)($input['timezone'] ?? 'Asia/Tehran'));
-        $language = trim((string)($input['language'] ?? 'fa'));
-        $calendar = trim((string)($input['calendar'] ?? 'jalali'));
-        $currency = trim((string)($input['currency'] ?? 'IRT'));
-        $contactPhone = trim((string)($input['contact_phone'] ?? ''));
+        $siteUrl = tikama_clean_input((string)($input['site_url'] ?? ''));
+        $siteName = tikama_clean_input((string)($input['site_name'] ?? 'TIKAMA | تیکاما'));
+        $timezone = tikama_clean_input((string)($input['timezone'] ?? 'Asia/Tehran'));
+        $language = tikama_clean_input((string)($input['language'] ?? 'fa'));
+        $calendar = tikama_clean_input((string)($input['calendar'] ?? 'jalali'));
+        $currency = tikama_clean_input((string)($input['currency'] ?? 'IRT'));
+        $contactPhone = tikama_clean_input((string)($input['contact_phone'] ?? ''));
+        $envSecrets = [(string)($c['pass'] ?? '')];
 
         if ($siteUrl === '' || !preg_match('#^https?://#i', $siteUrl) || !filter_var($siteUrl, FILTER_VALIDATE_URL)) {
+            tikama_log("save_settings invalid site_url: {$siteUrl}", $logFile, $envSecrets);
             tikama_json(400, ['ok' => false, 'error' => 'لطفاً آدرس اصلی سایت را با پیشوند https:// یا http:// به‌درستی وارد کنید.']);
         }
         $parsedDomain = (string)(parse_url($siteUrl, PHP_URL_HOST) ?: ($_SERVER['HTTP_HOST'] ?? 'tikama.ir'));
@@ -2325,13 +2565,21 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $envPath = $rootDir . '/.env';
             if (is_file($envPath)) {
                 $envBackup = $storageDir . '/env.backup.' . date('Ymd_His');
-                @copy($envPath, $envBackup);
-                @chmod($envBackup, 0600);
+                if (@copy($envPath, $envBackup)) {
+                    @chmod($envBackup, 0600);
+                    tikama_log('Backed up previous .env to storage/' . basename($envBackup), $logFile, $envSecrets);
+                } else {
+                    tikama_log('Warning: could not back up existing .env before update', $logFile, $envSecrets);
+                }
             }
 
             $appKey = bin2hex(random_bytes(32));
             $sessionSecret = hash('sha256', 'TIKAMA_SESSION:' . $appKey);
             $encKey = hash('sha256', 'TIKAMA_DATA_ENC:' . $appKey);
+            $envSecrets[] = $appKey;
+            $envSecrets[] = $sessionSecret;
+            $envSecrets[] = $encKey;
+
             $envLines = [
                 'APP_NAME=' . env_quote($siteName ?: 'TIKAMA | تیکاما'),
                 'APP_ENV="production"',
@@ -2350,28 +2598,51 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'DB_PASSWORD=' . env_quote((string)$c['pass']),
                 'TZ=' . env_quote($timezone ?: 'Asia/Tehran'),
             ];
-            if (@file_put_contents($envPath, implode("\\n", $envLines) . "\\n") === false) {
-                tikama_json(500, ['ok' => false, 'error' => 'امکان نوشتن فایل پیکربندی .env وجود ندارد. دسترسی پوشه اصلی هاست را بررسی کنید.']);
+            $envContent = implode("\\n", $envLines) . "\\n";
+            $bytesWritten = @file_put_contents($envPath, $envContent, LOCK_EX);
+            if ($bytesWritten === false) {
+                $bytesWritten = @file_put_contents($envPath, $envContent);
+            }
+            if ($bytesWritten === false || $bytesWritten < strlen($envContent)) {
+                $wErr = error_get_last();
+                tikama_log('Failed writing .env: ' . ($wErr['message'] ?? 'permission denied or partial write'), $logFile, $envSecrets);
+                tikama_json(500, [
+                    'ok' => false,
+                    'error' => 'امکان نوشتن کامل فایل پیکربندی .env وجود ندارد. دسترسی پوشه اصلی هاست را بررسی کنید.',
+                    'technical_detail' => tikama_sanitize_text((string)($wErr['message'] ?? 'write_failed'), $envSecrets),
+                ]);
             }
             @chmod($envPath, 0600);
 
             $state['settings'] = $cfgPairs + ['site_name' => $siteName, 'domain' => $parsedDomain];
             $state['max_completed_step'] = max((int)$state['max_completed_step'], 5);
             $state['current_step'] = 6;
-            tikama_save_state($stateFile, $state);
+            if (!tikama_save_state($stateFile, $state)) {
+                tikama_json(500, ['ok' => false, 'error' => 'تنظیمات و فایل .env ذخیره شدند، اما ذخیره وضعیت موقت در storage/ ناموفق بود.']);
+            }
+            tikama_log("Initial settings and .env saved for domain={$parsedDomain}", $logFile, $envSecrets);
 
             tikama_json(200, ['ok' => true, 'next_step' => 6]);
         } catch (Throwable $e) {
-            tikama_log('Initial settings save failed: ' . $e->getMessage(), $logFile);
-            tikama_json(500, ['ok' => false, 'error' => 'خطا در ذخیره تنظیمات اولیه یا فایل .env.']);
+            $meta = tikama_extract_pdo_meta($e, $envSecrets);
+            tikama_log('Initial settings save failed: ' . $meta['technical_detail'], $logFile, $envSecrets);
+            tikama_json(500, [
+                'ok' => false,
+                'error' => 'خطا در ذخیره تنظیمات اولیه یا فایل .env.',
+                'technical_detail' => $meta['technical_detail'],
+                'sqlstate' => $meta['sqlstate'],
+                'driver_code' => $meta['driver_code'],
+            ]);
         }
     }
 
     if ($action === 'finalize') {
         $c = $state['db'] ?? null;
         if (!is_array($c) || empty($c['name']) || empty($state['settings']) || !is_file($rootDir . '/.env')) {
-            tikama_json(400, ['ok' => false, 'error' => 'مراحل قبلی هنوز کامل نشده‌اند.']);
+            tikama_log('finalize called with incomplete state or missing .env', $logFile);
+            tikama_json(400, ['ok' => false, 'error' => 'مراحل قبلی هنوز کامل نشده‌اند یا فایل .env ایجاد نشده است.']);
         }
+        $finSecrets = [(string)($c['pass'] ?? '')];
         try {
             $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
             $tablesCount = count($pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN));
@@ -2379,8 +2650,15 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $frontendReady = is_file($rootDir . '/public/index.html');
             $apiReady = is_file($rootDir . '/api/index.php');
 
-            if ($tablesCount < 20 || !$adminRow || !$frontendReady || !$apiReady) {
-                tikama_json(500, ['ok' => false, 'error' => 'بررسی سلامت نهایی ناموفق بود (جداول، مدیر اصلی یا فایل‌های خروجی کامل نیستند).']);
+            $failures = [];
+            if ($tablesCount < 20) $failures[] = "تعداد جداول کافی نیست ({$tablesCount})";
+            if (!$adminRow) $failures[] = 'حساب فعال super_admin یافت نشد';
+            if (!$frontendReady) $failures[] = 'فایل public/index.html یافت نشد';
+            if (!$apiReady) $failures[] = 'فایل api/index.php یافت نشد';
+            if (!empty($failures)) {
+                $fTxt = implode(' | ', $failures);
+                tikama_log('Finalize health check failed: ' . $fTxt, $logFile, $finSecrets);
+                tikama_json(500, ['ok' => false, 'error' => 'بررسی سلامت نهایی ناموفق بود.', 'technical_detail' => $fTxt]);
             }
 
             $pdo->prepare("INSERT INTO system_config (config_key, config_value) VALUES ('installation_locked', '1') ON DUPLICATE KEY UPDATE config_value = '1'")->execute();
@@ -2388,16 +2666,23 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             @mkdir($storageDir, 0755, true);
             $lockData = json_encode([
                 'installed_at' => date('c'),
-                'version' => '4.4.0',
+                'version' => '4.4.1',
                 'schema_version' => '2026.12.24-v44',
                 'php_version' => PHP_VERSION,
                 'tables_count' => $tablesCount,
             ], JSON_UNESCAPED_UNICODE);
 
-            if (@file_put_contents($lockFile, $lockData) === false) {
-                tikama_json(500, ['ok' => false, 'error' => 'امکان ساخت فایل قفل storage/installed.lock وجود ندارد.']);
+            if (@file_put_contents($lockFile, $lockData, LOCK_EX) === false && @file_put_contents($lockFile, $lockData) === false) {
+                $lErr = error_get_last();
+                tikama_log('Failed writing storage/installed.lock: ' . ($lErr['message'] ?? 'not writable'), $logFile, $finSecrets);
+                tikama_json(500, [
+                    'ok' => false,
+                    'error' => 'امکان ساخت فایل قفل storage/installed.lock وجود ندارد. دسترسی پوشه storage را بررسی کنید.',
+                    'technical_detail' => (string)($lErr['message'] ?? 'lock_write_failed'),
+                ]);
             }
             @chmod($lockFile, 0640);
+            tikama_log("Installation finalized and locked: tables={$tablesCount} admin={$adminRow['username']}", $logFile, $finSecrets);
 
             // Clean up sensitive temporary state file containing DB password
             @unlink($stateFile);
@@ -2415,16 +2700,27 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 ],
             ]);
         } catch (Throwable $e) {
-            tikama_log('Finalize failed: ' . $e->getMessage(), $logFile);
-            tikama_json(500, ['ok' => false, 'error' => 'خطا در بررسی نهایی سلامت و قفل‌گذاری نصب.']);
+            $meta = tikama_extract_pdo_meta($e, $finSecrets);
+            tikama_log('Finalize failed: ' . $meta['technical_detail'], $logFile, $finSecrets);
+            tikama_json(500, [
+                'ok' => false,
+                'error' => 'خطا در بررسی نهایی سلامت و قفل‌گذاری نصب.',
+                'technical_detail' => $meta['technical_detail'],
+                'sqlstate' => $meta['sqlstate'],
+                'driver_code' => $meta['driver_code'],
+            ]);
         }
     }
 
+    tikama_log("Unknown installer action requested: {$action}", $logFile);
     tikama_json(400, ['ok' => false, 'error' => 'عملیات درخواستی معتبر نیست.']);
 }
 
 // Initial GET load: prepare current resumable state and server check
 $reqsCheck = checkServerRequirements($rootDir);
+if (!is_file($logFile) || filesize($logFile) === 0) {
+    tikama_log('Installer initialized (PHP ' . PHP_VERSION . ', log_writable=' . (!empty($reqsCheck['logWritable']) ? '1' : '0') . ', env_exists=' . (!empty($reqsCheck['envExists']) ? '1' : '0') . ')', $logFile);
+}
 $state = tikama_load_state($stateFile);
 $initialStep = max(1, min(6, (int)($state['current_step'] ?: 1)));
 if (!$reqsCheck['canProceed']) {
@@ -2481,6 +2777,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     .alert-err{background:#450A0A;border:1px solid #EF4444;color:#FECACA}
     .alert-warn{background:#422006;border:1px solid #F59E0B;color:#FDE68A}
     .alert-ok{background:#052E16;border:1px solid #10B981;color:#A7F3D0}
+    .err-meta{margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,.35);border:1px solid rgba(248,113,113,.35);font-family:monospace;font-size:11.5px;direction:ltr;text-align:left;word-break:break-word;color:#FED7AA;white-space:pre-wrap}
     .check-box{display:none;align-items:flex-start;gap:10px;margin-top:14px;background:#1E1B10;border:1px solid #F59E0B;padding:12px;border-radius:10px;font-size:13px;cursor:pointer}
     .check-box.show{display:flex}
     .check-box input{width:auto;margin-top:4px}
@@ -2665,12 +2962,32 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
   function clearAlerts(){
     errEl.classList.remove('show');
+    errEl.innerHTML = '';
     warnEl.classList.remove('show');
     okEl.classList.remove('show');
   }
-  function showErr(msg){
+  function buildErrMeta(meta){
+    var parts = [];
+    if (meta && meta.req_id) parts.push('Request ID: ' + meta.req_id);
+    if (meta && meta.sqlstate) parts.push('SQLSTATE: ' + meta.sqlstate);
+    if (meta && meta.driver_code) parts.push('Driver Code: ' + meta.driver_code);
+    if (meta && meta.technical_detail) parts.push(meta.technical_detail);
+    if (meta && meta.logged === false) parts.push('Log status: NOT writable (check storage/ permissions 755)');
+    else if (meta && meta.log_path) parts.push('Log: ' + meta.log_path);
+    return parts.join('\\n');
+  }
+  function showErr(msg, meta){
     clearAlerts();
-    errEl.textContent = msg;
+    var textDiv = document.createElement('div');
+    textDiv.textContent = msg;
+    errEl.appendChild(textDiv);
+    var metaStr = buildErrMeta(meta);
+    if (metaStr) {
+      var metaDiv = document.createElement('div');
+      metaDiv.className = 'err-meta';
+      metaDiv.textContent = metaStr;
+      errEl.appendChild(metaDiv);
+    }
     errEl.classList.add('show');
   }
   function showWarn(msg){
@@ -2699,6 +3016,23 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     if (fill) fill.style.width = Math.round((currentStep / 6) * 100) + '%';
   };
 
+  function safePreviewResponse(raw, payload){
+    var text = String(raw || '')
+      .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')
+      .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim();
+    if (payload && payload.db_pass && payload.db_pass.length >= 2) {
+      text = text.split(payload.db_pass).join('[REDACTED]');
+    }
+    if (payload && payload.password && payload.password.length >= 2) {
+      text = text.split(payload.password).join('[REDACTED]');
+    }
+    if (text.length > 260) text = text.slice(0, 260) + '...';
+    return text || '(empty response body)';
+  }
+
   async function postAction(payload, btn, timeoutMs){
     if (inFlight) return null;
     inFlight = true;
@@ -2709,20 +3043,37 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     }
     var ctrl = new AbortController();
     var timer = setTimeout(function(){ ctrl.abort(); }, timeoutMs || 25000);
+    var pName = window.location.pathname || '/install/index.php';
+    var endpoint = (pName.endsWith('/') ? pName + 'index.php' : pName) + '?ajax=1&token=' + encodeURIComponent(stateToken);
 
     try {
-      var res = await fetch('?ajax=1&token=' + encodeURIComponent(stateToken), {
+      var res = await fetch(endpoint, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
         body: JSON.stringify(Object.assign({}, payload, {state_token: stateToken})),
         signal: ctrl.signal
       });
       var raw = await res.text();
+      var ct = res.headers.get('content-type') || 'unknown';
       var data;
       try {
         data = JSON.parse(raw);
       } catch (e) {
-        throw new Error('پاسخ نامعتبر از سرور دریافت شد (HTTP ' + res.status + '). فایل storage/installer.log را بررسی کنید.');
+        var preview = safePreviewResponse(raw, payload);
+        var hint = 'پاسخ غیرJSON از سرور دریافت شد (HTTP ' + res.status + ').';
+        if (res.status === 409) {
+          hint = 'سرور یا فایروال هاست (مانند ModSecurity / LiteSpeed / ProxyErrorOverride) پاسخ HTTP 409 را با صفحه خطای غیرJSON جایگزین کرده است. مطمئن شوید آخرین نسخه نصاب Extract شده و لاگ Errors در cPanel را بررسی کنید.';
+        } else if (res.status === 403 || res.status === 406) {
+          hint = 'درخواست توسط فایروال هاست (ModSecurity/Imunify360) یا محدودیت دسترسی مسدود شده است (HTTP ' + res.status + ').';
+        }
+        var parseErr = new Error(hint);
+        parseErr.data = {
+          technical_detail: 'HTTP ' + res.status + ' | Content-Type: ' + ct + '\\nResponse preview: ' + preview,
+          req_id: res.headers.get('x-tikama-request-id') || '',
+          log_path: 'storage/installer.log (یا cPanel Errors / error_log)'
+        };
+        parseErr.status = res.status;
+        throw parseErr;
       }
       if (!res.ok || !data.ok) {
         var err = new Error(data.error || ('خطای سرور (HTTP ' + res.status + ')'));
@@ -2761,7 +3112,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
       if (data.reqs.canProceed) showOk('تمام پیش‌نیازهای الزامی سرور برقرار هستند.');
       else showErr('برخی پیش‌نیازهای الزامی سرور برقرار نیستند. موارد قرمز را در cPanel فعال کنید.');
     } catch (e) {
-      showErr(e.message);
+      showErr(e.message, e.data);
     }
   });
 
@@ -2777,7 +3128,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
       maxCompleted = Math.max(maxCompleted, 1);
       goStep(2);
     } catch (e) {
-      showErr(e.message);
+      showErr(e.message, e.data);
     }
   });
 
@@ -2797,7 +3148,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     try {
       var data = await postAction(Object.assign({action: 'test_db'}, readDbInputs()), this, 20000);
       if (!data) return;
-      if (data.existing_tables_count > 0) {
+      if (data.existing_tables_count > 0 || data.env_exists) {
         document.getElementById('nonEmptyBox').classList.add('show');
         showWarn(data.message);
       } else {
@@ -2805,7 +3156,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
         showOk(data.message);
       }
     } catch (e) {
-      showErr(e.message);
+      showErr(e.message, e.data);
     }
   });
 
@@ -2822,7 +3173,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
         document.getElementById('nonEmptyBox').classList.add('show');
         showWarn(e.message);
       } else {
-        showErr(e.message);
+        showErr(e.message, e.data);
       }
     }
   });
@@ -2840,7 +3191,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
       goStep(4);
       showOk('تمام جداول، روابط و ایندکس‌ها با موفقیت ایجاد و تأیید شدند.');
     } catch (e) {
-      showErr(e.message);
+      showErr(e.message, e.data);
     }
   });
 
@@ -2867,7 +3218,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
         document.getElementById('confirmAdminBox').classList.add('show');
         showWarn(e.message);
       } else {
-        showErr(e.message);
+        showErr(e.message, e.data);
       }
     }
   });
@@ -2891,7 +3242,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
       goStep(6);
       showOk('تنظیمات اولیه و فایل پیکربندی .env با موفقیت ذخیره شدند.');
     } catch (e) {
-      showErr(e.message);
+      showErr(e.message, e.data);
     }
   });
 
@@ -2915,7 +3266,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
       goStep(6);
       showOk('نصب تیکاما با موفقیت کامل شد و دسترسی عمومی به نصاب به صورت امن قفل گردید.');
     } catch (e) {
-      showErr(e.message);
+      showErr(e.message, e.data);
     }
   });
 
@@ -3346,7 +3697,7 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.4.0
+نسخه برنامه: 4.4.1
 نسخه اسکیمای دیتابیس: 2026.12.24-v44
 زمان ساخت بسته: ${builtAtIso}
 آمار دقیق اسکیمای MariaDB / MySQL:
@@ -3358,12 +3709,12 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
   - فونت‌های فارسی PDF (Vazirmatn): ${fontsCount} فایل
   - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس' : 'یافت نشد (فقط نسخه جایگزین README)'}
 
-تغییرات کلیدی نسخه 4.4.0 در این Installer:
-- هماهنگ‌سازی کامل با تمام ۱۳ اصلاح اخیر تیکاما (تخفیف اختصاصی سانس، انحصار متقابل تخفیف سانس و کد تخفیف، هندسه پویا و قابل جابه‌جایی سن/استیج روی نقشه سالن، ابطال توکن با token_version، دسته‌بندی بلیت‌ها بر اساس سفارش در پنل مشتری و نماینده، حذف مالی از نمایش بلیت نماینده، اصلاح QR و PDF بدون برعکس‌سازی اعداد و حذف تب تخفیف از پروفایل مشتری).
-- به‌روزرسانی Sentinel Columnها از ۶ ستون به ۲۰ ستون (شامل تمام ۱۲ ستون جدید v44) در installer و bootstrap.php تا ارتقاهای قبلی هم بدون خطای SQLSTATE[42S22] همگام شوند.
-- محافظت چندلایه در برابر نصب مجدد ناخواسته و حذف اطلاعات: بررسی storage/installed.lock و وجود .env، پشتیبان‌گیری خودکار از .env قبلی در storage/env.backup.*، نیاز به تأیید صریح برای دیتابیس غیرخالی و نیز تأیید صریح قبل از بازنویسی حساب super_admin موجود.
-- اصلاح فرم ساخت حساب مدیر اصلی: حذف پورت از HTTP_HOST هنگام ساخت ایمیل پیش‌فرض، اعتبارسنجی نام کاربری و طول رمز عبور UTF-8، پر کردن first_name/last_name طبق قرارداد واحد نام، و افزایش token_version هنگام بازنشانی رمز.
-- امن‌سازی پوشه uploads/ با فایل uploads/.htaccess جهت مسدودسازی اجرای اسکریپت‌های PHP.
+تغییرات کلیدی نسخه 4.4.1 (رفع ریشه‌ای خطای HTTP 409 و عدم ایجاد installer.log):
+- حذف کامل پاسخ HTTP 409 از مراحل save_db و create_admin و جایگزینی با HTTP 200 دارای ok=false و code=CONFIRM_EXISTING_DB / CONFIRM_EXISTING_ADMIN تا Apache ErrorDocument 409، ProxyErrorOverride، LiteSpeed یا ModSecurity نتوانند بدنه JSON را با HTML جایگزین کنند.
+- افزودن JSON_INVALID_UTF8_SUBSTITUTE، بررسی خروجی json_encode و ارسال هدرهای Content-Length و X-Tikama-Request-Id در tikama_json.
+- بازطراحی سیستم لاگ‌گیری storage/installer.log با ساخت اولیه، آزمون واقعی قابلیت نوشتن در مرحله ۱، Fallback به sys_get_temp_dir و error_log، ثبت تمام رویدادها/خطاها در همه ۶ مرحله با شناسه REQ-XXXXXXXX و سانسور کامل رمز عبور دیتابیس، رمز مدیر و کلیدهای امنیتی.
+- اصلاح باگ Frontend در test_db (نمایش باکس تأیید هنگام وجود .env حتی در دیتابیس خالی)، استفاده از مسیر کامل index.php برای POST، و نمایش جزئیات فنی ایمن (SQLSTATE، Driver Code، پیش‌نمایش غیرJSON بدون افشای رمز).
+- بررسی بازگشت tikama_save_state و پاک‌سازی کاراکترهای نامرئی کپی‌شده در فیلدهای اتصال دیتابیس، به‌علاوه پیام‌های دقیق‌تر برای کدهای 1044/1045/1049/2002/2006.
 
 ساختار فایل‌های داخل پکیج:
 - install/index.php و install/.htaccess
@@ -3389,7 +3740,7 @@ function buildTestReportText(builtAtIso: string, distIncluded: boolean, entriesC
 گزارش واقعی تست و بررسی فنی بسته نصاب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه: 4.4.0 | اسکیما: 2026.12.24-v44
+نسخه: 4.4.1 | اسکیما: 2026.12.24-v44
 زمان ساخت: ${builtAtIso}
 تعداد فایل‌های داخل ZIP: ${entriesCount} فایل
 فرانت‌اند dist/ شامل شده: ${distIncluded ? 'بله' : 'خیر'}
