@@ -49,11 +49,11 @@ import { AdminSmsPanelsManager } from './AdminSmsPanelsManager';
 import {
   AdminMediaLibrary,
   AdminPermissionsManager,
-  AdminReviewsModerator,
   AdminSessionsManager,
   AdminSiteSettings,
   AdminTicketsManager,
 } from './AdminOperationsPanels';
+import { AdminReviewsManager } from './AdminReviewsManager';
 import { AdminRepresentatives } from './AdminRepresentatives';
 import { AdminTicketTemplateEditor } from './AdminTicketTemplateEditor';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
@@ -1111,7 +1111,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
           )}
 
           {/* 10. REVIEWS MODERATION */}
-          {section === 'reviews' && <AdminReviewsModerator />}
+          {section === 'reviews' && <AdminReviewsManager events={eventsData.events} />}
 
           {/* 10. FINANCIAL REPORTS */}
           {section === 'reports' && (

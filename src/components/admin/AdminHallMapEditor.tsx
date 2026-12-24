@@ -159,6 +159,11 @@ export const AdminHallMapEditor: React.FC = () => {
   const [name, setName] = useState('');
   const [venueInfo, setVenueInfo] = useState<VenueFormValue>({ ...EMPTY_VENUE_FORM });
   const [stageLabel, setStageLabel] = useState('صحنه اجرا / STAGE');
+  const [stageShape, setStageShape] = useState<'rectangle' | 'square' | 'ellipse' | 'circle'>('rectangle');
+  const [stageX, setStageX] = useState<number | null>(null);
+  const [stageY, setStageY] = useState<number | null>(12);
+  const [stageWidth, setStageWidth] = useState<number>(300);
+  const [stageHeight, setStageHeight] = useState<number>(44);
   const [canvasWidth, setCanvasWidth] = useState(960);
   const [canvasHeight, setCanvasHeight] = useState(640);
 
@@ -208,6 +213,7 @@ export const AdminHallMapEditor: React.FC = () => {
   // Unified Pointer Dragging ref
   const dragRef = useRef<
     | { type: 'pan'; pointerId: number; startX: number; startY: number; origX: number; origY: number }
+    | { type: 'stage'; pointerId: number; startX: number; startY: number; origX: number; origY: number }
     | { type: 'aisle'; pointerId: number; id: string; startX: number; startY: number; origX: number; origY: number }
     | {
         type: 'row';
@@ -338,6 +344,11 @@ export const AdminHallMapEditor: React.FC = () => {
     setName('');
     setVenueInfo({ ...EMPTY_VENUE_FORM });
     setStageLabel('صحنه اجرا / STAGE');
+    setStageShape('rectangle');
+    setStageWidth(300);
+    setStageHeight(44);
+    setStageX(null);
+    setStageY(12);
     setCanvasWidth(960);
     setCanvasHeight(640);
     setSections([defaultSec]);
@@ -388,6 +399,25 @@ export const AdminHallMapEditor: React.FC = () => {
       geo_lng: m.geo_lng ?? null,
     });
     setStageLabel(m.stage_label || 'صحنه اجرا / STAGE');
+    const loadedShape =
+      m.stage_shape === 'ellipse' || m.stage_shape === 'square' || m.stage_shape === 'circle' || m.stage_shape === 'rectangle'
+        ? m.stage_shape
+        : 'rectangle';
+    const defStageW = loadedShape === 'square' || loadedShape === 'circle' ? 140 : 300;
+    const defStageH = loadedShape === 'square' || loadedShape === 'circle' ? 140 : 44;
+    setStageShape(loadedShape);
+    setStageWidth(m.stage_width != null && Number(m.stage_width) > 0 ? Number(m.stage_width) : defStageW);
+    setStageHeight(
+      loadedShape === 'square' || loadedShape === 'circle'
+        ? m.stage_width != null && Number(m.stage_width) > 0
+          ? Number(m.stage_width)
+          : defStageW
+        : m.stage_height != null && Number(m.stage_height) > 0
+          ? Number(m.stage_height)
+          : defStageH
+    );
+    setStageX(m.stage_x != null ? Number(m.stage_x) : null);
+    setStageY(m.stage_y != null ? Number(m.stage_y) : 12);
     setCanvasWidth(Math.max(600, m.canvas_width || 960));
     setCanvasHeight(Math.max(420, m.canvas_height || 640));
     setSections(parsedSections);
@@ -794,7 +824,12 @@ export const AdminHallMapEditor: React.FC = () => {
     const dx = Math.round((e.clientX - d.startX) / zoom);
     const dy = Math.round((e.clientY - d.startY) / zoom);
 
-    if (d.type === 'aisle') {
+    if (d.type === 'stage') {
+      const effectiveW = stageShape === 'square' || stageShape === 'circle' ? stageWidth : stageWidth;
+      const effectiveH = stageShape === 'square' || stageShape === 'circle' ? stageWidth : stageHeight;
+      setStageX(Math.max(0, Math.min(Math.max(0, canvasWidth - effectiveW), Math.round(d.origX + dx))));
+      setStageY(Math.max(0, Math.min(Math.max(0, canvasHeight - effectiveH), Math.round(d.origY + dy))));
+    } else if (d.type === 'aisle') {
       setAisles((prev) =>
         prev.map((a) => (a.id === d.id ? { ...a, x: Math.max(0, d.origX + dx), y: Math.max(40, d.origY + dy) } : a))
       );
@@ -861,6 +896,11 @@ export const AdminHallMapEditor: React.FC = () => {
         geo_lat: venueInfo.geo_lat,
         geo_lng: venueInfo.geo_lng,
         stage_label: stageLabel.trim() || 'صحنه اجرا / STAGE',
+        stage_shape: stageShape,
+        stage_x: stageX,
+        stage_y: stageY ?? 12,
+        stage_width: Math.max(40, stageWidth),
+        stage_height: stageShape === 'square' || stageShape === 'circle' ? Math.max(40, stageWidth) : Math.max(28, stageHeight),
         canvas_width: canvasWidth,
         canvas_height: canvasHeight,
         sections,
@@ -1203,6 +1243,87 @@ export const AdminHallMapEditor: React.FC = () => {
                 />
               </div>
             </div>
+          </div>
+
+          {/* Stage Shape, Size & Position Controls (Draggable Directly on Canvas) */}
+          <div className="p-3.5 rounded-xl bg-amber-500/5 border border-amber-500/25 flex flex-wrap items-end gap-3 text-xs">
+            <div className="space-y-1">
+              <label className="block text-[11px] font-bold text-amber-700 dark:text-amber-300">شکل صحنه (Stage)</label>
+              <div className="flex flex-wrap items-center gap-1">
+                {([
+                  { id: 'rectangle', label: 'مستطیل' },
+                  { id: 'square', label: 'مربع' },
+                  { id: 'ellipse', label: 'بیضی' },
+                  { id: 'circle', label: 'دایره' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setStageShape(opt.id);
+                      if (opt.id === 'square' || opt.id === 'circle') {
+                        const side = Math.min(240, Math.max(60, stageHeight > 60 ? stageHeight : 140));
+                        setStageWidth(side);
+                        setStageHeight(side);
+                      } else if (stageWidth === stageHeight && stageHeight >= 100) {
+                        setStageWidth(300);
+                        setStageHeight(44);
+                      }
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold border transition cursor-pointer ${
+                      stageShape === opt.id
+                        ? 'bg-amber-500 text-slate-950 border-amber-500'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                {stageShape === 'square' || stageShape === 'circle' ? 'اندازه (px)' : 'عرض (px)'}
+              </label>
+              <input
+                type="number"
+                min={40}
+                max={canvasWidth}
+                value={stageWidth}
+                onChange={(e) => {
+                  const val = Math.max(40, Math.min(canvasWidth, Number(e.target.value) || 40));
+                  setStageWidth(val);
+                  if (stageShape === 'square' || stageShape === 'circle') setStageHeight(val);
+                }}
+                className="w-24 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 tabular-nums"
+              />
+            </div>
+            {stageShape !== 'square' && stageShape !== 'circle' && (
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">ارتفاع (px)</label>
+                <input
+                  type="number"
+                  min={28}
+                  max={canvasHeight}
+                  value={stageHeight}
+                  onChange={(e) => setStageHeight(Math.max(28, Math.min(canvasHeight, Number(e.target.value) || 28)))}
+                  className="w-24 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 tabular-nums"
+                />
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setStageX(null);
+                setStageY(12);
+              }}
+              className="px-3 py-1.5 rounded-lg border border-amber-500/40 bg-white dark:bg-slate-900 text-amber-700 dark:text-amber-300 font-bold cursor-pointer hover:bg-amber-500/10"
+            >
+              تراز وسط بالا
+            </button>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 mr-auto">
+              برای جابه‌جایی موقعیت صحنه، آن را مستقیم روی بوم نقشه بکشید و رها کنید (Drag &amp; Drop).
+            </span>
           </div>
 
           {/* Full Structured Venue Metadata & Neshan Navigation */}
@@ -1946,13 +2067,53 @@ export const AdminHallMapEditor: React.FC = () => {
                     backgroundSize: '20px 20px',
                   }}
                 >
-                  {/* Stage Banner */}
-                  <div
-                    className="absolute left-1/2 -translate-x-1/2 top-4 px-16 py-2.5 rounded-b-3xl bg-gradient-to-b from-amber-500/30 to-amber-500/5 border border-amber-500/40 text-amber-300 font-extrabold text-xs tracking-wide text-center"
-                    style={{ minWidth: 320 }}
-                  >
-                    {stageLabel}
-                  </div>
+                  {/* Interactive Draggable Stage (exact same coordinate system as customer view) */}
+                  {(() => {
+                    const effectiveW = Math.max(40, stageWidth);
+                    const effectiveH = stageShape === 'square' || stageShape === 'circle' ? effectiveW : Math.max(28, stageHeight);
+                    const effectiveX = stageX != null ? stageX : Math.round((canvasWidth - effectiveW) / 2);
+                    const effectiveY = stageY != null ? stageY : 12;
+                    const borderRadius =
+                      stageShape === 'circle'
+                        ? '9999px'
+                        : stageShape === 'ellipse'
+                          ? '50% / 50%'
+                          : stageShape === 'square'
+                            ? '16px'
+                            : '10px 10px 28px 28px';
+                    return (
+                      <div
+                        onPointerDown={(e) => {
+                          if (previewMode || toolMode === 'pan') return;
+                          e.stopPropagation();
+                          pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                          if (pointersRef.current.size > 1) return;
+                          e.currentTarget.setPointerCapture?.(e.pointerId);
+                          dragRef.current = {
+                            type: 'stage',
+                            pointerId: e.pointerId,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            origX: effectiveX,
+                            origY: effectiveY,
+                          };
+                        }}
+                        title={previewMode ? stageLabel : 'برای جابه‌جایی صحنه بکشید و رها کنید'}
+                        className={`absolute bg-gradient-to-b from-amber-500/30 to-amber-500/10 border-2 border-amber-500/50 text-amber-300 font-extrabold text-xs tracking-wide flex items-center justify-center text-center px-3 shadow-md select-none ${
+                          previewMode || toolMode === 'pan' ? 'pointer-events-none' : 'cursor-move hover:ring-2 hover:ring-amber-400/60'
+                        }`}
+                        style={{
+                          left: effectiveX,
+                          top: effectiveY,
+                          width: effectiveW,
+                          height: effectiveH,
+                          borderRadius,
+                        }}
+                      >
+                        <span className="leading-snug pointer-events-none">{stageLabel}</span>
+                      </div>
+                    );
+                  })()}
 
                   {/* Independent Aisles (never clickable as seats, never seat #0) */}
                   {aisles.map((aisle) => {

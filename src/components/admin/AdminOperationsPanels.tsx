@@ -25,6 +25,7 @@ import { apiRequest, downloadAuthPdf, formatJalaliFromIso, formatNumberFa, forma
 import { formatJalaliString, getTodayJalali, jalaliToGregorianIsoDate, utcIsoToTehranParts } from '../../lib/jalali';
 import type { EventItem, EventSession, IssuedTicket, ReviewItem, SessionTag } from '../../types/tikama';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
+import { EnamadBadge } from '../EnamadBadge';
 import { getSessionTagChipClass, SessionTagsEditor } from './SessionTagsEditor';
 
 // =========================================================================
@@ -82,6 +83,8 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
     allow_late_rep_sale: false,
     sale_starts_at: '' as string,
     sale_ends_at: '' as string,
+    discount_enabled: false,
+    discount_percent: 0,
     tags: [] as SessionTag[],
   });
 
@@ -160,11 +163,13 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
           allow_late_rep_sale: newSess.allow_late_rep_sale,
           sale_starts_at: newSess.sale_starts_at || null,
           sale_ends_at: newSess.sale_ends_at || null,
+          discount_enabled: newSess.discount_enabled && Number(newSess.discount_percent) > 0,
+          discount_percent: newSess.discount_enabled ? Math.min(100, Math.max(0, Number(newSess.discount_percent || 0))) : 0,
           tags: newSess.tags,
         }),
       });
       setCreating(false);
-      setNewSess((prev) => ({ ...prev, tags: [] }));
+      setNewSess((prev) => ({ ...prev, discount_enabled: false, discount_percent: 0, tags: [] }));
       setFeedback('سانس جدید با موفقیت ایجاد شد (همراه با اتصال کامل به نقشه سالن، قیمت‌گذاری و قفل‌های دائمی رویداد).');
       await load(eventFilter);
       onChanged?.();
@@ -184,6 +189,7 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
       const token = getAuthToken();
       const res = await fetch(`/api/admin/sessions/${editing.id}`, {
         method: 'PUT',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -205,6 +211,8 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
           online_sale_status: editing.online_sale_status || 'active',
           timer_enabled: Boolean(editing.timer_enabled) || editing.online_sale_status === 'scheduled',
           status: editing.status,
+          discount_enabled: Boolean(editing.discount_enabled) && Number(editing.discount_percent || 0) > 0,
+          discount_percent: editing.discount_enabled ? Math.min(100, Math.max(0, Number(editing.discount_percent || 0))) : 0,
           tags: editing.tags || [],
           confirmScheduleChange,
         }),
@@ -524,6 +532,50 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
             </div>
           </div>
 
+          {/* Permanent Per-Session Discount */}
+          <div className="p-3 rounded-xl bg-white dark:bg-[#141720] border border-slate-200 dark:border-white/10 flex flex-wrap items-center gap-4 text-xs">
+            <label className="flex items-center gap-2 font-bold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={newSess.discount_enabled}
+                onChange={(e) =>
+                  setNewSess({
+                    ...newSess,
+                    discount_enabled: e.target.checked,
+                    discount_percent: e.target.checked && !newSess.discount_percent ? 10 : newSess.discount_percent,
+                  })
+                }
+              />
+              تخفیف دائمی و اختصاصی برای این سانس
+            </label>
+            {newSess.discount_enabled && (
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] font-semibold text-slate-500">درصد تخفیف:</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={newSess.discount_percent}
+                  onChange={(e) =>
+                    setNewSess({
+                      ...newSess,
+                      discount_percent: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                    })
+                  }
+                  className="w-20 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14] font-data tabular-nums text-center"
+                />
+                <span className="font-bold text-[var(--tikama-primary)]">٪</span>
+                <button
+                  type="button"
+                  onClick={() => setNewSess({ ...newSess, discount_enabled: false, discount_percent: 0 })}
+                  className="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                >
+                  حذف تخفیف
+                </button>
+              </div>
+            )}
+          </div>
+
           <SessionTagsEditor
             tags={newSess.tags}
             onChange={(nextTags) => setNewSess({ ...newSess, tags: nextTags })}
@@ -748,6 +800,53 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
               />
             </div>
 
+            {/* Permanent Per-Session Discount (Edit / Disable / Delete) */}
+            <div className="p-3 rounded-xl bg-white dark:bg-[#141720] border border-slate-200 dark:border-white/10 flex flex-wrap items-center gap-4 text-xs">
+              <label className="flex items-center gap-2 font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editing.discount_enabled)}
+                  onChange={(e) =>
+                    setEditing({
+                      ...editing,
+                      discount_enabled: e.target.checked ? 1 : 0,
+                      discount_percent:
+                        e.target.checked && !Number(editing.discount_percent || 0)
+                          ? 10
+                          : Number(editing.discount_percent || 0),
+                    })
+                  }
+                />
+                تخفیف دائمی و اختصاصی برای این سانس
+              </label>
+              {Boolean(editing.discount_enabled) && (
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] font-semibold text-slate-500">درصد تخفیف:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={Number(editing.discount_percent || 0)}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        discount_percent: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                      })
+                    }
+                    className="w-20 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#090B14] font-data tabular-nums text-center"
+                  />
+                  <span className="font-bold text-[var(--tikama-primary)]">٪</span>
+                  <button
+                    type="button"
+                    onClick={() => setEditing({ ...editing, discount_enabled: 0, discount_percent: 0 })}
+                    className="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                  >
+                    حذف تخفیف
+                  </button>
+                </div>
+              )}
+            </div>
+
             <SessionTagsEditor
               tags={editing.tags || []}
               onChange={(nextTags) => setEditing({ ...editing, tags: nextTags })}
@@ -813,6 +912,14 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                     <div className="font-bold text-slate-900 dark:text-white">{s.event_title}</div>
                     <div className="text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
                       <span>{s.sale_type === 'capacity' ? 'ظرفیت آزاد' : s.hall_map_name || 'نقشه صندلی'}</span>
+                      {Boolean(s.discount_enabled) && Number(s.discount_percent || 0) > 0 && (
+                        <span
+                          className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-extrabold text-white"
+                          style={{ backgroundColor: 'var(--tikama-primary, #7C3AED)' }}
+                        >
+                          {formatNumberFa(Number(s.discount_percent))}٪ تخفیف
+                        </span>
+                      )}
                       {(s.tags || []).map((t, tIdx) => (
                         <span
                           key={t.id || `${s.id}-t-${tIdx}`}
@@ -1568,6 +1675,112 @@ export const AdminSiteSettings: React.FC<{ onSettingsSaved?: () => void }> = ({ 
             نمایش تعداد بلیت فروخته‌شده اینترنتی
           </label>
         </div>
+      </div>
+
+      {/* Electronic Trust Symbol (Enamad) Settings */}
+      <div className="p-5 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#141720] space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+              <BadgeCheck className="w-4 h-4 text-emerald-500" />
+              تنظیمات نماد اعتماد الکترونیکی (Enamad)
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-1">
+              کد رسمی HTML دریافت‌شده از سامانه اینماد (trustseal.enamad.ir) را در کادر زیر وارد کنید. این نماد فقط در Footer صفحات عمومی نمایش داده می‌شود و در صورت خالی یا غیرفعال بودن، هیچ فضای خالی ایجاد نخواهد شد.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 font-bold cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={cfg.enamad_enabled === '1'}
+              onChange={(e) => setCfg({ ...cfg, enamad_enabled: e.target.checked ? '1' : '0' })}
+            />
+            <span className={cfg.enamad_enabled === '1' ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'}>
+              {cfg.enamad_enabled === '1' ? 'فعال در Footer' : 'غیرفعال'}
+            </span>
+          </label>
+        </div>
+
+        <div className="space-y-2">
+          <label className="block font-bold">کد رسمی اینماد (HTML / تگ رسمی trustseal.enamad.ir)</label>
+          <textarea
+            dir="ltr"
+            rows={4}
+            value={cfg.enamad_code || ''}
+            onChange={(e) => setCfg({ ...cfg, enamad_code: e.target.value })}
+            placeholder="<a referrerpolicy='origin' target='_blank' href='https://trustseal.enamad.ir/?id=XXXXXX&Code=YYYYYY'><img referrerpolicy='origin' src='https://trustseal.enamad.ir/logo.aspx?id=XXXXXX&Code=YYYYYY' alt='' style='cursor:pointer' Code='YYYYYY'></a>"
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-[#0f1117] font-mono text-[11px] leading-relaxed"
+          />
+          <p className="text-[11px] text-slate-500">
+            فقط لینک، تصویر، iframe یا اسکریپت خارجی متعلق به دامنه رسمی <span className="font-mono">enamad.ir</span> پذیرفته می‌شود و اسکریپت‌های درون‌خطی غیرایمن مسدود می‌گردند.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={async () => {
+              setSaving(true);
+              setMsg(null);
+              try {
+                const res = await apiRequest<{ ok: boolean; settings: Record<string, string> }>('/api/admin/settings', {
+                  method: 'PUT',
+                  body: JSON.stringify({
+                    enamad_enabled: cfg.enamad_enabled === '1' ? '1' : '0',
+                    enamad_code: cfg.enamad_code || '',
+                  }),
+                });
+                setCfg(res.settings || cfg);
+                setMsg({ type: 'ok', text: 'تنظیمات نماد اعتماد الکترونیکی (Enamad) با موفقیت اعتبارسنجی و ذخیره شد.' });
+                onSettingsSaved?.();
+              } catch (e: any) {
+                setMsg({ type: 'err', text: e?.message || 'خطا در ذخیره کد اینماد.' });
+              } finally {
+                setSaving(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[var(--tikama-primary)] text-white font-bold cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-3.5 h-3.5" />
+            ذخیره تنظیمات اینماد
+          </button>
+
+          {(cfg.enamad_code || cfg.enamad_enabled === '1') && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={async () => {
+                setSaving(true);
+                setMsg(null);
+                try {
+                  const res = await apiRequest<{ ok: boolean; settings: Record<string, string> }>('/api/admin/settings', {
+                    method: 'PUT',
+                    body: JSON.stringify({ enamad_enabled: '0', enamad_code: '' }),
+                  });
+                  setCfg(res.settings || { ...cfg, enamad_enabled: '0', enamad_code: '' });
+                  setMsg({ type: 'ok', text: 'کد اینماد حذف و نمایش آن در فوتر غیرفعال شد.' });
+                  onSettingsSaved?.();
+                } catch (e: any) {
+                  setMsg({ type: 'err', text: e?.message || 'خطا در حذف کد اینماد.' });
+                } finally {
+                  setSaving(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 font-bold cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              حذف کد اینماد
+            </button>
+          )}
+        </div>
+
+        {cfg.enamad_code?.trim() && (
+          <div className="pt-3 border-t border-slate-100 dark:border-white/10 flex flex-wrap items-center gap-4">
+            <span className="text-[11px] font-semibold text-slate-500">پیش‌نمایش نماد در فوتر:</span>
+            <EnamadBadge enamadConfig={{ enabled: true, code: cfg.enamad_code }} />
+          </div>
+        )}
       </div>
     </div>
   );

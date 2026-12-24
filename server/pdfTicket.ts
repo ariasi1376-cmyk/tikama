@@ -136,14 +136,9 @@ function buildVisualRunStrings(logicalLine: string, forceDir?: 'rtl' | 'ltr'): s
 
   for (const tok of ordered) {
     if (tok.type === 'PNUM') {
-      const subParts = tok.text.match(/[۰-۹٠-٩]+|[:/.,\-]/g) || [tok.text];
-      for (const part of subParts) {
-        if (/^[۰-۹٠-٩]+$/.test(part)) {
-          visualStrings.push(Array.from(part).reverse().join(''));
-        } else {
-          visualStrings.push(part);
-        }
-      }
+      // Keep Persian/Arabic-Indic digit runs and compound dates/times (e.g. ۲۰، ۱۴۰۵، ۱۴۰۵/۱۰/۰۴، ۲۰:۳۰)
+      // strictly in LTR reading order — reversing the token array already orders RTL words visually.
+      visualStrings.push(tok.text);
     } else if (tok.type === 'PUNCT' && isRtl && MIRROR_BRACKETS[tok.text]) {
       visualStrings.push(MIRROR_BRACKETS[tok.text]);
     } else {

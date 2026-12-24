@@ -24,7 +24,7 @@ export async function apiRequest<T = any>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, { ...options, headers, credentials: 'include' });
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : await res.text();
 
@@ -128,7 +128,7 @@ export async function downloadAuthPdf(
     body = JSON.stringify(options.body);
   }
 
-  const res = await fetch(url, { method, headers, body });
+  const res = await fetch(url, { method, headers, body, credentials: 'include' });
   if (!res.ok) {
     const ct = res.headers.get('content-type') || '';
     if (ct.includes('application/json')) {

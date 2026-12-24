@@ -1,4 +1,5 @@
 import { Download, MapPin, Printer, QrCode } from 'lucide-react';
+import QRCode from 'qrcode';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { brandAssetUrl, formatToman, normalizeMediaUrl, statusLabelFa, toPersianDigits } from '../lib/api';
 import { formatJalaliWeekdayDate } from '../lib/jalali';
@@ -13,6 +14,7 @@ export interface OfficialTicketCardProps {
   preShowNoticeHtmlOverride?: string;
   preShowNoticeStyleOverride?: RichTextStyle | string | null;
   isPreview?: boolean;
+  hidePrice?: boolean;
   downloadingPdf?: boolean;
   onDownloadPdf?: () => void;
   onOpenQrModal?: () => void;
@@ -55,6 +57,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
   preShowNoticeHtmlOverride,
   preShowNoticeStyleOverride,
   isPreview = false,
+  hidePrice = false,
   downloadingPdf = false,
   onDownloadPdf,
   onOpenQrModal,
@@ -65,6 +68,30 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
   const innerRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(1);
   const [innerHeight, setInnerHeight] = useState(540);
+  const [generatedQrUrl, setGeneratedQrUrl] = useState<string>('');
+
+  const effectiveQrUrl = ticket.qrDataUrl || generatedQrUrl;
+
+  useEffect(() => {
+    if (ticket.qrDataUrl || isPreview) {
+      setGeneratedQrUrl('');
+      return;
+    }
+    const payload = String(ticket.qr_token || ticket.ticket_number || ticket.ticket_code || '').trim();
+    if (!payload) {
+      setGeneratedQrUrl('');
+      return;
+    }
+    let alive = true;
+    QRCode.toDataURL(payload, { width: 280, margin: 1, errorCorrectionLevel: 'M' })
+      .then((url) => {
+        if (alive) setGeneratedQrUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [ticket.qrDataUrl, ticket.qr_token, ticket.ticket_number, ticket.ticket_code, isPreview]);
 
   const tpl = useMemo(() => {
     const snap = parseTemplateSnapshot(ticket.template_snapshot_json);
@@ -322,13 +349,15 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
                   <span className="text-xs font-extrabold text-slate-900 truncate">{ticket.buyer_name || '—'}</span>
                 </div>
 
-                {/* Ticket Price */}
-                <div className="rounded-xl bg-slate-50 border border-slate-200/90 px-3 py-2 flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-slate-500 shrink-0">مبلغ بلیت</span>
-                  <span className="text-xs font-black tabular-nums text-slate-900">
-                    {ticket.is_guest ? 'بلیت مهمان (رایگان)' : formatToman(ticket.price_toman)}
-                  </span>
-                </div>
+                {/* Ticket Price (omitted when hidePrice is set for zero-financial rep panel) */}
+                {!hidePrice && (
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/90 px-3 py-2 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500 shrink-0">مبلغ بلیت</span>
+                    <span className="text-xs font-black tabular-nums text-slate-900">
+                      {ticket.is_guest ? 'بلیت مهمان (رایگان)' : formatToman(ticket.price_toman)}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -347,16 +376,16 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
               {/* QR Code Frame */}
               <button
                 type="button"
-                disabled={!onOpenQrModal || !ticket.qrDataUrl}
+                disabled={!onOpenQrModal || !effectiveQrUrl}
                 onClick={onOpenQrModal}
                 title={onOpenQrModal ? 'بزرگ‌نمایی QR Code' : undefined}
                 className={`p-2 bg-white rounded-xl border border-slate-300 shadow-xs ${
-                  onOpenQrModal && ticket.qrDataUrl ? 'cursor-pointer hover:scale-[1.03] transition' : 'cursor-default'
+                  onOpenQrModal && effectiveQrUrl ? 'cursor-pointer hover:scale-[1.03] transition' : 'cursor-default'
                 }`}
               >
-                {ticket.qrDataUrl ? (
+                {effectiveQrUrl ? (
                   <img
-                    src={ticket.qrDataUrl}
+                    src={effectiveQrUrl}
                     alt={`QR ${displayTicketNumber}`}
                     className="w-[132px] h-[132px] block"
                   />
@@ -476,7 +505,7 @@ export const OfficialTicketCard: React.FC<OfficialTicketCardProps> = ({
                 <span>{downloadingPdf ? 'در حال دریافت PDF...' : 'دریافت فایل PDF بلیت'}</span>
               </button>
             )}
-            {onOpenQrModal && ticket.qrDataUrl && (
+            {onOpenQrModal && effectiveQrUrl && (
               <button
                 type="button"
                 onClick={onOpenQrModal}

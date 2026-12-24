@@ -439,11 +439,13 @@ function tikama_handle_auth_customer_routes(
             array_push($params, $lk, $lk, $lk, $lk);
         }
         $stmt = $pdo->prepare(
-            'SELECT t.id, t.ticket_code, t.ticket_number, t.qr_token, t.event_id, t.session_id,
-                    t.seat_label, t.section_name, t.row_label, t.seat_number, t.sale_type,
-                    t.buyer_name, t.buyer_mobile, t.status, t.used_at, t.created_at,
+            'SELECT t.id, t.order_id, t.rep_batch_key, t.ticket_code, t.ticket_number, t.qr_token, t.event_id, t.session_id,
+                    t.seat_label, t.section_name, t.row_label, t.seat_number, t.sale_type, t.is_guest,
+                    t.buyer_name, t.status, t.used_at, t.created_at,
                     t.issued_by_rep_id, t.rep_username_snapshot,
-                    e.title AS event_title, s.title AS session_title, s.jalali_date, s.start_time
+                    e.title AS event_title, e.venue_name, e.complex_name, e.province, e.city, e.district,
+                    e.address, e.venue_phone, e.cover_image, e.poster_image, e.pre_show_notice_html,
+                    e.pre_show_notice_style_json, s.title AS session_title, s.session_date, s.jalali_date, s.start_time
              FROM tickets t
              JOIN events e ON e.id = t.event_id
              JOIN event_sessions s ON s.id = t.session_id
@@ -451,7 +453,8 @@ function tikama_handle_auth_customer_routes(
              ORDER BY t.id DESC LIMIT 500'
         );
         $stmt->execute($params);
-        tikama_json_response(200, ['tickets' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        tikama_json_response(200, ['tickets' => $rows, 'totalInSession' => count($rows)]);
     }
 
     if ($method === 'POST' && ($path === '/api/rep/tickets' || $path === '/api/rep/guest-tickets')) {
@@ -694,36 +697,76 @@ function tikama_handle_auth_customer_routes(
         }
         $body = tikama_json_body();
         $raw = trim((string)($body['code'] ?? $body['qr_token'] ?? $body['ticket_number'] ?? ''));
-        $sessionId = (int)($body['sessionId'] ?? $body['session_id'] ?? 0);
+        $expectedEventId = (int)($body['expectedEventId'] ?? $body['eventId'] ?? $body['event_id'] ?? 0);
+        $expectedSessionId = (int)($body['expectedSessionId'] ?? $body['sessionId'] ?? $body['session_id'] ?? 0);
         if ($raw === '') {
             tikama_json_response(400, ['error' => 'کد QR یا شماره بلیت ۸ رقمی را وارد کنید.']);
         }
         // Strictly reject reservation_code / order_number formats (e.g. TKM-...)
         if (str_starts_with(strtoupper($raw), 'TKM-') || str_starts_with(strtoupper($raw), 'ORD-')) {
-            tikama_json_response(400, ['error' => 'کد رزرو یا شماره سفارش قابل اسکن نیست؛ فقط QR رسمی یا شماره بلیت ۸ رقمی معتبر است.']);
+            tikama_json_response(400, [
+                'valid' => false,
+                'outcome' => 'invalid',
+                'reason' => 'کد رزرو یا شماره سفارش قابل اسکن نیست؛ فقط QR رسمی یا شماره بلیت ۸ رقمی معتبر است.',
+                'error' => 'کد رزرو یا شماره سفارش قابل اسکن نیست؛ فقط QR رسمی یا شماره بلیت ۸ رقمی معتبر است.',
+            ]);
         }
 
         $ticket = null;
-        if (str_starts_with($raw, 'TKM8:') || str_starts_with($raw, 'TKM:')) {
-            $baseQr = preg_replace('/-\d+$/', '', $raw) ?? $raw;
-            $verified = tikama_verify_qr_token($baseQr, $secret);
-            if (!$verified) {
-                tikama_json_response(400, ['ok' => false, 'status' => 'invalid', 'message' => 'امضای دیجیتال کد QR نامعتبر است.']);
+        $qrIntegrity = true;
+        $upperRaw = strtoupper($raw);
+        if (str_starts_with($upperRaw, 'TKM8:') || str_starts_with($upperRaw, 'TKM8.') || str_starts_with($upperRaw, 'TKM:')) {
+            $isDotToken = str_starts_with($upperRaw, 'TKM8.');
+            if ($isDotToken) {
+                $parts = explode('.', $upperRaw);
+                $numCandidate = (count($parts) === 4 && preg_match('/^\d{8}$/', $parts[1])) ? $parts[1] : '';
+                if ($numCandidate === '') {
+                    tikama_json_response(400, ['ok' => false, 'valid' => false, 'outcome' => 'invalid', 'reason' => 'فرمت کد QR نامعتبر است.', 'message' => 'فرمت کد QR نامعتبر است.']);
+                }
+                $st = $pdo->prepare(
+                    'SELECT t.id, t.ticket_code, t.ticket_number, t.qr_token, t.event_id, t.session_id, t.seat_label, t.section_name, t.row_label, t.seat_number, t.sale_type, t.buyer_name, t.status, t.used_at, t.is_guest, t.order_id,
+                            e.title AS event_title, e.venue_name, e.city, s.title AS session_title, s.session_date, s.jalali_date, s.start_time, s.status AS session_status,
+                            o.order_number AS order_number, o.status AS order_status
+                     FROM tickets t
+                     JOIN events e ON e.id = t.event_id
+                     JOIN event_sessions s ON s.id = t.session_id
+                     LEFT JOIN orders o ON o.id = t.order_id
+                     WHERE t.deleted_at IS NULL AND (UPPER(t.qr_token) = ? OR t.ticket_number = ?) LIMIT 1'
+                );
+                $st->execute([$upperRaw, $numCandidate]);
+                $ticket = $st->fetch(PDO::FETCH_ASSOC);
+                if ($ticket && strtoupper((string)($ticket['qr_token'] ?? '')) !== $upperRaw) {
+                    $qrIntegrity = false;
+                }
+            } else {
+                $baseQr = preg_replace('/-\d+$/', '', $raw) ?? $raw;
+                $verified = tikama_verify_qr_token($baseQr, $secret);
+                if (!$verified) {
+                    tikama_json_response(400, ['ok' => false, 'valid' => false, 'outcome' => 'invalid', 'reason' => 'امضای دیجیتال کد QR نامعتبر است.', 'message' => 'امضای دیجیتال کد QR نامعتبر است.']);
+                }
+                $st = $pdo->prepare(
+                    'SELECT t.id, t.ticket_code, t.ticket_number, t.qr_token, t.event_id, t.session_id, t.seat_label, t.section_name, t.row_label, t.seat_number, t.sale_type, t.buyer_name, t.status, t.used_at, t.is_guest, t.order_id,
+                            e.title AS event_title, e.venue_name, e.city, s.title AS session_title, s.session_date, s.jalali_date, s.start_time, s.status AS session_status,
+                            o.order_number AS order_number, o.status AS order_status
+                     FROM tickets t
+                     JOIN events e ON e.id = t.event_id
+                     JOIN event_sessions s ON s.id = t.session_id
+                     LEFT JOIN orders o ON o.id = t.order_id
+                     WHERE t.deleted_at IS NULL AND (t.qr_token = ? OR t.ticket_number = ?) LIMIT 1'
+                );
+                $st->execute([$raw, $verified['ticketNumber'] ?? $verified['ticketCode'] ?? '']);
+                $ticket = $st->fetch(PDO::FETCH_ASSOC);
             }
-            $st = $pdo->prepare(
-                'SELECT t.id, t.ticket_code, t.ticket_number, t.qr_token, t.event_id, t.session_id, t.seat_label, t.section_name, t.row_label, t.seat_number, t.buyer_name, t.status, t.used_at,
-                        e.title AS event_title, s.title AS session_title, s.jalali_date, s.start_time
-                 FROM tickets t JOIN events e ON e.id = t.event_id JOIN event_sessions s ON s.id = t.session_id
-                 WHERE t.deleted_at IS NULL AND (t.qr_token = ? OR t.ticket_number = ?) LIMIT 1'
-            );
-            $st->execute([$raw, $verified['ticketNumber'] ?? $verified['ticketCode'] ?? '']);
-            $ticket = $st->fetch(PDO::FETCH_ASSOC);
         } elseif (preg_match('/^\d{8}$/', tikama_digits_ascii($raw))) {
             $num = tikama_digits_ascii($raw);
             $st = $pdo->prepare(
-                'SELECT t.id, t.ticket_code, t.ticket_number, t.qr_token, t.event_id, t.session_id, t.seat_label, t.section_name, t.row_label, t.seat_number, t.buyer_name, t.status, t.used_at,
-                        e.title AS event_title, s.title AS session_title, s.jalali_date, s.start_time
-                 FROM tickets t JOIN events e ON e.id = t.event_id JOIN event_sessions s ON s.id = t.session_id
+                'SELECT t.id, t.ticket_code, t.ticket_number, t.qr_token, t.event_id, t.session_id, t.seat_label, t.section_name, t.row_label, t.seat_number, t.sale_type, t.buyer_name, t.status, t.used_at, t.is_guest, t.order_id,
+                        e.title AS event_title, e.venue_name, e.city, s.title AS session_title, s.session_date, s.jalali_date, s.start_time, s.status AS session_status,
+                        o.order_number AS order_number, o.status AS order_status
+                 FROM tickets t
+                 JOIN events e ON e.id = t.event_id
+                 JOIN event_sessions s ON s.id = t.session_id
+                 LEFT JOIN orders o ON o.id = t.order_id
                  WHERE t.deleted_at IS NULL AND t.ticket_number = ? ORDER BY t.id ASC LIMIT 1'
             );
             $st->execute([$num]);
@@ -731,20 +774,111 @@ function tikama_handle_auth_customer_routes(
         }
 
         if (!$ticket) {
-            tikama_json_response(404, ['ok' => false, 'status' => 'not_found', 'message' => 'بلیت با این مشخصات یافت نشد.']);
-        }
-        if ($sessionId > 0 && (int)$ticket['session_id'] !== $sessionId) {
-            tikama_json_response(409, ['ok' => false, 'status' => 'wrong_session', 'message' => 'این بلیت متعلق به سانس انتخابی نیست.']);
+            tikama_json_response(404, [
+                'ok' => false,
+                'valid' => false,
+                'status' => 'not_found',
+                'outcome' => 'invalid',
+                'reason' => 'بلیت معتبر نیست — این شماره بلیت در سیستم تیکاما ثبت نشده است.',
+                'message' => 'بلیت با این مشخصات یافت نشد.',
+            ]);
         }
 
-        $gStmt = $pdo->prepare('SELECT id, ticket_code, seat_label, row_label, seat_number, status, used_at FROM tickets WHERE ticket_number = ? AND deleted_at IS NULL ORDER BY id ASC');
+        $gStmt = $pdo->prepare(
+            'SELECT id, ticket_code, seat_label, section_name, row_label, seat_number, sale_type, status, used_at
+             FROM tickets WHERE ticket_number = ? AND deleted_at IS NULL ORDER BY id ASC'
+        );
         $gStmt->execute([(string)$ticket['ticket_number']]);
         $group = $gStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (empty($group)) {
+            $group = [$ticket];
+        }
+
+        $eventMatch = ($expectedEventId <= 0 || (int)$ticket['event_id'] === $expectedEventId);
+        $sessionMatch = ($expectedSessionId <= 0 || (int)$ticket['session_id'] === $expectedSessionId);
+        $sessionActive = ((string)($ticket['session_status'] ?? '') !== 'cancelled');
+        $paymentValid = ((int)($ticket['is_guest'] ?? 0) === 1)
+            || empty($ticket['order_id'])
+            || in_array((string)($ticket['order_status'] ?? ''), ['paid', 'completed'], true);
+        $anyUsed = false;
+        $allValid = true;
+        $notDeleted = true;
+        $usedAt = null;
+        foreach ($group as $g) {
+            if (($g['status'] ?? '') === 'used') {
+                $anyUsed = true;
+                if (!$usedAt && !empty($g['used_at'])) {
+                    $usedAt = $g['used_at'];
+                }
+            }
+            if (($g['status'] ?? '') !== 'valid') {
+                $allValid = false;
+            }
+            if (in_array((string)($g['status'] ?? ''), ['cancelled', 'refunded'], true)) {
+                $notDeleted = false;
+            }
+        }
+
+        $outcome = 'valid';
+        $reason = count($group) > 1
+            ? 'بلیت معتبر است (' . count($group) . ' صندلی در این سفارش آماده ثبت ورود است).'
+            : 'بلیت معتبر و آماده ثبت ورود است.';
+
+        if (!$qrIntegrity) {
+            $outcome = 'invalid';
+            $reason = 'بلیت معتبر نیست — امضای امنیتی کد QR نامعتبر است.';
+        } elseif (!$notDeleted) {
+            $outcome = 'invalid';
+            $reason = 'بلیت معتبر نیست — این بلیت لغو یا مسترد شده است.';
+        } elseif (!$sessionActive) {
+            $outcome = 'invalid';
+            $reason = 'بلیت معتبر نیست — این سانس لغو شده است.';
+        } elseif (!$paymentValid) {
+            $outcome = 'invalid';
+            $reason = 'بلیت معتبر نیست — پرداخت این سفارش نهایی نشده است.';
+        } elseif (!$eventMatch) {
+            $outcome = 'wrong_session';
+            $reason = 'بلیت متعلق به رویداد دیگری است («' . (string)($ticket['event_title'] ?? '') . '»).';
+        } elseif (!$sessionMatch) {
+            $outcome = 'wrong_session';
+            $reason = 'بلیت متعلق به سانس دیگری است.';
+        } elseif ($anyUsed) {
+            $outcome = 'already_used';
+            $reason = 'این بلیت قبلاً استفاده شده است' . ($usedAt ? " (زمان ثبت ورود: {$usedAt})" : '') . '.';
+        } elseif (!$allValid) {
+            $outcome = 'invalid';
+            $reason = 'بلیت معتبر نیست (وضعیت: ' . (string)($ticket['status'] ?? '') . ').';
+        }
+
+        $dateParts = tikama_format_jalali_session_date((string)($ticket['session_date'] ?? ''), (string)($ticket['jalali_date'] ?? ''));
+        $ticketPayload = array_merge($ticket, [
+            'ticket_code' => (string)($ticket['ticket_number'] ?: $ticket['ticket_code']),
+            'order_number' => (string)($ticket['order_number'] ?? ''),
+            'weekday_fa' => $dateParts['weekdayFa'] ?? '',
+            'formatted_date_fa' => $dateParts['fullDateFa'] ?? (string)($ticket['jalali_date'] ?? ''),
+            'total_tickets_count' => count($group),
+            'seats' => $group,
+            'status' => $anyUsed ? 'used' : ($notDeleted ? ($allValid ? 'valid' : (string)$ticket['status']) : 'cancelled'),
+            'used_at' => $usedAt,
+        ]);
 
         tikama_json_response(200, [
             'ok' => true,
-            'status' => $ticket['status'] === 'used' ? 'already_used' : ($ticket['status'] === 'valid' ? 'valid' : 'invalid'),
-            'ticket' => $ticket,
+            'valid' => ($outcome === 'valid'),
+            'status' => $outcome,
+            'outcome' => $outcome,
+            'reason' => $reason,
+            'checks' => [
+                'exists' => true,
+                'notDeleted' => $notDeleted,
+                'qrIntegrity' => $qrIntegrity,
+                'eventMatch' => $eventMatch,
+                'sessionMatch' => $sessionMatch,
+                'sessionActive' => $sessionActive,
+                'paymentValid' => $paymentValid,
+                'notUsed' => (!$anyUsed && $allValid),
+            ],
+            'ticket' => $ticketPayload,
             'groupTickets' => $group,
         ]);
     }

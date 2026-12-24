@@ -7,6 +7,7 @@ import { CustomerAccountView } from './components/CustomerAccountView';
 import { EntryScannerView } from './components/EntryScannerView';
 import { EventBookingView } from './components/EventBookingView';
 import { PaymentResultView } from './components/PaymentResultView';
+import { PublicFooter } from './components/PublicFooter';
 import { PublicStorefront } from './components/PublicStorefront';
 import { SalesRepPanel } from './components/SalesRepPanel';
 import { SuperAdminPanel } from './components/admin/SuperAdminPanel';
@@ -387,6 +388,7 @@ export default function App() {
   const [sections, setSections] = useState<HomepageSection[]>([]);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
@@ -408,6 +410,10 @@ export default function App() {
   const [bestsellersRefreshKey, setBestsellersRefreshKey] = useState(0);
   const [postLoginReturnView, setPostLoginReturnView] = useState<ActiveView | null>(null);
   const [failedHeaderLogoUrls, setFailedHeaderLogoUrls] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setFailedHeaderLogoUrls({});
+  }, [brand.asset_version, brand.logo_header, brand.logo_dark, brand.logo_light]);
 
   // Sync HTML .dark class with theme state
   useEffect(() => {
@@ -535,10 +541,30 @@ export default function App() {
   };
 
   useEffect(() => {
+    let active = true;
     loadInitialData().catch(() => {});
     syncViewFromLocation();
+    apiRequest<{ user: AuthUser | null }>('/api/auth/me')
+      .then((res) => {
+        if (!active) return;
+        if (res?.user) {
+          setUser(res.user);
+        } else {
+          setUser(null);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
     window.addEventListener('popstate', syncViewFromLocation);
-    return () => window.removeEventListener('popstate', syncViewFromLocation);
+    return () => {
+      active = false;
+      window.removeEventListener('popstate', syncViewFromLocation);
+    };
   }, []);
 
   const openShowBySlug = (slug: string) => {
@@ -661,45 +687,48 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const headerLogoCandidates = (theme === 'dark' ? [brand.logo_dark, brand.logo_light] : [brand.logo_light, brand.logo_dark])
+  const headerLogoCandidates = [
+    brand.logo_header,
+    ...(theme === 'dark' ? [brand.logo_dark, brand.logo_light] : [brand.logo_light, brand.logo_dark]),
+    brand.logo_main,
+  ]
     .map((src) => brandAssetUrl(typeof src === 'string' ? src.trim() : '', brand.asset_version))
     .filter((url, idx, arr) => Boolean(url) && arr.indexOf(url) === idx);
 
   const activeHeaderLogoUrl = headerLogoCandidates.find((url) => !failedHeaderLogoUrls[url]) || '';
 
   return (
-    <div className="min-h-screen bg-[#F9FAFC] dark:bg-[#090B10] text-[#0E1320] dark:text-[#F4F6FA] transition-colors duration-200">
+    <div className="min-h-screen flex flex-col bg-[#F9FAFC] dark:bg-[#090B10] text-[#0E1320] dark:text-[#F4F6FA] transition-colors duration-200">
       {/* Strictly 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-40 h-16 bg-[#F9FAFC]/90 dark:bg-[#090B10]/90 backdrop-blur-md border-b border-slate-200/80 dark:border-white/[0.08]">
-        <div className="mx-auto max-w-[1360px] h-full px-4 sm:px-6 lg:px-10 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
+        <div className="mx-auto max-w-[1360px] h-full px-4 sm:px-6 lg:px-10 flex items-center justify-between gap-3 sm:gap-8">
+          {/* Zone 1: Brand Logo (when uploaded) + Single-line Brand Wordmark */}
           <button
             onClick={() => {
               setSelectedCategory('all');
               setView({ type: 'home' });
               window.history.pushState({}, '', '/');
             }}
-            className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#0E1320] dark:text-[#F4F6FA] whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-2 sm:gap-2.5 text-base sm:text-lg font-bold tracking-tight text-[#0E1320] dark:text-[#F4F6FA] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {activeHeaderLogoUrl ? (
+            {activeHeaderLogoUrl && (
               <img
                 key={activeHeaderLogoUrl}
                 src={activeHeaderLogoUrl}
-                alt="تیکاما | TIKAMA"
+                alt="لوگوی تیکاما"
                 onError={() =>
                   setFailedHeaderLogoUrls((prev) =>
                     prev[activeHeaderLogoUrl] ? prev : { ...prev, [activeHeaderLogoUrl]: true }
                   )
                 }
-                className="h-8 sm:h-9 w-auto max-w-[180px] object-contain block select-none"
+                className="h-8 sm:h-9 w-auto max-w-[96px] sm:max-w-[136px] object-contain block select-none shrink-0"
               />
-            ) : (
-              <span>
-                <span>تیکاما</span>
-                <span className="mx-1.5 text-slate-300 dark:text-white/25">|</span>
-                <span className="font-latin tracking-wide">TIKAMA</span>
-              </span>
             )}
+            <span className="inline-flex items-center whitespace-nowrap">
+              <span>تیکاما</span>
+              <span className="mx-1 sm:mx-1.5 text-slate-300 dark:text-white/25">|</span>
+              <span className="font-latin tracking-wide">TIKAMA</span>
+            </span>
           </button>
 
           {/* Zone 2: Clean Single-Line Nav Links (Editable from Admin + Archive) */}
@@ -1011,7 +1040,14 @@ export default function App() {
         </div>
       )}
 
-      {view.type === 'customer' && !user && (
+      {!authChecked && ['login', 'customer', 'admin', 'rep', 'scanner'].includes(view.type) && (
+        <div className="mx-auto max-w-md px-4 py-24 text-center space-y-3">
+          <div className="mx-auto w-9 h-9 rounded-full border-2 border-[#3B6BFF] border-t-transparent animate-spin" />
+          <p className="text-xs font-semibold text-[#5A6478] dark:text-[#8F99AD]">در حال بررسی وضعیت نشست کاربری...</p>
+        </div>
+      )}
+
+      {authChecked && view.type === 'customer' && !user && (
         <CustomerOtpLoginPage
           brand={brand}
           onAuthenticated={(u) => {
@@ -1026,7 +1062,7 @@ export default function App() {
         />
       )}
 
-      {view.type === 'customer' && user && (
+      {authChecked && view.type === 'customer' && user && (
         <CustomerAccountView
           user={user}
           brand={brand}
@@ -1035,7 +1071,7 @@ export default function App() {
         />
       )}
 
-      {view.type === 'admin' && !user && (
+      {authChecked && view.type === 'admin' && !user && (
         <SellerPortalLoginCard
           brand={brand}
           onAuthenticated={(u) => {
@@ -1050,7 +1086,7 @@ export default function App() {
         />
       )}
 
-      {view.type === 'admin' && user && user.role !== 'super_admin' && (
+      {authChecked && view.type === 'admin' && user && user.role !== 'super_admin' && (
         <div className="mx-auto max-w-lg px-4 py-20 text-center">
           <div className="rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-8 space-y-5">
             <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center">
@@ -1082,7 +1118,7 @@ export default function App() {
         </div>
       )}
 
-      {view.type === 'admin' && user?.role === 'super_admin' && (
+      {authChecked && view.type === 'admin' && user?.role === 'super_admin' && (
         <SuperAdminPanel
           brand={brand}
           onBrandUpdated={(b) => {
@@ -1094,7 +1130,7 @@ export default function App() {
         />
       )}
 
-      {view.type === 'rep' && !user && (
+      {authChecked && view.type === 'rep' && !user && (
         <SellerPortalLoginCard
           brand={brand}
           onAuthenticated={(u) => {
@@ -1109,7 +1145,7 @@ export default function App() {
         />
       )}
 
-      {view.type === 'rep' && user && user.role !== 'sales_rep' && user.role !== 'super_admin' && (
+      {authChecked && view.type === 'rep' && user && user.role !== 'sales_rep' && user.role !== 'super_admin' && (
         <div className="mx-auto max-w-lg px-4 py-20 text-center">
           <div className="rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-8 space-y-5">
             <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center">
@@ -1144,16 +1180,17 @@ export default function App() {
         </div>
       )}
 
-      {view.type === 'rep' && user && (user.role === 'sales_rep' || user.role === 'super_admin') && (
+      {authChecked && view.type === 'rep' && user && (user.role === 'sales_rep' || user.role === 'super_admin') && (
         <SalesRepPanel
           user={user}
+          brand={brand}
           activeSubRoute={view.subRoute || null}
           seatColors={publicSettings?.seatColors}
           onNavigateSection={(sec) => openSellerPanel(sec)}
         />
       )}
 
-      {view.type === 'scanner' && !user && (
+      {authChecked && view.type === 'scanner' && !user && (
         <SellerPortalLoginCard
           brand={brand}
           onAuthenticated={(u) => {
@@ -1168,7 +1205,7 @@ export default function App() {
         />
       )}
 
-      {view.type === 'scanner' && user && !userCanUseScanner(user) && (
+      {authChecked && view.type === 'scanner' && user && !userCanUseScanner(user) && (
         <div className="mx-auto max-w-lg px-4 py-20 text-center">
           <div className="rounded-3xl bg-white dark:bg-[#121620] border border-rose-500/30 p-8 space-y-5">
             <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center">
@@ -1189,7 +1226,7 @@ export default function App() {
         </div>
       )}
 
-      {view.type === 'scanner' && user && userCanUseScanner(user) && (
+      {authChecked && view.type === 'scanner' && user && userCanUseScanner(user) && (
         <EntryScannerView user={user} />
       )}
 
@@ -1220,6 +1257,17 @@ export default function App() {
             setView({ type: 'customer' });
             window.history.pushState({}, '', '/account');
           }}
+        />
+      )}
+
+      {/* Unified Public Footer across all public views */}
+      {['home', 'archive', 'event', 'cms', 'customer', 'payment-result'].includes(view.type) && (
+        <PublicFooter
+          brand={brand}
+          cmsPages={cmsPages}
+          enamadConfig={publicSettings?.enamadConfig}
+          onOpenArchive={openArchivePage}
+          onOpenCmsPage={(slug) => openCmsPage(slug)}
         />
       )}
 

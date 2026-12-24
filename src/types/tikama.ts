@@ -63,6 +63,10 @@ export interface PublicSettings {
   prePaymentWarningText?: string;
   bestsellersConfig: BestsellersConfig;
   showcaseTabs?: ShowcaseTabsConfig;
+  enamadConfig?: {
+    enabled: boolean;
+    code: string;
+  };
 }
 
 export interface BestsellerItem {
@@ -242,6 +246,8 @@ export interface EventSession {
   badge_active?: number;
   tags?: SessionTag[];
   allow_late_rep_sale?: number;
+  discount_enabled?: number;
+  discount_percent?: number;
   access_status?: 'draft' | 'reps_only' | 'public';
   rep_access_enabled?: number;
   online_sale_status?: 'disabled' | 'scheduled' | 'active' | 'paused' | 'sold_out';
@@ -365,6 +371,11 @@ export interface HallMapRecord {
   canvas_width: number;
   canvas_height: number;
   stage_label: string;
+  stage_shape?: 'ellipse' | 'rectangle' | 'square' | 'circle';
+  stage_x?: number | null;
+  stage_y?: number | null;
+  stage_width?: number | null;
+  stage_height?: number | null;
   sections_json: string;
   rows_json?: string;
   seats_json?: string;
@@ -547,6 +558,10 @@ export interface OrderRecord {
   subtotal_toman: number;
   discount_code: string;
   discount_toman: number;
+  discount_type?: 'none' | 'session' | 'promo_code';
+  session_discount_percent?: number;
+  session_discount_toman?: number;
+  promo_discount_toman?: number;
   site_fee_toman?: number;
   total_toman: number;
   ticket_count: number;
@@ -565,7 +580,15 @@ export interface RepIssuedTicket {
   id: number;
   ticket_number?: string;
   ticket_code: string;
+  order_id?: number | null;
+  order_number?: string;
+  rep_batch_key?: string;
   buyer_name: string;
+  buyer_mobile?: string;
+  price_toman?: number;
+  is_guest?: number;
+  venue_name?: string;
+  city?: string;
   row_label?: string;
   seat_number?: string;
   seat_label: string;
@@ -661,6 +684,7 @@ export interface ScannerVerifyResult {
     id: number;
     ticket_number: string;
     ticket_code: string;
+    order_number?: string;
     is_legacy?: boolean;
     event_id: number;
     session_id: number;

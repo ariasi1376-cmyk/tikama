@@ -4,8 +4,8 @@
  */
 declare(strict_types=1);
 
-const TIKAMA_APP_VERSION = '4.0.0';
-const TIKAMA_SCHEMA_VERSION = '2026.12.19-v4';
+const TIKAMA_APP_VERSION = '4.4.0';
+const TIKAMA_SCHEMA_VERSION = '2026.12.24-v44';
 
 function tikama_root_dir(): string
 {
@@ -282,23 +282,37 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
         $verStmt->execute();
         $cur = (string)$verStmt->fetchColumn();
         if ($cur === TIKAMA_SCHEMA_VERSION) {
+            $sentinels = [
+                'payment_gateways.sort_order',
+                'hall_maps.complex_name',
+                'media_library.title',
+                'events.summary_html',
+                'discounts.max_discount_toman',
+                'cms_pages.draft_title',
+                'hero_banners.event_id',
+                'session_tags.label',
+                'users.token_version',
+                'hall_maps.stage_shape',
+                'hall_maps.stage_x',
+                'hall_maps.stage_y',
+                'hall_maps.stage_width',
+                'hall_maps.stage_height',
+                'event_sessions.discount_enabled',
+                'event_sessions.discount_percent',
+                'orders.discount_type',
+                'orders.session_discount_percent',
+                'orders.session_discount_toman',
+                'orders.promo_discount_toman',
+            ];
+            $ph = implode(',', array_fill(0, count($sentinels), '?'));
             $sentinelStmt = $pdo->prepare(
                 "SELECT COUNT(DISTINCT CONCAT(TABLE_NAME, '.', COLUMN_NAME))
                  FROM information_schema.COLUMNS
                  WHERE TABLE_SCHEMA = ?
-                   AND CONCAT(TABLE_NAME, '.', COLUMN_NAME) IN (
-                       'payment_gateways.sort_order',
-                       'hall_maps.complex_name',
-                       'media_library.title',
-                       'events.summary_html',
-                       'discounts.max_discount_toman',
-                       'cms_pages.draft_title',
-                       'hero_banners.event_id',
-                       'session_tags.label'
-                   )"
+                   AND CONCAT(TABLE_NAME, '.', COLUMN_NAME) IN ({$ph})"
             );
-            $sentinelStmt->execute([$dbName]);
-            if ((int)$sentinelStmt->fetchColumn() === 8) {
+            $sentinelStmt->execute(array_merge([$dbName], $sentinels));
+            if ((int)$sentinelStmt->fetchColumn() === count($sentinels)) {
                 return;
             }
         }
@@ -448,6 +462,7 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'password_hash' => 'VARCHAR(255) NOT NULL DEFAULT \'\'',
             'role' => 'ENUM(\'super_admin\',\'sales_rep\',\'scanner\',\'customer\') NOT NULL DEFAULT \'customer\'',
             'is_active' => 'TINYINT(1) NOT NULL DEFAULT 1',
+            'token_version' => 'INT NOT NULL DEFAULT 1',
             'last_login_at' => 'DATETIME NULL',
             'created_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
         ],
@@ -501,6 +516,11 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'geo_lng' => 'DOUBLE NULL',
             'stage_label' => 'VARCHAR(120) NOT NULL DEFAULT \'صحنه اجرا / استیج\'',
             'stage_position' => 'VARCHAR(24) NOT NULL DEFAULT \'top\'',
+            'stage_shape' => 'VARCHAR(24) NOT NULL DEFAULT \'rectangle\'',
+            'stage_x' => 'DOUBLE NULL',
+            'stage_y' => 'DOUBLE NULL',
+            'stage_width' => 'DOUBLE NULL',
+            'stage_height' => 'DOUBLE NULL',
             'canvas_width' => 'INT NOT NULL DEFAULT 880',
             'canvas_height' => 'INT NOT NULL DEFAULT 540',
             'sections_json' => 'LONGTEXT NULL',
@@ -610,6 +630,8 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'rep_access_enabled' => 'TINYINT(1) NOT NULL DEFAULT 1',
             'online_sale_status' => 'ENUM(\'disabled\',\'scheduled\',\'active\',\'paused\',\'sold_out\') NOT NULL DEFAULT \'active\'',
             'timer_enabled' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'discount_enabled' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'discount_percent' => 'DECIMAL(5,2) NOT NULL DEFAULT 0.00',
             'status' => 'ENUM(\'on_sale\',\'paused\',\'sold_out\',\'cancelled\',\'scheduled\',\'closed\') NOT NULL DEFAULT \'on_sale\'',
         ],
         'session_tags' => [
@@ -681,6 +703,10 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'subtotal_toman' => 'BIGINT NOT NULL DEFAULT 0',
             'discount_code' => 'VARCHAR(80) DEFAULT \'\'',
             'discount_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'discount_type' => 'VARCHAR(24) NOT NULL DEFAULT \'none\'',
+            'session_discount_percent' => 'DECIMAL(5,2) NOT NULL DEFAULT 0.00',
+            'session_discount_toman' => 'BIGINT NOT NULL DEFAULT 0',
+            'promo_discount_toman' => 'BIGINT NOT NULL DEFAULT 0',
             'site_fee_toman' => 'BIGINT NOT NULL DEFAULT 0',
             'site_fee_percent' => 'DECIMAL(5,2) NOT NULL DEFAULT 5.00',
             'total_toman' => 'BIGINT NOT NULL DEFAULT 0',
@@ -1795,12 +1821,13 @@ function tikama_set_session_cookie(string $token): void
     if (headers_sent()) {
         return;
     }
+    $secure = tikama_is_https();
     @setcookie('tikama_token', $token, [
-        'expires' => time() + 7 * 24 * 60 * 60,
+        'expires' => time() + 30 * 24 * 60 * 60,
         'path' => '/',
-        'secure' => tikama_is_https(),
+        'secure' => $secure,
         'httponly' => true,
-        'samesite' => 'Lax',
+        'samesite' => $secure ? 'None' : 'Lax',
     ]);
 }
 
@@ -1809,12 +1836,13 @@ function tikama_clear_session_cookie(): void
     if (headers_sent()) {
         return;
     }
+    $secure = tikama_is_https();
     @setcookie('tikama_token', '', [
         'expires' => time() - 3600,
         'path' => '/',
-        'secure' => tikama_is_https(),
+        'secure' => $secure,
         'httponly' => true,
-        'samesite' => 'Lax',
+        'samesite' => $secure ? 'None' : 'Lax',
     ]);
 }
 
@@ -2225,67 +2253,117 @@ function tikama_sync_archive_states(PDO $pdo): void
 
 function tikama_evaluate_session_availability(array $event, array $session, string $mode = 'online', int $cutoffMinutes = 0): array
 {
-    $remaining = max(0, (int)($session['capacity'] ?? 0) - (int)($session['sold_count'] ?? 0));
-    if (($session['status'] ?? '') === 'cancelled') {
-        return ['allowed' => false, 'reason' => 'این سانس لغو شده است.', 'remaining' => 0];
-    }
-    if (($session['status'] ?? '') === 'closed') {
-        return ['allowed' => false, 'reason' => 'فروش این سانس بسته شده است.', 'remaining' => 0];
-    }
-    if (($event['sale_status'] ?? '') === 'paused') {
-        return ['allowed' => false, 'reason' => 'فروش این رویداد موقتاً متوقف است.', 'remaining' => $remaining];
-    }
-    if ($remaining <= 0 || ($session['status'] ?? '') === 'sold_out') {
-        return ['allowed' => false, 'reason' => 'ظرفیت این سانس تکمیل شده است.', 'remaining' => 0];
-    }
+    $nowTs = time();
+    $serverNowIso = gmdate('c', $nowTs);
+    $cap = max(0, (int)($session['capacity'] ?? 0));
+    $sold = max(0, (int)($session['sold_count'] ?? 0));
+    $guest = max(0, (int)($session['guest_count'] ?? 0));
+    $remaining = isset($session['remaining_seats'])
+        ? max(0, (int)$session['remaining_seats'])
+        : max(0, $cap - $sold - $guest);
 
-    $accessStatus = (string)($session['access_status'] ?? 'public');
-    if ($mode === 'rep') {
-        if ((int)($session['rep_access_enabled'] ?? 1) === 0) {
-            return ['allowed' => false, 'reason' => 'دسترسی نمایندگان برای این سانس غیرفعال است.', 'remaining' => $remaining];
-        }
-        if ($accessStatus === 'draft' && ($event['sale_status'] ?? '') !== 'draft') {
-            return ['allowed' => false, 'reason' => 'این سانس در حالت پیش‌نویس است.', 'remaining' => $remaining];
-        }
-        return ['allowed' => true, 'reason' => '', 'remaining' => $remaining];
-    }
-
-    if ($accessStatus !== 'public') {
-        return ['allowed' => false, 'reason' => 'این سانس هنوز برای فروش عمومی باز نشده است.', 'remaining' => $remaining];
-    }
-    $onlineStatus = (string)($session['online_sale_status'] ?? 'active');
-    if ($onlineStatus === 'disabled' || $onlineStatus === 'paused') {
-        return ['allowed' => false, 'reason' => 'فروش آنلاین این سانس متوقف است.', 'remaining' => $remaining];
-    }
-    if ($onlineStatus === 'sold_out') {
-        return ['allowed' => false, 'reason' => 'ظرفیت فروش آنلاین تکمیل است.', 'remaining' => 0];
-    }
-    if (($session['status'] ?? '') === 'paused') {
-        return ['allowed' => false, 'reason' => 'فروش این سانس متوقف است.', 'remaining' => $remaining];
-    }
-    if (!empty($session['sale_starts_at'])) {
-        $startTs = strtotime((string)$session['sale_starts_at']);
-        if ($startTs !== false && $startTs > time()) {
-            return ['allowed' => false, 'reason' => 'زمان فروش آنلاین این سانس هنوز فرا نرسیده است.', 'remaining' => $remaining];
-        }
-    }
-    if (!empty($session['sale_ends_at'])) {
-        $endTs = strtotime((string)$session['sale_ends_at']);
-        if ($endTs !== false && $endTs < time()) {
-            return ['allowed' => false, 'reason' => 'مهلت فروش آنلاین این سانس به پایان رسیده است.', 'remaining' => $remaining];
-        }
-    }
-    if ($cutoffMinutes > 0 && !empty($session['session_date']) && !empty($session['start_time'])) {
+    $cutoffAtIso = null;
+    $sessTs = false;
+    if (!empty($session['session_date']) && !empty($session['start_time'])) {
         $tStr = trim((string)$session['start_time']);
         if (strlen($tStr) === 5) {
             $tStr .= ':00';
         }
         $sessTs = strtotime((string)$session['session_date'] . ' ' . $tStr . ' +03:30');
-        if ($sessTs !== false && time() > ($sessTs - $cutoffMinutes * 60)) {
-            return ['allowed' => false, 'reason' => 'مهلت خرید آنلاین پیش از شروع سانس به پایان رسیده است.', 'remaining' => $remaining];
+        if ($sessTs !== false && $cutoffMinutes > 0) {
+            $cutoffAtIso = gmdate('c', $sessTs - $cutoffMinutes * 60);
         }
     }
-    return ['allowed' => true, 'reason' => '', 'remaining' => $remaining];
+
+    $mk = static function (
+        bool $allowed,
+        string $effStatus,
+        string $reason,
+        int $rem,
+        int $secsUntil = 0,
+        bool $repAllowed = false,
+        bool $onlineAllowed = false
+    ) use ($cutoffAtIso, $serverNowIso): array {
+        return [
+            // Legacy PHP keys preserved for internal callers
+            'allowed' => $allowed,
+            'remaining' => $rem,
+            // Unified Frontend/Node contract keys
+            'can_buy' => $allowed,
+            'effective_status' => $effStatus,
+            'reason' => $reason,
+            'remaining_capacity' => $rem,
+            'seconds_until_sale' => $secsUntil,
+            'cutoff_at_iso' => $cutoffAtIso,
+            'server_now_iso' => $serverNowIso,
+            'rep_allowed' => $repAllowed,
+            'online_allowed' => $onlineAllowed,
+        ];
+    };
+
+    $repEnabled = (int)($session['rep_access_enabled'] ?? 1) !== 0;
+
+    if (($session['status'] ?? '') === 'cancelled') {
+        return $mk(false, 'cancelled', 'این سانس لغو شده است.', 0, 0, false, false);
+    }
+    if (($session['status'] ?? '') === 'closed') {
+        return $mk(false, 'sales_closed', 'فروش این سانس بسته شده است.', 0, 0, false, false);
+    }
+    if (($event['sale_status'] ?? '') === 'paused') {
+        return $mk(false, 'paused', 'فروش این رویداد موقتاً متوقف است.', $remaining, 0, false, false);
+    }
+
+    $accessStatus = (string)($session['access_status'] ?? 'public');
+    if ($mode === 'rep') {
+        $repPermitted = ($accessStatus === 'reps_only') || (($accessStatus === 'public' || $accessStatus === 'draft') && $repEnabled);
+        if (!$repPermitted) {
+            return $mk(false, 'paused', 'دسترسی نمایندگان برای این سانس غیرفعال است.', $remaining, 0, false, false);
+        }
+        if ($cutoffMinutes > 0 && $sessTs !== false && $nowTs >= ($sessTs - $cutoffMinutes * 60) && empty($session['allow_late_rep_sale'])) {
+            return $mk(false, 'sales_closed_cutoff', 'مهلت صدور بلیت برای این سانس به پایان رسیده است.', $remaining, 0, false, false);
+        }
+        if ($remaining <= 0) {
+            return $mk(false, 'sold_out', 'ظرفیت این سانس تکمیل شده است.', 0, 0, false, false);
+        }
+        return $mk(true, 'on_sale', '', $remaining, 0, true, $accessStatus === 'public' && ($session['online_sale_status'] ?? 'active') === 'active');
+    }
+
+    if ($accessStatus === 'draft') {
+        return $mk(false, 'draft', 'این سانس هنوز منتشر نشده است.', $remaining, 0, $repEnabled, false);
+    }
+    if ($accessStatus === 'reps_only') {
+        return $mk(false, 'reps_only', 'این سانس در حال حاضر اختصاصی نمایندگان فروش است.', $remaining, 0, true, false);
+    }
+
+    $onlineStatus = (string)($session['online_sale_status'] ?? 'active');
+    if ($onlineStatus === 'disabled') {
+        return $mk(false, 'sales_closed', 'فروش اینترنتی این سانس غیرفعال است.', $remaining, 0, $repEnabled, false);
+    }
+    if ($onlineStatus === 'paused' || (($session['status'] ?? '') === 'paused' && $onlineStatus !== 'scheduled' && $onlineStatus !== 'active')) {
+        return $mk(false, 'paused', 'فروش آنلاین این سانس موقتاً متوقف است.', $remaining, 0, $repEnabled, false);
+    }
+    if (!empty($session['sale_starts_at'])) {
+        $startTs = strtotime((string)$session['sale_starts_at']);
+        if ($startTs !== false && $startTs > $nowTs) {
+            return $mk(false, 'scheduled', 'فروش اینترنتی این سانس هنوز آغاز نشده است.', $remaining, max(1, $startTs - $nowTs), $repEnabled, false);
+        }
+    }
+    if ($onlineStatus === 'scheduled' && empty($session['sale_starts_at'])) {
+        return $mk(false, 'scheduled', 'زمان شروع فروش اینترنتی این سانس به‌زودی اعلام می‌شود.', $remaining, 0, $repEnabled, false);
+    }
+    if (!empty($session['sale_ends_at'])) {
+        $endTs = strtotime((string)$session['sale_ends_at']);
+        if ($endTs !== false && $endTs <= $nowTs) {
+            return $mk(false, 'sales_closed', 'مهلت فروش آنلاین این سانس به پایان رسیده است.', $remaining, 0, $repEnabled, false);
+        }
+    }
+    if ($cutoffMinutes > 0 && $sessTs !== false && $nowTs >= ($sessTs - $cutoffMinutes * 60)) {
+        return $mk(false, 'sales_closed_cutoff', 'مهلت خرید آنلاین پیش از شروع سانس به پایان رسیده است.', $remaining, 0, $repEnabled, false);
+    }
+    if ($remaining <= 0) {
+        return $mk(false, 'sold_out', 'ظرفیت تکمیل', 0, 0, false, false);
+    }
+    return $mk(true, 'on_sale', '', $remaining, 0, $repEnabled, true);
 }
 
 function tikama_extract_hall_seats(array $mapRow): array
@@ -2993,6 +3071,10 @@ function tikama_validate_and_compute_discount(
         'type' => (string)$disc['type'],
         'value' => $val,
         'max_discount_toman' => $maxDisc,
+        'discountType' => $discountToman > 0 ? 'promo_code' : 'none',
+        'sessionDiscountPercent' => 0,
+        'sessionDiscountToman' => 0,
+        'promoDiscountToman' => $discountToman,
         'subtotalToman' => $authoritativeSubtotal,
         'discountToman' => $discountToman,
         'finalTotalToman' => $finalTotalToman,
@@ -3001,4 +3083,90 @@ function tikama_validate_and_compute_discount(
         'final_toman' => $finalTotalToman,
     ];
 }
+
+function tikama_compute_session_discount_breakdown(
+    int $originalSubtotal,
+    ?array $session,
+    int $promoDiscountToman = 0,
+    bool $hasValidPromo = false
+): array {
+    $subtotal = max(0, $originalSubtotal);
+    $sessEnabled = !empty($session['discount_enabled']);
+    $sessPct = $sessEnabled ? max(0.0, min(100.0, round((float)($session['discount_percent'] ?? 0), 2))) : 0.0;
+
+    if ($hasValidPromo) {
+        $cleanPromo = max(0, min($subtotal, $promoDiscountToman));
+        return [
+            'originalSubtotalToman' => $subtotal,
+            'discountType' => $cleanPromo > 0 ? 'promo_code' : 'none',
+            'sessionDiscountPercent' => 0.0,
+            'sessionDiscountToman' => 0,
+            'promoDiscountToman' => $cleanPromo,
+            'discountToman' => $cleanPromo,
+            'totalToman' => max(0, $subtotal - $cleanPromo),
+        ];
+    }
+
+    if ($sessEnabled && $sessPct > 0) {
+        $sessDiscAmt = max(0, min($subtotal, (int)round(($subtotal * $sessPct) / 100)));
+        return [
+            'originalSubtotalToman' => $subtotal,
+            'discountType' => $sessDiscAmt > 0 ? 'session' : 'none',
+            'sessionDiscountPercent' => $sessPct,
+            'sessionDiscountToman' => $sessDiscAmt,
+            'promoDiscountToman' => 0,
+            'discountToman' => $sessDiscAmt,
+            'totalToman' => max(0, $subtotal - $sessDiscAmt),
+        ];
+    }
+
+    return [
+        'originalSubtotalToman' => $subtotal,
+        'discountType' => 'none',
+        'sessionDiscountPercent' => 0.0,
+        'sessionDiscountToman' => 0,
+        'promoDiscountToman' => 0,
+        'discountToman' => 0,
+        'totalToman' => $subtotal,
+    ];
+}
+
+function tikama_normalize_stage_geometry(?array $raw, int $canvasWidth = 960): array
+{
+    $validShapes = ['ellipse', 'rectangle', 'square', 'circle'];
+    $rawShape = strtolower(trim((string)($raw['stage_shape'] ?? 'rectangle')));
+    $shape = in_array($rawShape, $validShapes, true) ? $rawShape : 'rectangle';
+
+    $toNumOrNull = static function ($v, float $min, float $max): ?float {
+        if ($v === null || $v === '' || !is_numeric($v)) {
+            return null;
+        }
+        return round(max($min, min($max, (float)$v)), 1);
+    };
+
+    $w = $toNumOrNull($raw['stage_width'] ?? null, 40, 2400);
+    $h = $toNumOrNull($raw['stage_height'] ?? null, 28, 1200);
+    if ($shape === 'square' || $shape === 'circle') {
+        if ($w !== null && $h === null) {
+            $h = $w;
+        } elseif ($h !== null && $w === null) {
+            $w = $h;
+        } elseif ($w !== null && $h !== null) {
+            $side = round(max($w, $h));
+            $w = $side;
+            $h = $side;
+        }
+    }
+    $x = $toNumOrNull($raw['stage_x'] ?? null, 0, max(2400, $canvasWidth * 2));
+    $y = $toNumOrNull($raw['stage_y'] ?? null, 0, 2400);
+
+    return [
+        'stage_shape' => $shape,
+        'stage_x' => $x,
+        'stage_y' => $y,
+        'stage_width' => $w,
+        'stage_height' => $h,
+    ];
+}
+
 

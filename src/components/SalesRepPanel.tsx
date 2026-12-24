@@ -2,6 +2,8 @@ import {
   AlertCircle,
   BarChart3,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardList,
   Download,
   LifeBuoy,
@@ -25,19 +27,24 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   apiRequest,
   downloadAuthPdf,
+  formatJalaliFromIso,
   formatNumberFa,
   formatToman,
   getRepAllowedSections,
   hasSellerSectionAccess,
   resolveSafeNeshanUrl,
+  statusLabelFa,
   toPersianDigits,
 } from '../lib/api';
+import { formatJalaliWeekdayDate } from '../lib/jalali';
 import type {
   AuthUser,
+  BrandSettings,
   EventItem,
   EventSession,
   HallMapAisle,
   HallSeat,
+  IssuedTicket,
   RepIssuedTicket,
   RepOnlineReportResponse,
   SeatColors,
@@ -45,10 +52,12 @@ import type {
 } from '../types/tikama';
 import { EntryScannerView } from './EntryScannerView';
 import { JalaliDateTimePicker } from './JalaliDateTimePicker';
+import { OfficialTicketCard } from './OfficialTicketCard';
 import { SupportTicketsPanel } from './SupportTicketsPanel';
 
 interface SalesRepPanelProps {
   user: AuthUser;
+  brand?: BrandSettings;
   activeSubRoute: SellerPanelSection | null;
   seatColors?: SeatColors;
   onNavigateSection: (sec: SellerPanelSection) => void;
@@ -89,6 +98,7 @@ function normalizeIranMobileClient(raw: string): string {
 
 export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   user,
+  brand,
   activeSubRoute,
   seatColors = DEFAULT_COLORS,
   onNavigateSection,
@@ -150,6 +160,7 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
   const [ticketsLoading, setTicketsLoading] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<RepIssuedTicket | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [expandedRepGroups, setExpandedRepGroups] = useState<Record<string, boolean>>({});
 
   // Section 3: Online Sales Report State
   const [repReportEventId, setRepReportEventId] = useState<string>('');
@@ -1219,124 +1230,176 @@ export const SalesRepPanel: React.FC<SalesRepPanelProps> = ({
                 </div>
               </div>
 
-              {/* Desktop Table + Mobile Cards: STRICTLY 4 DATA FIELDS */}
-              <div className="rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 overflow-hidden">
+              {/* Grouped Visual Ticket Order/Batch Cards (Zero Financial Data) */}
+              <div className="space-y-4">
                 {ticketsLoading ? (
-                  <div className="p-8 text-center text-xs text-[#5A6478]">در حال بارگذاری بلیت‌ها...</div>
+                  <div className="p-8 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 text-center text-xs text-[#5A6478]">
+                    در حال بارگذاری بلیت‌ها...
+                  </div>
                 ) : issuedTickets.length === 0 ? (
-                  <div className="p-10 text-center text-xs text-[#5A6478]">
+                  <div className="p-10 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 text-center text-xs text-[#5A6478]">
                     هیچ بلیت فعالی برای فیلتر انتخاب‌شده یافت نشد.
                   </div>
                 ) : (
-                  <>
-                    {/* Desktop Table */}
-                    <div className="hidden md:block overflow-x-auto">
-                      <table className="w-full text-right text-xs">
-                        <thead className="bg-slate-50 dark:bg-[#090B10] border-b border-slate-200 dark:border-white/10 text-[#5A6478] dark:text-[#8F99AD]">
-                          <tr>
-                            <th className="py-3.5 px-4 font-bold">شماره بلیت</th>
-                            <th className="py-3.5 px-4 font-bold">نام خریدار</th>
-                            <th className="py-3.5 px-4 font-bold">ردیف</th>
-                            <th className="py-3.5 px-4 font-bold">صندلی</th>
-                            <th className="py-3.5 px-4 font-bold text-left">عملیات</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-white/5">
-                          {issuedTickets.map((t) => {
-                            const isUsed = t.status === 'used';
-                            const displayNum = t.ticket_number ? toPersianDigits(t.ticket_number) : t.ticket_code;
-                            const downloadSlug = t.ticket_number || t.ticket_code;
-                            return (
-                              <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]">
-                                <td className="py-3.5 px-4 font-data font-bold text-[#3B6BFF] tabular-nums" dir="ltr">
-                                  {displayNum}
-                                </td>
-                                <td className="py-3.5 px-4 font-semibold text-[#0E1320] dark:text-white">{t.buyer_name}</td>
-                                <td className="py-3.5 px-4 font-data tabular-nums text-[#5A6478] dark:text-slate-300">
-                                  {t.sale_type === 'capacity' ? 'آزاد' : toPersianDigits(t.row_label || '—')}
-                                </td>
-                                <td className="py-3.5 px-4 font-data tabular-nums font-bold text-[#0E1320] dark:text-white">
-                                  {t.sale_type === 'capacity' ? t.seat_label : toPersianDigits(t.seat_number || t.seat_label)}
-                                </td>
-                                <td className="py-3.5 px-4">
-                                  <div className="flex items-center justify-end gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        downloadAuthPdf(`/api/tickets/${t.id}/pdf`, `TIKAMA-${downloadSlug}.pdf`).catch(
-                                          (err: any) => setBannerMsg({ type: 'err', text: err.message })
-                                        )
-                                      }
-                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold text-[11px] cursor-pointer"
-                                    >
-                                      <Download className="w-3.5 h-3.5" />
-                                      <span>PDF</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={isUsed}
-                                      title={isUsed ? 'بلیت مصرف‌شده قابل حذف نیست' : 'حذف بلیت و آزادسازی صندلی'}
-                                      onClick={() => setDeleteTarget(t)}
-                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/10 text-rose-500 font-bold text-[11px] hover:bg-rose-500/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                      <span>{isUsed ? 'مصرف‌شده' : 'حذف'}</span>
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                  (() => {
+                    const groups: { key: string; code: string; tickets: RepIssuedTicket[] }[] = [];
+                    const map = new Map<string, typeof groups[number]>();
+                    for (const t of issuedTickets) {
+                      const key = t.order_id
+                        ? `ord:${t.order_id}`
+                        : t.rep_batch_key
+                          ? `batch:${t.rep_batch_key}`
+                          : t.ticket_number
+                            ? `num:${t.ticket_number}`
+                            : `single:${t.id}`;
+                      let g = map.get(key);
+                      if (!g) {
+                        g = {
+                          key,
+                          code: String(t.ticket_number || t.ticket_code || ''),
+                          tickets: [],
+                        };
+                        map.set(key, g);
+                        groups.push(g);
+                      }
+                      g.tickets.push(t);
+                    }
 
-                    {/* Mobile Card Stack */}
-                    <div className="md:hidden divide-y divide-slate-100 dark:divide-white/5">
-                      {issuedTickets.map((t) => {
-                        const isUsed = t.status === 'used';
-                        const displayNum = t.ticket_number ? toPersianDigits(t.ticket_number) : t.ticket_code;
-                        const downloadSlug = t.ticket_number || t.ticket_code;
-                        return (
-                          <div key={t.id} className="p-4 space-y-3 text-xs">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-data font-bold text-[#3B6BFF] tabular-nums" dir="ltr">
-                                {displayNum}
-                              </span>
-                              <span className="font-bold text-[#0E1320] dark:text-white">{t.buyer_name}</span>
+                    return groups.map((group, gIdx) => {
+                      const first = group.tickets[0];
+                      const isExpanded =
+                        expandedRepGroups[group.key] !== undefined ? expandedRepGroups[group.key] : gIdx === 0;
+                      const dp =
+                        first.weekday_fa && first.formatted_date_fa
+                          ? { weekdayFa: first.weekday_fa, fullDateFa: first.formatted_date_fa }
+                          : formatJalaliWeekdayDate(first.session_date, first.jalali_date);
+                      const pdfUrl =
+                        group.code && /^\d{8}$/.test(group.code)
+                          ? `/api/tickets/by-number/${encodeURIComponent(group.code)}/pdf`
+                          : `/api/tickets/${first.id}/pdf`;
+                      const pdfFilename = `TIKAMA-${group.code || first.ticket_code}.pdf`;
+
+                      return (
+                        <div
+                          key={group.key}
+                          className="rounded-2xl bg-white dark:bg-[#121620] border border-slate-200 dark:border-white/10 overflow-hidden"
+                        >
+                          <div className="p-4 sm:p-5 bg-slate-50/90 dark:bg-white/[0.02] border-b border-slate-200/80 dark:border-white/10 space-y-3">
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-extrabold text-sm text-[#0E1320] dark:text-white">
+                                    {first.event_title}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                    {statusLabelFa(first.status || 'valid')}
+                                  </span>
+                                </div>
+                                <div className="text-xs text-[#5A6478] dark:text-[#8F99AD] font-data">
+                                  {dp.weekdayFa ? `${dp.weekdayFa}، ` : ''}
+                                  {dp.fullDateFa} · ساعت {toPersianDigits(first.start_time || '—')}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadAuthPdf(pdfUrl, pdfFilename).catch((err: any) =>
+                                      setBannerMsg({ type: 'err', text: err.message })
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>
+                                    {group.tickets.length > 1
+                                      ? `دانلود PDF (${formatNumberFa(group.tickets.length)} بلیت)`
+                                      : 'دانلود PDF'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedRepGroups((prev) => ({ ...prev, [group.key]: !isExpanded }))
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-[#090B10] text-xs font-bold text-[#0E1320] dark:text-white cursor-pointer"
+                                >
+                                  <span>
+                                    {isExpanded ? 'بستن بلیت‌ها' : `مشاهده ${formatNumberFa(group.tickets.length)} بلیت`}
+                                  </span>
+                                  {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                                </button>
+                              </div>
                             </div>
-                            <div className="flex items-center justify-between text-[#5A6478] dark:text-[#8F99AD] tabular-nums">
-                              <span>ردیف: {t.sale_type === 'capacity' ? 'آزاد' : toPersianDigits(t.row_label || '—')}</span>
-                              <span>صندلی: {t.sale_type === 'capacity' ? t.seat_label : toPersianDigits(t.seat_number || t.seat_label)}</span>
-                            </div>
-                            <div className="flex items-center gap-2 pt-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  downloadAuthPdf(`/api/tickets/${t.id}/pdf`, `TIKAMA-${downloadSlug}.pdf`).catch(
-                                    (err: any) => setBannerMsg({ type: 'err', text: err.message })
-                                  )
-                                }
-                                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold cursor-pointer"
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                                <span>دانلود PDF</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isUsed}
-                                onClick={() => setDeleteTarget(t)}
-                                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-500/10 text-rose-500 font-bold disabled:opacity-40 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                                <span>{isUsed ? 'مصرف‌شده' : 'حذف'}</span>
-                              </button>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200/70 dark:border-white/10 text-[11px]">
+                              <div>
+                                <span className="text-[#5A6478] block">کد بلیت / سفارش</span>
+                                <strong className="font-data text-[#3B6BFF] tracking-wider" dir="ltr">
+                                  {toPersianDigits(group.code)}
+                                </strong>
+                              </div>
+                              <div>
+                                <span className="text-[#5A6478] block">نام خریدار</span>
+                                <strong className="text-[#0E1320] dark:text-white truncate block">{first.buyer_name}</strong>
+                              </div>
+                              <div>
+                                <span className="text-[#5A6478] block">تاریخ صدور</span>
+                                <strong className="font-data text-[#0E1320] dark:text-white tabular-nums">
+                                  {first.created_at ? formatJalaliFromIso(first.created_at) : '—'}
+                                </strong>
+                              </div>
+                              <div>
+                                <span className="text-[#5A6478] block">تعداد بلیت</span>
+                                <strong className="font-data text-[#0E1320] dark:text-white tabular-nums">
+                                  {formatNumberFa(group.tickets.length)} بلیت
+                                </strong>
+                              </div>
                             </div>
                           </div>
-                        );
-                      })}
-                    </div>
-                  </>
+
+                          {isExpanded && (
+                            <div className="p-4 sm:p-5 space-y-5 bg-slate-100/60 dark:bg-[#090B10]/60">
+                              {group.tickets.map((t, idx) => {
+                                const isUsed = t.status === 'used';
+                                return (
+                                  <div key={t.id} className="max-w-[800px] mx-auto space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs">
+                                      <span className="font-bold text-[#5A6478] dark:text-slate-300">
+                                        {group.tickets.length > 1
+                                          ? `بلیت ${formatNumberFa(idx + 1)} از ${formatNumberFa(group.tickets.length)} — `
+                                          : ''}
+                                        {t.sale_type === 'capacity'
+                                          ? t.seat_label || 'پذیرش آزاد'
+                                          : `ردیف ${toPersianDigits(t.row_label || '—')} · صندلی ${toPersianDigits(t.seat_number || t.seat_label)}`}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        disabled={isUsed}
+                                        title={isUsed ? 'بلیت مصرف‌شده قابل حذف نیست' : 'حذف بلیت و آزادسازی صندلی'}
+                                        onClick={() => setDeleteTarget(t)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-500 font-bold text-[11px] hover:bg-rose-500/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        <span>{isUsed ? 'مصرف‌شده' : 'حذف این بلیت'}</span>
+                                      </button>
+                                    </div>
+                                    <OfficialTicketCard
+                                      ticket={t as unknown as IssuedTicket}
+                                      brand={brand}
+                                      hidePrice
+                                      onPrint={() => window.print()}
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    });
+                  })()
                 )}
               </div>
             </div>

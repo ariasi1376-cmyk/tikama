@@ -901,34 +901,173 @@ function tikama_handle_admin_operations_routes(
 
     if ($method === 'GET' && $path === '/api/admin/reviews') {
         tikama_require_super_admin($authUser);
-        $status = (string)($_GET['status'] ?? 'all');
+        $status = trim((string)($_GET['status'] ?? 'all'));
+        $rawEventId = trim((string)($_GET['eventId'] ?? 'all'));
+        $eventId = ($rawEventId !== 'all' && ctype_digit($rawEventId)) ? (int)$rawEventId : 0;
+        $search = trim((string)($_GET['search'] ?? ''));
+        $page = max(1, (int)($_GET['page'] ?? 1));
+        $limit = min(100, max(1, (int)($_GET['limit'] ?? 20)));
+
+        $buildWhere = static function (string $st, int $evId, string $q): array {
+            $clauses = ['1=1'];
+            $params = [];
+            if (in_array($st, ['pending', 'approved', 'rejected'], true)) {
+                $clauses[] = 'r.status = ?';
+                $params[] = $st;
+            }
+            if ($evId > 0) {
+                $clauses[] = 'r.event_id = ?';
+                $params[] = $evId;
+            }
+            if ($q !== '') {
+                $like = '%' . $q . '%';
+                $numId = ctype_digit($q) ? (int)$q : -1;
+                $clauses[] = "(COALESCE(NULLIF(u.full_name, ''), r.author_name) LIKE ? OR COALESCE(u.mobile, '') LIKE ? OR r.comment LIKE ? OR e.title LIKE ? OR EXISTS (SELECT 1 FROM orders o WHERE o.event_id = r.event_id AND o.user_id = r.user_id AND (o.order_number LIKE ? OR (? > 0 AND o.id = ?))))";
+                array_push($params, $like, $like, $like, $like, $like, $numId, $numId);
+            }
+            return [implode(' AND ', $clauses), $params];
+        };
+
+        [$whereSql, $params] = $buildWhere($status, $eventId, $search);
+        [$countsWhere, $countsParams] = $buildWhere('all', $eventId, $search);
+
+        $cStmt = $pdo->prepare("SELECT COUNT(*) FROM event_reviews r LEFT JOIN users u ON u.id = r.user_id JOIN events e ON e.id = r.event_id WHERE {$whereSql}");
+        $cStmt->execute($params);
+        $totalCount = (int)$cStmt->fetchColumn();
+        $totalPages = max(1, (int)ceil($totalCount / $limit));
+        $safePage = min($page, $totalPages);
+        $offset = ($safePage - 1) * $limit;
+
         $sql = "SELECT r.*, COALESCE(NULLIF(u.full_name, ''), r.author_name) AS author_name,
-                       COALESCE(u.mobile, '') AS author_mobile, e.title AS event_title
+                       COALESCE(u.mobile, '') AS author_mobile, e.title AS event_title, e.slug AS event_slug,
+                       (SELECT o.order_number FROM orders o WHERE o.event_id = r.event_id AND o.user_id = r.user_id ORDER BY CASE WHEN o.status = 'paid' THEN 0 ELSE 1 END, o.id DESC LIMIT 1) AS related_order_number,
+                       (SELECT o.id FROM orders o WHERE o.event_id = r.event_id AND o.user_id = r.user_id ORDER BY CASE WHEN o.status = 'paid' THEN 0 ELSE 1 END, o.id DESC LIMIT 1) AS related_order_id
                 FROM event_reviews r
                 LEFT JOIN users u ON u.id = r.user_id
                 JOIN events e ON e.id = r.event_id
-                WHERE 1=1";
-        $params = [];
-        if ($status !== 'all' && $status !== '') {
-            $sql .= ' AND r.status = ?';
-            $params[] = $status;
-        }
-        $sql .= ' ORDER BY r.created_at DESC LIMIT 200';
+                WHERE {$whereSql}
+                ORDER BY r.created_at DESC, r.id DESC
+                LIMIT {$limit} OFFSET {$offset}";
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
-        tikama_json_response(200, ['reviews' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $reviews = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $stStmt = $pdo->prepare("SELECT r.status, COUNT(*) AS cnt FROM event_reviews r LEFT JOIN users u ON u.id = r.user_id JOIN events e ON e.id = r.event_id WHERE {$countsWhere} GROUP BY r.status");
+        $stStmt->execute($countsParams);
+        $statusCounts = ['pending' => 0, 'approved' => 0, 'rejected' => 0, 'all' => 0];
+        foreach ($stStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $k = (string)($row['status'] ?? '');
+            $c = (int)($row['cnt'] ?? 0);
+            if (isset($statusCounts[$k])) {
+                $statusCounts[$k] = $c;
+            }
+            $statusCounts['all'] += $c;
+        }
+
+        tikama_json_response(200, [
+            'reviews' => $reviews,
+            'totalCount' => $totalCount,
+            'page' => $safePage,
+            'limit' => $limit,
+            'totalPages' => $totalPages,
+            'statusCounts' => $statusCounts,
+        ]);
+    }
+
+    if ($method === 'PUT' && $path === '/api/admin/reviews/batch-moderate') {
+        $admin = tikama_require_super_admin($authUser);
+        $b = tikama_json_body();
+        $status = (string)($b['status'] ?? '');
+        if (!in_array($status, ['approved', 'rejected'], true)) {
+            tikama_json_response(400, ['error' => 'وضعیت انتخاب‌شده نامعتبر است.']);
+        }
+        $reason = $status === 'rejected' ? mb_substr(trim((string)($b['rejection_reason'] ?? '')), 0, 500) : '';
+        $adminId = (int)$admin['id'];
+        $affectedCount = 0;
+        $scopeLabel = '';
+
+        $pdo->beginTransaction();
+        try {
+            if (!empty($b['reviewIds']) && is_array($b['reviewIds'])) {
+                $ids = array_values(array_unique(array_filter(array_map('intval', $b['reviewIds']), static fn(int $n): bool => $n > 0)));
+                if (count($ids) === 0 || count($ids) > 1000) {
+                    $pdo->rollBack();
+                    tikama_json_response(400, ['error' => 'شناسه دیدگاه‌های انتخاب‌شده نامعتبر است.']);
+                }
+                $ph = implode(',', array_fill(0, count($ids), '?'));
+                $stmt = $pdo->prepare("UPDATE event_reviews SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = NOW() WHERE id IN ({$ph})");
+                $stmt->execute(array_merge([$status, $reason, $adminId], $ids));
+                $affectedCount = $stmt->rowCount();
+                $scopeLabel = 'selected_ids';
+            } elseif (!empty($b['applyToAllFiltered'])) {
+                $clauses = ['1=1'];
+                $params = [];
+                $fStatus = trim((string)($b['filterStatus'] ?? 'all'));
+                if (in_array($fStatus, ['pending', 'approved', 'rejected'], true)) {
+                    $clauses[] = 'r.status = ?';
+                    $params[] = $fStatus;
+                }
+                $fEv = isset($b['eventId']) && (string)$b['eventId'] !== 'all' ? (int)$b['eventId'] : 0;
+                if ($fEv > 0) {
+                    $clauses[] = 'r.event_id = ?';
+                    $params[] = $fEv;
+                }
+                $fQ = trim((string)($b['filterSearch'] ?? ''));
+                if ($fQ !== '') {
+                    $like = '%' . $fQ . '%';
+                    $numId = ctype_digit($fQ) ? (int)$fQ : -1;
+                    $clauses[] = "(COALESCE(NULLIF(u.full_name, ''), r.author_name) LIKE ? OR COALESCE(u.mobile, '') LIKE ? OR r.comment LIKE ? OR e.title LIKE ? OR EXISTS (SELECT 1 FROM orders o WHERE o.event_id = r.event_id AND o.user_id = r.user_id AND (o.order_number LIKE ? OR (? > 0 AND o.id = ?))))";
+                    array_push($params, $like, $like, $like, $like, $like, $numId, $numId);
+                }
+                $whereSql = implode(' AND ', $clauses);
+                $sel = $pdo->prepare("SELECT r.id FROM event_reviews r LEFT JOIN users u ON u.id = r.user_id JOIN events e ON e.id = r.event_id WHERE {$whereSql}");
+                $sel->execute($params);
+                $ids = array_map('intval', $sel->fetchAll(PDO::FETCH_COLUMN));
+                if (count($ids) > 0) {
+                    $ph = implode(',', array_fill(0, count($ids), '?'));
+                    $upd = $pdo->prepare("UPDATE event_reviews SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = NOW() WHERE id IN ({$ph})");
+                    $upd->execute(array_merge([$status, $reason, $adminId], $ids));
+                    $affectedCount = $upd->rowCount();
+                }
+                $scopeLabel = 'filtered_all';
+            } elseif (isset($b['eventId']) && (string)$b['eventId'] !== 'all' && (int)$b['eventId'] > 0) {
+                $evId = (int)$b['eventId'];
+                $upd = $pdo->prepare('UPDATE event_reviews SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = NOW() WHERE event_id = ?');
+                $upd->execute([$status, $reason, $adminId, $evId]);
+                $affectedCount = $upd->rowCount();
+                $scopeLabel = "event_{$evId}";
+            } else {
+                $pdo->rollBack();
+                tikama_json_response(400, ['error' => 'هیچ دیدگاه یا رویدادی برای تغییر وضعیت گروهی مشخص نشده است.']);
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            tikama_json_response(500, ['error' => 'خطا در اجرای عملیات گروهی روی دیدگاه‌ها.']);
+        }
+
+        tikama_audit_log($pdo, $adminId, (string)$admin['full_name'], "reviews_batch_{$status}", 'review_batch', $scopeLabel, ['affectedCount' => $affectedCount, 'rejectionReason' => $reason]);
+        tikama_json_response(200, ['ok' => true, 'affectedCount' => $affectedCount, 'status' => $status]);
     }
 
     if ($method === 'PUT' && preg_match('#^/api/admin/reviews/(\d+)/moderate$#', $path, $m)) {
         $admin = tikama_require_super_admin($authUser);
         $id = (int)$m[1];
         $b = tikama_json_body();
-        $status = (($b['status'] ?? '') === 'approved') ? 'approved' : 'rejected';
-        $reason = trim((string)($b['rejection_reason'] ?? ''));
-        $pdo->prepare('UPDATE event_reviews SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = NOW() WHERE id = ?')
-            ->execute([$status, $reason, (int)$admin['id'], $id]);
-        tikama_audit_log($pdo, (int)$admin['id'], (string)$admin['full_name'], "review_{$status}", 'review', $id, ['rejectionReason' => $reason]);
-        tikama_json_response(200, ['ok' => true]);
+        $rawStatus = (string)($b['status'] ?? '');
+        if (!in_array($rawStatus, ['approved', 'rejected'], true)) {
+            tikama_json_response(400, ['error' => 'وضعیت نامعتبر است.']);
+        }
+        $reason = $rawStatus === 'rejected' ? mb_substr(trim((string)($b['rejection_reason'] ?? '')), 0, 500) : '';
+        $stmt = $pdo->prepare('UPDATE event_reviews SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = NOW() WHERE id = ?');
+        $stmt->execute([$rawStatus, $reason, (int)$admin['id'], $id]);
+        if ($stmt->rowCount() === 0) {
+            tikama_json_response(404, ['error' => 'دیدگاه موردنظر یافت نشد.']);
+        }
+        tikama_audit_log($pdo, (int)$admin['id'], (string)$admin['full_name'], "review_{$rawStatus}", 'review', $id, ['rejectionReason' => $reason]);
+        tikama_json_response(200, ['ok' => true, 'status' => $rawStatus]);
     }
 
     if ($method === 'DELETE' && preg_match('#^/api/admin/reviews/(\d+)$#', $path, $m)) {
@@ -957,14 +1096,69 @@ function tikama_handle_admin_operations_routes(
             'bestsellers_enabled', 'bestsellers_title', 'bestsellers_limit', 'bestsellers_mode',
             'bestsellers_show_image', 'bestsellers_show_count',
             'showcase_tab_all', 'showcase_tab_featured', 'showcase_tab_popular', 'showcase_tab_special',
+            'enamad_enabled', 'enamad_code',
         ];
+        if (array_key_exists('enamad_code', $incoming)) {
+            $ec = trim((string)($incoming['enamad_code'] ?? ''));
+            if ($ec !== '') {
+                if (strlen($ec) > 8000) {
+                    tikama_json_response(400, ['error' => 'کد اینماد بیش از حد طولانی است.']);
+                }
+                if (preg_match('/javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|\bon[a-z]+\s*=|<\s*(svg|object|embed|style|form|input|button|textarea|select|link|meta|base|math)\b|document\.cookie|localStorage|sessionStorage|eval\s*\(/i', $ec)) {
+                    tikama_json_response(400, ['error' => 'کد اینماد حاوی الگو یا تگ غیرایمن است.']);
+                }
+                if (preg_match_all('/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/i', $ec, $sm, PREG_SET_ORDER)) {
+                    foreach ($sm as $m) {
+                        if (trim($m[2]) !== '') {
+                            tikama_json_response(400, ['error' => 'اسکریپت درون‌خطی در کد اینماد مجاز نیست.']);
+                        }
+                    }
+                }
+                if (preg_match_all('/<\/?([a-zA-Z0-9-]+)\b([^>]*)>/', $ec, $tm, PREG_SET_ORDER)) {
+                    $hasEnamadUrl = false;
+                    $allowedTags = ['a', 'img', 'iframe', 'script', 'span', 'div'];
+                    foreach ($tm as $t) {
+                        $tag = strtolower($t[1]);
+                        if (!in_array($tag, $allowedTags, true)) {
+                            tikama_json_response(400, ['error' => "تگ <{$tag}> در کد اینماد مجاز نیست."]);
+                        }
+                        if (preg_match_all('/\b(?:href|src)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))/i', $t[2], $um, PREG_SET_ORDER)) {
+                            foreach ($um as $u) {
+                                $rawUrl = html_entity_decode($u[1] !== '' ? $u[1] : ($u[2] !== '' ? $u[2] : $u[3]), ENT_QUOTES | ENT_HTML5);
+                                $host = strtolower((string)parse_url($rawUrl, PHP_URL_HOST));
+                                $scheme = strtolower((string)parse_url($rawUrl, PHP_URL_SCHEME));
+                                if (!in_array($scheme, ['http', 'https'], true) || ($host !== 'enamad.ir' && !str_ends_with($host, '.enamad.ir'))) {
+                                    tikama_json_response(400, ['error' => 'آدرس لینک یا تصویر در کد اینماد باید متعلق به دامنه enamad.ir باشد.']);
+                                }
+                                $hasEnamadUrl = true;
+                            }
+                        }
+                    }
+                    if (!$hasEnamadUrl) {
+                        tikama_json_response(400, ['error' => 'کد واردشده باید شامل لینک یا تصویر رسمی trustseal.enamad.ir باشد.']);
+                    }
+                } else {
+                    tikama_json_response(400, ['error' => 'کد HTML اینماد نامعتبر است.']);
+                }
+            }
+            $incoming['enamad_code'] = $ec;
+        }
         $upsert = $pdo->prepare('INSERT INTO system_config (config_key, config_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)');
         foreach ($incoming as $k => $v) {
             if (in_array((string)$k, $allowed, true)) {
-                $upsert->execute([(string)$k, is_scalar($v) ? (string)$v : json_encode($v, JSON_UNESCAPED_UNICODE)]);
+                if ((string)$k === 'enamad_enabled') {
+                    $val = ((string)$v === '1' || $v === true) ? '1' : '0';
+                } else {
+                    $val = is_scalar($v) ? (string)$v : json_encode($v, JSON_UNESCAPED_UNICODE);
+                }
+                $upsert->execute([(string)$k, $val]);
             }
         }
-        tikama_audit_log($pdo, (int)$admin['id'], (string)$admin['full_name'], 'site_settings_updated', 'system_config', 'settings', $incoming);
+        $auditMeta = $incoming;
+        if (isset($auditMeta['enamad_code'])) {
+            $auditMeta['enamad_code'] = '[length:' . strlen((string)$auditMeta['enamad_code']) . ']';
+        }
+        tikama_audit_log($pdo, (int)$admin['id'], (string)$admin['full_name'], 'site_settings_updated', 'system_config', 'settings', $auditMeta);
         tikama_json_response(200, ['ok' => true, 'settings' => tikama_get_system_config($pdo)]);
     }
 

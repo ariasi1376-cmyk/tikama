@@ -149,7 +149,8 @@ function tikama_handle_orders_payments_routes(
             }
         }
 
-        $discountToman = 0;
+        $promoDiscountToman = 0;
+        $hasValidPromo = false;
         $appliedDiscountId = 0;
         $cleanDiscountCode = strtoupper(trim(tikama_digits_ascii($discountCode)));
         if ($cleanDiscountCode !== '') {
@@ -168,9 +169,12 @@ function tikama_handle_orders_payments_routes(
             }
             $appliedDiscountId = (int)($dRes['discount']['id'] ?? 0);
             $cleanDiscountCode = (string)($dRes['code'] ?? $cleanDiscountCode);
-            $discountToman = (int)($dRes['discountToman'] ?? 0);
+            $promoDiscountToman = (int)($dRes['discountToman'] ?? 0);
+            $hasValidPromo = true;
         }
-        $total = max(0, $subtotal - $discountToman);
+        $pricing = tikama_compute_session_discount_breakdown($subtotal, $sess, $promoDiscountToman, $hasValidPromo);
+        $discountToman = (int)$pricing['discountToman'];
+        $total = (int)$pricing['totalToman'];
         $feePct = (float)($sess['site_commission_percent'] ?? $cfg['default_site_fee_percent'] ?? 5.0);
         $feeToman = (int)round($total * $feePct / 100);
         $orderNumber = 'ORD-' . date('ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
@@ -191,8 +195,8 @@ function tikama_handle_orders_payments_routes(
             }
             $pdo->prepare(
                 'INSERT INTO orders
-                 (order_number, idempotency_key, user_id, rep_id, rep_username_snapshot, event_id, session_id, buyer_name, buyer_first_name, buyer_last_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id, subtotal_toman, discount_code, discount_toman, site_fee_toman, site_fee_percent, total_toman, ticket_count, is_guest, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'pending_payment\')'
+                 (order_number, idempotency_key, user_id, rep_id, rep_username_snapshot, event_id, session_id, buyer_name, buyer_first_name, buyer_last_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id, subtotal_toman, discount_code, discount_toman, discount_type, session_discount_percent, session_discount_toman, promo_discount_toman, site_fee_toman, site_fee_percent, total_toman, ticket_count, is_guest, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'pending_payment\')'
             )->execute([
                 $orderNumber,
                 $idempKey !== '' ? $idempKey : null,
@@ -210,8 +214,12 @@ function tikama_handle_orders_payments_routes(
                 $paymentMethod,
                 $gatewayId,
                 $subtotal,
-                $cleanDiscountCode,
+                $hasValidPromo ? $cleanDiscountCode : '',
                 $discountToman,
+                $pricing['discountType'],
+                $pricing['sessionDiscountPercent'],
+                $pricing['sessionDiscountToman'],
+                $pricing['promoDiscountToman'],
                 $feeToman,
                 $feePct,
                 $total,

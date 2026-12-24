@@ -80,13 +80,17 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
   const [otpStatusMsg, setOtpStatusMsg] = useState('');
   const [otpBusy, setOtpBusy] = useState(false);
 
-  // Discount state (always backend-verified)
+  // Discount state (always backend-verified, strict mutual exclusivity with session discount)
   const [discountInput, setDiscountInput] = useState('');
   const [appliedDiscount, setAppliedDiscount] = useState<{
     code: string;
     subtotalToman: number;
     discountToman: number;
     finalTotalToman: number;
+    discountType?: 'none' | 'session' | 'promo_code';
+    sessionDiscountPercent?: number;
+    sessionDiscountToman?: number;
+    promoDiscountToman?: number;
   } | null>(null);
   const [discountBusy, setDiscountBusy] = useState(false);
 
@@ -159,22 +163,30 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
     setAppliedDiscount(null);
   }, [session.id, seatIdsKey, quantity]);
 
-  const seatIdsKey = useMemo(() => selectedSeats.map((s) => s.id).join(','), [selectedSeats]);
-
-  // Reset applied discount automatically whenever selection changes so totals stay exact
-  useEffect(() => {
-    setAppliedDiscount(null);
-  }, [session.id, seatIdsKey, quantity]);
-
   const ticketCount = hasSeatMap ? selectedSeats.length : quantity;
   const localSubtotalToman = useMemo(() => {
     if (hasSeatMap) return selectedSeats.reduce((sum, s) => sum + Number(s.price_toman || 0), 0);
     return Number(session.price_toman || 0) * quantity;
   }, [hasSeatMap, selectedSeats, session.price_toman, quantity]);
 
+  const sessionDiscountPercent = useMemo(() => {
+    const pct = Number(session.discount_percent || 0);
+    return Number(session.discount_enabled || 0) === 1 && pct > 0 ? Math.min(100, pct) : 0;
+  }, [session.discount_enabled, session.discount_percent]);
+
+  const localSessionDiscountToman = useMemo(() => {
+    if (sessionDiscountPercent <= 0) return 0;
+    return Math.round((localSubtotalToman * sessionDiscountPercent) / 100);
+  }, [localSubtotalToman, sessionDiscountPercent]);
+
+  const hasValidPromo = Boolean(appliedDiscount && appliedDiscount.code && appliedDiscount.discountType !== 'session');
   const displayedSubtotal = appliedDiscount ? appliedDiscount.subtotalToman : localSubtotalToman;
-  const displayedDiscount = appliedDiscount ? appliedDiscount.discountToman : 0;
-  const displayedFinalTotal = appliedDiscount ? appliedDiscount.finalTotalToman : localSubtotalToman;
+  const displayedSessionDiscount = hasValidPromo ? 0 : localSessionDiscountToman;
+  const displayedPromoDiscount = hasValidPromo ? appliedDiscount!.discountToman : 0;
+  const displayedDiscount = hasValidPromo ? displayedPromoDiscount : displayedSessionDiscount;
+  const displayedFinalTotal = hasValidPromo
+    ? appliedDiscount!.finalTotalToman
+    : Math.max(0, localSubtotalToman - localSessionDiscountToman);
 
   if (!isOpen) return null;
 
@@ -269,6 +281,10 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
         subtotal_toman?: number;
         discount_toman?: number;
         final_toman?: number;
+        discountType?: 'none' | 'session' | 'promo_code';
+        sessionDiscountPercent?: number;
+        sessionDiscountToman?: number;
+        promoDiscountToman?: number;
       }>('/api/discounts/validate', {
         method: 'POST',
         body: JSON.stringify({
@@ -283,24 +299,32 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
       });
       if (res.valid === false) {
         setAppliedDiscount(null);
-        setErrorMsg(res.message || 'کد تخفیف معتبر نیست.');
+        setErrorMsg(res.message || 'کد تخفیف معتبر نیست. تخفیف دائمی سانس حفظ می‌شود.');
         return;
       }
       const subtotalToman = Number(res.subtotalToman ?? res.subtotal_toman ?? localSubtotalToman);
-      const discountToman = Number(res.discountToman ?? res.discount_toman ?? 0);
+      const promoDiscountToman = Number(res.promoDiscountToman ?? res.discountToman ?? res.discount_toman ?? 0);
       const finalTotalToman = Math.max(
         0,
-        Number(res.finalTotalToman ?? res.final_toman ?? subtotalToman - discountToman)
+        Number(res.finalTotalToman ?? res.final_toman ?? subtotalToman - promoDiscountToman)
       );
       const resolvedCode = String(res.code || cleanCode).toUpperCase();
       setAppliedDiscount({
         code: resolvedCode,
         subtotalToman,
-        discountToman,
+        discountToman: promoDiscountToman,
         finalTotalToman,
+        discountType: res.discountType || 'promo_code',
+        sessionDiscountPercent: Number(res.sessionDiscountPercent ?? 0),
+        sessionDiscountToman: Number(res.sessionDiscountToman ?? 0),
+        promoDiscountToman,
       });
       setDiscountInput(resolvedCode);
-      setInfoMsg(`کد تخفیف ${resolvedCode} با موفقیت اعمال شد (${formatToman(discountToman)} تخفیف).`);
+      setInfoMsg(
+        sessionDiscountPercent > 0
+          ? `کد تخفیف ${resolvedCode} روی مبلغ اصلی اعمال شد (${formatToman(promoDiscountToman)}). تخفیف دائمی سانس با کد تخفیف جمع نمی‌شود.`
+          : `کد تخفیف ${resolvedCode} با موفقیت اعمال شد (${formatToman(promoDiscountToman)} تخفیف).`
+      );
     } catch (err: any) {
       setAppliedDiscount(null);
       setErrorMsg(err.message);
@@ -614,18 +638,41 @@ export const CheckoutConfirmationModal: React.FC<CheckoutConfirmationModalProps>
                   </div>
                 </div>
 
-                {/* Financial Totals */}
+                {/* Financial Totals (Strict Mutual Exclusivity) */}
                 <div className="pt-3 border-t border-slate-200 dark:border-white/10 space-y-1.5">
                   <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
                     <span>جمع اولیه ({formatNumberFa(ticketCount)} بلیت)</span>
                     <span className="font-data font-semibold text-slate-900 dark:text-white">{formatToman(displayedSubtotal)}</span>
                   </div>
-                  <div className="flex items-center justify-between text-emerald-600 dark:text-emerald-400">
-                    <span>مبلغ تخفیف {appliedDiscount ? `(${appliedDiscount.code})` : ''}</span>
-                    <span className="font-data font-semibold">
-                      {displayedDiscount > 0 ? `− ${formatToman(displayedDiscount)}` : '۰ تومان'}
-                    </span>
-                  </div>
+                  {sessionDiscountPercent > 0 && (
+                    <div
+                      className={`flex items-center justify-between ${
+                        hasValidPromo ? 'text-slate-400 line-through' : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      <span>تخفیف دائمی سانس ({toPersianDigits(sessionDiscountPercent)}٪)</span>
+                      <span className="font-data font-semibold">
+                        {hasValidPromo ? 'غیرفعال (کد تخفیف اعمال شد)' : `− ${formatToman(displayedSessionDiscount)}`}
+                      </span>
+                    </div>
+                  )}
+                  {hasValidPromo && (
+                    <div className="flex items-center justify-between text-emerald-600 dark:text-emerald-400">
+                      <span>کد تخفیف ({appliedDiscount!.code}) روی مبلغ اصلی</span>
+                      <span className="font-data font-semibold">− {formatToman(displayedPromoDiscount)}</span>
+                    </div>
+                  )}
+                  {sessionDiscountPercent === 0 && !hasValidPromo && (
+                    <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
+                      <span>مبلغ تخفیف</span>
+                      <span className="font-data font-semibold">۰ تومان</span>
+                    </div>
+                  )}
+                  {sessionDiscountPercent > 0 && hasValidPromo && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400 pt-0.5">
+                      تخفیف سانس و کد تخفیف هم‌زمان قابل استفاده نیستند؛ با حذف کد تخفیف، تخفیف سانس مجدداً فعال می‌شود.
+                    </p>
+                  )}
                   <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-white/10 text-sm font-extrabold text-slate-900 dark:text-white">
                     <span>مبلغ قابل پرداخت</span>
                     <span className="font-data text-[var(--tikama-primary)]">{formatToman(displayedFinalTotal)}</span>

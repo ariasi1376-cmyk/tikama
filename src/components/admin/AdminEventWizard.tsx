@@ -59,6 +59,8 @@ interface WizardSessionDraft {
   online_sale_status: 'disabled' | 'scheduled' | 'active' | 'paused';
   timer_enabled: boolean;
   allow_late_rep_sale: boolean;
+  discount_enabled: boolean;
+  discount_percent: number;
   tags: SessionTag[];
 }
 
@@ -187,6 +189,8 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
       online_sale_status: 'active',
       timer_enabled: false,
       allow_late_rep_sale: false,
+      discount_enabled: false,
+      discount_percent: 0,
       tags: [],
     },
   ]);
@@ -417,6 +421,8 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
         online_sale_status: last?.online_sale_status || 'active',
         timer_enabled: last?.timer_enabled ?? false,
         allow_late_rep_sale: last?.allow_late_rep_sale ?? false,
+        discount_enabled: false,
+        discount_percent: 0,
         tags: [],
       },
     ]);
@@ -586,6 +592,8 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
             online_sale_status: s.online_sale_status,
             timer_enabled: s.timer_enabled || (s.online_sale_status === 'scheduled' && Boolean(saleStartsIso)),
             allow_late_rep_sale: s.allow_late_rep_sale,
+            discount_enabled: s.discount_enabled && Number(s.discount_percent || 0) > 0,
+            discount_percent: s.discount_enabled ? Math.min(100, Math.max(0, Number(s.discount_percent || 0))) : 0,
             tags: (s.tags || []).map((t, i) => ({ label: t.label.trim(), color: t.color || 'violet', sort_order: i })).filter((t) => t.label),
           };
         }),
@@ -1190,6 +1198,48 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
                       مجوز صدور نماینده پس از مهلت ۲۰ دقیقه
                     </label>
                   </div>
+                </div>
+
+                {/* Permanent Per-Session Discount */}
+                <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-4 text-xs">
+                  <label className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(s.discount_enabled)}
+                      onChange={(e) =>
+                        updateSession(s.uid, {
+                          discount_enabled: e.target.checked,
+                          discount_percent: e.target.checked && !s.discount_percent ? 10 : s.discount_percent,
+                        })
+                      }
+                    />
+                    تخفیف دائمی و اختصاصی برای این سانس
+                  </label>
+                  {s.discount_enabled && (
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] font-semibold text-slate-500">درصد تخفیف:</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={s.discount_percent || 0}
+                        onChange={(e) =>
+                          updateSession(s.uid, {
+                            discount_percent: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                          })
+                        }
+                        className="w-20 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-data tabular-nums text-center"
+                      />
+                      <span className="font-bold text-[var(--tikama-primary)]">٪</span>
+                      <button
+                        type="button"
+                        onClick={() => updateSession(s.uid, { discount_enabled: false, discount_percent: 0 })}
+                        className="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                      >
+                        حذف تخفیف
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {/* Independent Unlimited Session Tags */}

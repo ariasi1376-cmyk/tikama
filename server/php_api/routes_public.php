@@ -69,6 +69,10 @@ function tikama_handle_public_routes(
                 'popular' => ($cfg['showcase_tab_popular'] ?? '1') !== '0',
                 'special' => ($cfg['showcase_tab_special'] ?? '1') !== '0',
             ],
+            'enamadConfig' => [
+                'enabled' => ($cfg['enamad_enabled'] ?? '0') === '1' && trim((string)($cfg['enamad_code'] ?? '')) !== '',
+                'code' => ($cfg['enamad_enabled'] ?? '0') === '1' ? trim((string)($cfg['enamad_code'] ?? '')) : '',
+            ],
         ]);
     }
 
@@ -372,6 +376,7 @@ function tikama_handle_public_routes(
             $s['remaining_seats'] = $avail['remaining'];
             $s['can_buy_online'] = $avail['allowed'];
             $s['unavailable_reason'] = $avail['reason'];
+            $s['availability'] = $avail;
         }
         unset($s);
 
@@ -415,9 +420,16 @@ function tikama_handle_public_routes(
                     $dec = json_decode((string)$raw, true);
                     return is_array($dec) ? $dec : [];
                 };
+                $cw = (int)($parsedMap['canvas_width'] ?? 960);
+                $stageGeo = tikama_normalize_stage_geometry($parsedMap, $cw);
                 $hallMapLayout = [
                     'stage_label' => (string)($parsedMap['stage_label'] ?? 'صحنه اجرا / STAGE'),
-                    'canvas_width' => (int)($parsedMap['canvas_width'] ?? 960),
+                    'stage_shape' => $stageGeo['stage_shape'],
+                    'stage_x' => $stageGeo['stage_x'],
+                    'stage_y' => $stageGeo['stage_y'],
+                    'stage_width' => $stageGeo['stage_width'],
+                    'stage_height' => $stageGeo['stage_height'],
+                    'canvas_width' => $cw,
                     'canvas_height' => (int)($parsedMap['canvas_height'] ?? 620),
                     'aisles' => $getList($parsedMap, 'aisles', 'aisles_json'),
                     'rows' => $getList($parsedMap, 'rows', 'rows_json'),
@@ -576,9 +588,16 @@ function tikama_handle_public_routes(
         $rowsLayout = $parseLayoutList(is_array($hallMap) ? $hallMap : null, 'rows', 'rows_json');
         $sectionsLayout = $parseLayoutList(is_array($hallMap) ? $hallMap : null, 'sections', 'sections_json');
 
+        $cwSeats = (int)($hallMap['canvas_width'] ?? 960);
+        $stageGeoSeats = tikama_normalize_stage_geometry(is_array($hallMap) ? $hallMap : null, $cwSeats);
         $hallMapLayout = [
             'stage_label' => (string)($hallMap['stage_label'] ?? 'صحنه اجرا / STAGE'),
-            'canvas_width' => (int)($hallMap['canvas_width'] ?? 960),
+            'stage_shape' => $stageGeoSeats['stage_shape'],
+            'stage_x' => $stageGeoSeats['stage_x'],
+            'stage_y' => $stageGeoSeats['stage_y'],
+            'stage_width' => $stageGeoSeats['stage_width'],
+            'stage_height' => $stageGeoSeats['stage_height'],
+            'canvas_width' => $cwSeats,
             'canvas_height' => (int)($hallMap['canvas_height'] ?? 620),
             'aisles' => $aisles,
             'rows' => $rowsLayout,

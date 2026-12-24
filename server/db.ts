@@ -2520,6 +2520,128 @@ function runNonDestructiveMigrations() {
     }
     db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('session_tags_migrated_v1', '1', datetime('now'))`).run();
   }
+
+  // Phase 7 (v44): Permanent per-session discounts, strict exclusive order discount breakdown,
+  // customizable hall map stage geometry, and server-revocable persistent sessions.
+  ensureColumn('event_sessions', 'discount_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('event_sessions', 'discount_percent', 'REAL NOT NULL DEFAULT 0');
+
+  ensureColumn('orders', 'discount_type', "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumn('orders', 'session_discount_percent', 'REAL NOT NULL DEFAULT 0');
+  ensureColumn('orders', 'session_discount_toman', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('orders', 'promo_discount_toman', 'INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumn('hall_maps', 'stage_shape', "TEXT NOT NULL DEFAULT 'rectangle'");
+  ensureColumn('hall_maps', 'stage_x', 'REAL');
+  ensureColumn('hall_maps', 'stage_y', 'REAL');
+  ensureColumn('hall_maps', 'stage_width', 'REAL');
+  ensureColumn('hall_maps', 'stage_height', 'REAL');
+
+  ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
+}
+
+export type StageShapeType = 'ellipse' | 'rectangle' | 'square' | 'circle';
+
+export interface StageGeometrySpec {
+  stage_shape: StageShapeType;
+  stage_x: number | null;
+  stage_y: number | null;
+  stage_width: number | null;
+  stage_height: number | null;
+}
+
+export function normalizeStageGeometry(raw: Record<string, unknown> | null | undefined, canvasWidth = 960): StageGeometrySpec {
+  const validShapes = new Set<StageShapeType>(['ellipse', 'rectangle', 'square', 'circle']);
+  const rawShape = String(raw?.stage_shape ?? 'rectangle').trim().toLowerCase();
+  const stage_shape: StageShapeType = validShapes.has(rawShape as StageShapeType) ? (rawShape as StageShapeType) : 'rectangle';
+
+  const toFiniteOrNull = (val: unknown, min: number, max: number): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return null;
+    return Math.round(Math.max(min, Math.min(max, n)) * 10) / 10;
+  };
+
+  let stage_width = toFiniteOrNull(raw?.stage_width, 40, 2400);
+  let stage_height = toFiniteOrNull(raw?.stage_height, 28, 1200);
+  if (stage_shape === 'square' || stage_shape === 'circle') {
+    if (stage_width !== null && stage_height === null) stage_height = stage_width;
+    else if (stage_height !== null && stage_width === null) stage_width = stage_height;
+    else if (stage_width !== null && stage_height !== null) {
+      const side = Math.round(Math.max(stage_width, stage_height));
+      stage_width = side;
+      stage_height = side;
+    }
+  }
+  const stage_x = toFiniteOrNull(raw?.stage_x, 0, Math.max(2400, canvasWidth * 2));
+  const stage_y = toFiniteOrNull(raw?.stage_y, 0, 2400);
+
+  return {
+    stage_shape,
+    stage_x,
+    stage_y,
+    stage_width,
+    stage_height,
+  };
+}
+
+export function computeSessionDiscountBreakdown(
+  originalSubtotalToman: number,
+  session: { discount_enabled?: number | boolean | null; discount_percent?: number | null } | null | undefined,
+  promoDiscountToman = 0,
+  hasValidPromo = false
+): {
+  originalSubtotalToman: number;
+  discountType: 'none' | 'session' | 'promo_code';
+  sessionDiscountPercent: number;
+  sessionDiscountToman: number;
+  promoDiscountToman: number;
+  discountToman: number;
+  totalToman: number;
+} {
+  const subtotal = Math.max(0, Math.round(Number(originalSubtotalToman || 0)));
+  const sessEnabled = Boolean(Number(session?.discount_enabled || 0));
+  const sessPctRaw = Number(session?.discount_percent || 0);
+  const sessPct = sessEnabled && Number.isFinite(sessPctRaw) ? Math.max(0, Math.min(100, Math.round(sessPctRaw * 100) / 100)) : 0;
+
+  // STRICT EXCLUSIVITY RULE:
+  // - If a valid promo code is applied -> session discount becomes 0, promo applies strictly to ORIGINAL subtotal.
+  // - Otherwise, if session has active permanent discount -> apply session discount automatically.
+  if (hasValidPromo) {
+    const cleanPromo = Math.max(0, Math.min(subtotal, Math.round(Number(promoDiscountToman || 0))));
+    return {
+      originalSubtotalToman: subtotal,
+      discountType: cleanPromo > 0 ? 'promo_code' : 'none',
+      sessionDiscountPercent: 0,
+      sessionDiscountToman: 0,
+      promoDiscountToman: cleanPromo,
+      discountToman: cleanPromo,
+      totalToman: Math.max(0, subtotal - cleanPromo),
+    };
+  }
+
+  if (sessEnabled && sessPct > 0) {
+    const sessDiscAmt = Math.max(0, Math.min(subtotal, Math.round((subtotal * sessPct) / 100)));
+    return {
+      originalSubtotalToman: subtotal,
+      discountType: sessDiscAmt > 0 ? 'session' : 'none',
+      sessionDiscountPercent: sessPct,
+      sessionDiscountToman: sessDiscAmt,
+      promoDiscountToman: 0,
+      discountToman: sessDiscAmt,
+      totalToman: Math.max(0, subtotal - sessDiscAmt),
+    };
+  }
+
+  return {
+    originalSubtotalToman: subtotal,
+    discountType: 'none',
+    sessionDiscountPercent: 0,
+    sessionDiscountToman: 0,
+    promoDiscountToman: 0,
+    discountToman: 0,
+    totalToman: subtotal,
+  };
 }
 
 function seedInitialDefaults() {
@@ -2544,6 +2666,8 @@ function seedInitialDefaults() {
   setCfg.run('showcase_tab_featured', '1');
   setCfg.run('showcase_tab_popular', '1');
   setCfg.run('showcase_tab_special', '1');
+  setCfg.run('enamad_enabled', '0');
+  setCfg.run('enamad_code', '');
 
   // Update rep notification SMS template if still mentioning commission
   db.prepare(

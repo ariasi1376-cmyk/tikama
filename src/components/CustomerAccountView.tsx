@@ -1,4 +1,4 @@
-import { Download, Heart, LifeBuoy, Receipt, Tag, Ticket, User, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Download, Heart, LifeBuoy, Receipt, Ticket, User, X } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { apiRequest, downloadAuthPdf, formatJalaliFromIso, formatNumberFa, formatToman, statusLabelFa, toPersianDigits } from '../lib/api';
 import { formatJalaliWeekdayDate } from '../lib/jalali';
@@ -24,16 +24,16 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   onOpenEvent,
   onUserUpdated,
 }) => {
-  const [tab, setTab] = useState<'tickets' | 'orders' | 'favorites' | 'discounts' | 'profile' | 'support'>('tickets');
+  const [tab, setTab] = useState<'tickets' | 'orders' | 'favorites' | 'profile' | 'support'>('tickets');
   const [data, setData] = useState<{
     orders: OrderRecord[];
     tickets: IssuedTicket[];
     favorites: EventItem[];
     support: { id: number; subject: string; message: string; status: string; admin_reply: string; created_at: string }[];
-    discounts: { code: string; type: string; value: number; ends_at: string | null }[];
-  }>({ orders: [], tickets: [], favorites: [], support: [], discounts: [] });
+  }>({ orders: [], tickets: [], favorites: [], support: [] });
   const [loading, setLoading] = useState(true);
   const [qrModalTicket, setQrModalTicket] = useState<IssuedTicket | null>(null);
+  const [expandedOrders, setExpandedOrders] = useState<Record<string, boolean>>({});
 
   const [fullName, setFullName] = useState(resolveUserFullName(user));
   const [email, setEmail] = useState(user.email || '');
@@ -88,7 +88,6 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
             { id: 'tickets', label: 'بلیت‌های من', icon: Ticket },
             { id: 'orders', label: 'سفارش‌ها', icon: Receipt },
             { id: 'favorites', label: 'علاقه‌مندی‌ها', icon: Heart },
-            { id: 'discounts', label: 'تخفیف‌ها', icon: Tag },
             { id: 'profile', label: 'پروفایل', icon: User },
             { id: 'support', label: 'پشتیبانی', icon: LifeBuoy },
           ].map((item) => (
@@ -126,14 +125,26 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
       ) : (
         <>
           {tab === 'tickets' && (
-            <div className="space-y-8">
+            <div className="space-y-5">
               {data.tickets.length === 0 ? (
                 <p className="text-sm text-slate-500 py-12 text-center">هنوز بلیتی در حساب کاربری شما صادر نشده است.</p>
               ) : (
                 (() => {
-                  // Group tickets by order_id or shared 8-digit ticket_number so each order has ONE unified multi-page PDF download!
-                  const groups: { key: string; ticketNumber: string; orderNumber: string; tickets: IssuedTicket[] }[] = [];
-                  const map = new Map<string, { key: string; ticketNumber: string; orderNumber: string; tickets: IssuedTicket[] }>();
+                  const ordersById = new Map<number, OrderRecord>();
+                  const ordersByNum = new Map<string, OrderRecord>();
+                  for (const o of data.orders || []) {
+                    ordersById.set(o.id, o);
+                    if (o.order_number) ordersByNum.set(String(o.order_number), o);
+                  }
+
+                  const groups: {
+                    key: string;
+                    ticketNumber: string;
+                    orderNumber: string;
+                    order: OrderRecord | null;
+                    tickets: IssuedTicket[];
+                  }[] = [];
+                  const map = new Map<string, typeof groups[number]>();
                   for (const t of data.tickets) {
                     const key = t.order_id
                       ? `ord:${t.order_id}`
@@ -142,10 +153,15 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
                         : `single:${t.id}`;
                     let g = map.get(key);
                     if (!g) {
+                      const matchedOrder =
+                        (t.order_id ? ordersById.get(Number(t.order_id)) : undefined) ||
+                        (t.order_number ? ordersByNum.get(String(t.order_number)) : undefined) ||
+                        null;
                       g = {
                         key,
-                        ticketNumber: String(t.ticket_number || t.ticket_code || ''),
-                        orderNumber: String(t.order_number || ''),
+                        ticketNumber: String(t.ticket_number || t.ticket_code || matchedOrder?.ticket_number || ''),
+                        orderNumber: String(t.order_number || matchedOrder?.order_number || ''),
+                        order: matchedOrder,
                         tickets: [],
                       };
                       map.set(key, g);
@@ -153,66 +169,148 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
                     }
                     g.tickets.push(t);
                   }
-                  return groups.map((group) => {
+
+                  return groups.map((group, gIdx) => {
                     const first = group.tickets[0];
+                    const order = group.order;
+                    const isExpanded =
+                      expandedOrders[group.key] !== undefined ? expandedOrders[group.key] : gIdx === 0 || groups.length === 1;
+                    const dp =
+                      first.weekday_fa && first.formatted_date_fa
+                        ? { weekdayFa: first.weekday_fa, fullDateFa: first.formatted_date_fa }
+                        : formatJalaliWeekdayDate(first.session_date, first.jalali_date);
+                    const totalAmount =
+                      order?.total_toman !== undefined
+                        ? Number(order.total_toman)
+                        : group.tickets.reduce((sum, x) => sum + Number(x.price_toman || 0), 0);
+                    const orderStatus = order?.status || first.status || 'valid';
+                    const purchaseDateIso = order?.created_at || first.created_at;
+                    const orderCodeDisplay = group.orderNumber || group.ticketNumber || first.ticket_code;
                     const pdfUrl = group.orderNumber
                       ? `/api/orders/${encodeURIComponent(group.orderNumber)}/tickets.pdf`
                       : group.ticketNumber && /^\d{8}$/.test(group.ticketNumber)
                         ? `/api/tickets/by-number/${encodeURIComponent(group.ticketNumber)}/pdf`
                         : `/api/tickets/${first.id}/pdf`;
                     const pdfFilename = `TIKAMA-${group.ticketNumber || first.ticket_code}.pdf`;
+
                     return (
-                      <div key={group.key} className="max-w-[820px] mx-auto space-y-4">
-                        <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl bg-slate-50 dark:bg-[#121524] border border-slate-200 dark:border-white/10">
-                          <div className="space-y-0.5 text-xs">
-                            <div className="font-bold text-slate-900 dark:text-white">{first.event_title}</div>
-                            <div className="text-slate-500 dark:text-slate-400 font-data">
-                              شماره بلیت: <strong className="text-slate-900 dark:text-white tracking-wider" dir="ltr">{toPersianDigits(group.ticketNumber)}</strong>
-                              {' · '}
-                              {formatNumberFa(group.tickets.length)} صندلی ({formatNumberFa(group.tickets.length)} صفحه PDF)
+                      <div
+                        key={group.key}
+                        className="max-w-[840px] mx-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#121524] overflow-hidden shadow-xs"
+                      >
+                        {/* Collapsible Order Header */}
+                        <div className="p-4 sm:p-5 bg-slate-50/90 dark:bg-white/[0.02] border-b border-slate-200/80 dark:border-white/10 space-y-3">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-extrabold text-sm sm:text-base text-slate-900 dark:text-white">
+                                  {first.event_title}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                    orderStatus === 'paid' || orderStatus === 'completed' || orderStatus === 'valid'
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : orderStatus === 'cancelled'
+                                        ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                                        : 'bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {statusLabelFa(orderStatus)}
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-600 dark:text-slate-300 font-data">
+                                {dp.weekdayFa ? `${dp.weekdayFa}، ` : ''}
+                                {dp.fullDateFa} · ساعت {toPersianDigits(first.start_time || '—')}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await downloadAuthPdf(pdfUrl, pdfFilename);
+                                  } catch (err: any) {
+                                    setMsg(err.message);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>
+                                  {group.tickets.length > 1
+                                    ? `دانلود PDF (${formatNumberFa(group.tickets.length)} بلیت)`
+                                    : 'دانلود PDF'}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedOrders((prev) => ({ ...prev, [group.key]: !isExpanded }))
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-[#090B14] text-xs font-bold text-slate-800 dark:text-slate-100 cursor-pointer"
+                              >
+                                <span>{isExpanded ? 'بستن بلیت‌ها' : `مشاهده ${formatNumberFa(group.tickets.length)} بلیت`}</span>
+                                {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                              </button>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              try {
-                                await downloadAuthPdf(pdfUrl, pdfFilename);
-                              } catch (err: any) {
-                                setMsg(err.message);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-                          >
-                            <Download className="w-4 h-4" />
-                            <span>
-                              {group.tickets.length > 1
-                                ? `دانلود فایل PDF بلیت‌های سفارش (${formatNumberFa(group.tickets.length)} صفحه)`
-                                : 'دانلود فایل PDF بلیت'}
-                            </span>
-                          </button>
+
+                          {/* Order Summary Metadata Row */}
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200/70 dark:border-white/10 text-[11px]">
+                            <div>
+                              <span className="text-slate-500 block">کد سفارش</span>
+                              <strong className="font-data text-slate-900 dark:text-white tracking-wider" dir="ltr">
+                                {toPersianDigits(orderCodeDisplay)}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block">تاریخ خرید</span>
+                              <strong className="font-data text-slate-900 dark:text-white tabular-nums">
+                                {purchaseDateIso ? formatJalaliFromIso(purchaseDateIso) : '—'}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block">تعداد بلیت</span>
+                              <strong className="font-data text-slate-900 dark:text-white tabular-nums">
+                                {formatNumberFa(group.tickets.length)} بلیت
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block">مبلغ کل</span>
+                              <strong className="font-data text-slate-900 dark:text-white tabular-nums">
+                                {totalAmount > 0 ? formatToman(totalAmount) : 'رایگان'}
+                              </strong>
+                            </div>
+                          </div>
                         </div>
 
-                        <div className="space-y-5">
-                          {group.tickets.map((t, idx) => (
-                            <div key={t.id} className="space-y-1.5">
-                              {group.tickets.length > 1 && (
-                                <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400 px-1">
-                                  <span>
-                                    صفحه {formatNumberFa(idx + 1)} از {formatNumberFa(group.tickets.length)}
-                                    {t.sale_type !== 'capacity' ? ` — ردیف ${toPersianDigits(t.row_label || '—')}، صندلی ${toPersianDigits(t.seat_number || t.seat_label)}` : ''}
-                                  </span>
-                                  <span className="font-data" dir="ltr">#{toPersianDigits(group.ticketNumber)}</span>
-                                </div>
-                              )}
-                              <OfficialTicketCard
-                                ticket={t}
-                                brand={brand}
-                                onOpenQrModal={t.qrDataUrl ? () => setQrModalTicket(t) : undefined}
-                                onPrint={() => window.print()}
-                              />
-                            </div>
-                          ))}
-                        </div>
+                        {/* Expanded Individual Tickets */}
+                        {isExpanded && (
+                          <div className="p-4 sm:p-5 space-y-5 bg-slate-100/60 dark:bg-[#090B14]/60">
+                            {group.tickets.map((t, idx) => (
+                              <div key={t.id} className="space-y-1.5">
+                                {group.tickets.length > 1 && (
+                                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400 px-1">
+                                    <span>
+                                      بلیت {formatNumberFa(idx + 1)} از {formatNumberFa(group.tickets.length)}
+                                      {t.sale_type !== 'capacity'
+                                        ? ` — ردیف ${toPersianDigits(t.row_label || '—')}، صندلی ${toPersianDigits(t.seat_number || t.seat_label)}`
+                                        : ' — پذیرش آزاد'}
+                                    </span>
+                                    <span className="font-data" dir="ltr">#{toPersianDigits(t.ticket_number || t.ticket_code)}</span>
+                                  </div>
+                                )}
+                                <OfficialTicketCard
+                                  ticket={t}
+                                  brand={brand}
+                                  onOpenQrModal={() => setQrModalTicket(t)}
+                                  onPrint={() => window.print()}
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     );
                   });
@@ -289,30 +387,6 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
                     <img src={ev.cover_image} alt={ev.title} className="w-full aspect-[4/3] object-cover rounded-xl" />
                     <div className="font-bold text-sm text-slate-900 dark:text-white">{ev.title}</div>
                     <div className="text-xs text-slate-500">{ev.city} · {ev.jalali_date_label}</div>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {tab === 'discounts' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {data.discounts.length === 0 ? (
-                <p className="text-sm text-slate-500 col-span-full py-10 text-center">
-                  در حال حاضر کد تخفیف عمومی فعالی ثبت نشده است.
-                </p>
-              ) : (
-                data.discounts.map((d) => (
-                  <div key={d.code} className="p-5 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-2">
-                    <div className="font-data text-lg font-bold text-[var(--tikama-primary)]" dir="ltr">
-                      {d.code}
-                    </div>
-                    <div className="text-xs text-slate-600 dark:text-slate-300">
-                      {d.type === 'percent' ? `${formatNumberFa(d.value)} درصد تخفیف` : `${formatToman(d.value)} تخفیف مستقیم`}
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-data">
-                      {d.ends_at ? `اعتبار تا: ${formatJalaliFromIso(d.ends_at)}` : 'اعتبار: نامحدود'}
-                    </div>
                   </div>
                 ))
               )}

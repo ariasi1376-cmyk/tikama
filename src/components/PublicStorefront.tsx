@@ -842,45 +842,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           </div>
         </section>
       )}
-
-      {/* 7. Clean Editorial Footer */}
-      <footer className="border-t border-slate-200/80 dark:border-white/[0.08] bg-[#F9FAFC] dark:bg-[#090B10]">
-        <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-10 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-          <div className="space-y-1.5">
-            <div className="text-base font-extrabold text-[#0E1320] dark:text-[#F4F6FA]">
-              {brand.brand_name}
-            </div>
-            <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
-              {brand.slogan} · {toPersianDigits(brand.contact_phone)} · {brand.contact_email}
-            </p>
-            <p className="text-xs text-[#8F99AD] dark:text-[#667085]">
-              {brand.contact_address}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-5 text-xs font-medium text-[#5A6478] dark:text-[#8F99AD]">
-            <button
-              type="button"
-              onClick={onOpenArchive}
-              className="hover:text-[#0E1320] dark:hover:text-white transition cursor-pointer whitespace-nowrap"
-            >
-              آرشیو رویدادها
-            </button>
-            {cmsPages.map((p) => (
-              <button
-                key={p.slug}
-                type="button"
-                onClick={() => onOpenCmsPage(p.slug)}
-                className="hover:text-[#0E1320] dark:hover:text-white transition cursor-pointer whitespace-nowrap"
-              >
-                {p.title}
-              </button>
-            ))}
-            <a href="/sitemap.xml" target="_blank" rel="noreferrer" className="hover:text-[#0E1320] dark:hover:text-white transition whitespace-nowrap">
-              نقشه سایت (XML)
-            </a>
-          </div>
-        </div>
-      </footer>
     </div>
   );
 };

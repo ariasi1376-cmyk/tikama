@@ -36,6 +36,7 @@ import {
   instantiateSessionSeatsFromSnapshot,
   normalizeCoordinate,
   normalizeSessionControls,
+  normalizeStageGeometry,
   normalizeTagColor,
   PRIVATE_SUPPORT_UPLOADS_DIR,
   purgeConfirmedDemoData,
@@ -596,6 +597,119 @@ export function sanitizeSeatsForCaller(sessionId: number, caller?: AuthUser | nu
   });
 }
 
+function isAllowedEnamadHost(rawUrl: string): boolean {
+  try {
+    const cleaned = rawUrl.trim().replace(/&amp;/gi, '&');
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'enamad.ir' || host.endsWith('.enamad.ir');
+  } catch {
+    return false;
+  }
+}
+
+export function validateEnamadSnippet(raw: string): { ok: boolean; value: string; error?: string } {
+  const code = String(raw || '').trim();
+  if (!code) return { ok: true, value: '' };
+  if (code.length > 8000) {
+    return { ok: false, value: '', error: 'کد اینماد بیش از حد طولانی است (حداکثر ۸۰۰۰ کاراکتر).' };
+  }
+  const blockedPatterns = [
+    /javascript\s*:/i,
+    /vbscript\s*:/i,
+    /data\s*:\s*text\/html/i,
+    /\bon[a-z]+\s*=/i,
+    /<\s*(svg|object|embed|style|form|input|button|textarea|select|link|meta|base|math)\b/i,
+    /document\.cookie/i,
+    /localStorage/i,
+    /sessionStorage/i,
+    /eval\s*\(/i,
+    /new\s+Function/i,
+  ];
+  if (blockedPatterns.some((re) => re.test(code))) {
+    return {
+      ok: false,
+      value: '',
+      error: 'کد واردشده حاوی الگو یا تگ غیرایمن است و فقط کد رسمی اینماد مجاز می‌باشد.',
+    };
+  }
+
+  // Disallow inline script bodies (only external scripts from *.enamad.ir are allowed)
+  const scriptBlockRe = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = scriptBlockRe.exec(code)) !== null) {
+    const attrs = scriptMatch[1] || '';
+    const body = (scriptMatch[2] || '').trim();
+    if (body.length > 0) {
+      return {
+        ok: false,
+        value: '',
+        error: 'اسکریپت درون‌خطی (inline script) مجاز نیست؛ فقط تگ اسکریپت رسمی با دامنه enamad.ir مجاز است.',
+      };
+    }
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    const srcUrl = srcMatch ? (srcMatch[1] || srcMatch[2] || srcMatch[3] || '') : '';
+    if (!srcUrl || !isAllowedEnamadHost(srcUrl)) {
+      return {
+        ok: false,
+        value: '',
+        error: 'منبع اسکریپت باید حتماً از دامنه رسمی enamad.ir باشد.',
+      };
+    }
+  }
+
+  // Allowlist tags and verify every href/src attribute strictly targets *.enamad.ir
+  const allowedTags = new Set(['a', 'img', 'iframe', 'script', 'span', 'div']);
+  const tagRe = /<\/?([a-zA-Z0-9-]+)\b([^>]*)>/g;
+  let tagMatch: RegExpExecArray | null;
+  let hasEnamadUrl = false;
+  let tagCount = 0;
+
+  while ((tagMatch = tagRe.exec(code)) !== null) {
+    tagCount++;
+    const tagName = tagMatch[1].toLowerCase();
+    if (!allowedTags.has(tagName)) {
+      return {
+        ok: false,
+        value: '',
+        error: `تگ <${tagName}> در کد اینماد مجاز نیست.`,
+      };
+    }
+    const attrs = tagMatch[2] || '';
+    const urlAttrRe = /\b(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let urlMatch: RegExpExecArray | null;
+    while ((urlMatch = urlAttrRe.exec(attrs)) !== null) {
+      const attrVal = urlMatch[2] || urlMatch[3] || urlMatch[4] || '';
+      if (!isAllowedEnamadHost(attrVal)) {
+        return {
+          ok: false,
+          value: '',
+          error: 'آدرس لینک یا تصویر در کد اینماد باید حتماً متعلق به دامنه رسمی enamad.ir باشد.',
+        };
+      }
+      hasEnamadUrl = true;
+    }
+    const isClosingTag = tagMatch[0].startsWith('</');
+    if (!isClosingTag && tagName === 'iframe' && !/\bsrc\s*=/i.test(attrs)) {
+      return { ok: false, value: '', error: 'تگ iframe باید دارای آدرس رسمی enamad.ir باشد.' };
+    }
+    if (!isClosingTag && tagName === 'script' && !/\bsrc\s*=/i.test(attrs)) {
+      return { ok: false, value: '', error: 'تگ script باید دارای آدرس رسمی enamad.ir باشد.' };
+    }
+  }
+
+  if (tagCount === 0 || !hasEnamadUrl) {
+    return {
+      ok: false,
+      value: '',
+      error: 'کد واردشده باید شامل کد HTML رسمی نماد اعتماد الکترونیکی (trustseal.enamad.ir) باشد.',
+    };
+  }
+
+  return { ok: true, value: code };
+}
+
 export function createExtensionsRouter(upload: multer.Multer) {
   const router = express.Router();
 
@@ -605,6 +719,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
   router.get('/api/settings/public', (_req, res) => {
     const cfg = getSystemSettingsMap();
+    const enamadRaw = String(cfg.enamad_code || '').trim();
+    const enamadValidation = enamadRaw ? validateEnamadSnippet(enamadRaw) : { ok: true, value: '' };
+    const enamadEnabled = cfg.enamad_enabled === '1' && enamadValidation.ok && Boolean(enamadValidation.value);
     res.json({
       serverNowIso: new Date().toISOString(),
       seatColors: {
@@ -630,6 +747,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
         featured: cfg.showcase_tab_featured !== '0',
         popular: cfg.showcase_tab_popular !== '0',
         special: cfg.showcase_tab_special !== '0',
+      },
+      enamadConfig: {
+        enabled: enamadEnabled,
+        code: enamadEnabled ? enamadValidation.value : '',
       },
     });
   });
@@ -1003,14 +1124,19 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const generated = extractRealSeatsFromHallMap(pseudoRow);
     const activeTotal = generated.filter((s) => !s.disabled && s.is_active !== false).length;
 
+    const canvasW = Number(b.canvas_width || 960);
+    const canvasH = Number(b.canvas_height || 600);
+    const stageGeo = normalizeStageGeometry(b, canvasW);
+
     const info = db
       .prepare(
         `INSERT INTO hall_maps (
           name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description,
           neshan_code, neshan_url, geo_lat, geo_lng,
           canvas_width, canvas_height, stage_label,
+          stage_shape, stage_x, stage_y, stage_width, stage_height,
           sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, custom_seats_json, total_seats, version, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
       )
       .run(
         venueFields.name,
@@ -1027,9 +1153,14 @@ export function createExtensionsRouter(upload: multer.Multer) {
         venueFields.neshan_url,
         venueFields.geo_lat,
         venueFields.geo_lng,
-        Number(b.canvas_width || 960),
-        Number(b.canvas_height || 600),
+        canvasW,
+        canvasH,
         String(b.stage_label || 'صحنه اجرا / STAGE'),
+        stageGeo.stage_shape,
+        stageGeo.stage_x,
+        stageGeo.stage_y,
+        stageGeo.stage_width,
+        stageGeo.stage_height,
         JSON.stringify(sections),
         JSON.stringify(rows),
         JSON.stringify(cleanSeats),
@@ -1082,6 +1213,24 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const generated = extractRealSeatsFromHallMap(pseudoRow);
     const activeTotal = generated.filter((s) => !s.disabled && s.is_active !== false).length;
 
+    const nextCanvasW = b.canvas_width ? Number(b.canvas_width) : Number(existing.canvas_width || 960);
+    const hasStageUpdate =
+      b.stage_shape !== undefined ||
+      b.stage_x !== undefined ||
+      b.stage_y !== undefined ||
+      b.stage_width !== undefined ||
+      b.stage_height !== undefined;
+    const mergedStageGeo = normalizeStageGeometry(
+      {
+        stage_shape: b.stage_shape !== undefined ? b.stage_shape : existing.stage_shape,
+        stage_x: b.stage_x !== undefined ? b.stage_x : existing.stage_x,
+        stage_y: b.stage_y !== undefined ? b.stage_y : existing.stage_y,
+        stage_width: b.stage_width !== undefined ? b.stage_width : existing.stage_width,
+        stage_height: b.stage_height !== undefined ? b.stage_height : existing.stage_height,
+      },
+      nextCanvasW
+    );
+
     // Updating master hall_map increments version and NEVER mutates published events' snapshots or issued tickets!
     db.prepare(
       `UPDATE hall_maps SET
@@ -1102,6 +1251,11 @@ export function createExtensionsRouter(upload: multer.Multer) {
         canvas_width = COALESCE(?, canvas_width),
         canvas_height = COALESCE(?, canvas_height),
         stage_label = COALESCE(?, stage_label),
+        stage_shape = ?,
+        stage_x = ?,
+        stage_y = ?,
+        stage_width = ?,
+        stage_height = ?,
         sections_json = ?,
         rows_json = ?,
         seats_json = ?,
@@ -1131,6 +1285,11 @@ export function createExtensionsRouter(upload: multer.Multer) {
       b.canvas_width ? Number(b.canvas_width) : null,
       b.canvas_height ? Number(b.canvas_height) : null,
       b.stage_label || null,
+      hasStageUpdate ? mergedStageGeo.stage_shape : (existing.stage_shape || 'rectangle'),
+      hasStageUpdate ? mergedStageGeo.stage_x : (existing.stage_x ?? null),
+      hasStageUpdate ? mergedStageGeo.stage_y : (existing.stage_y ?? null),
+      hasStageUpdate ? mergedStageGeo.stage_width : (existing.stage_width ?? null),
+      hasStageUpdate ? mergedStageGeo.stage_height : (existing.stage_height ?? null),
       JSON.stringify(sections),
       JSON.stringify(rows),
       JSON.stringify(cleanSeats),
@@ -1175,8 +1334,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
           name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description,
           neshan_code, neshan_url, geo_lat, geo_lng,
           canvas_width, canvas_height, stage_label,
+          stage_shape, stage_x, stage_y, stage_width, stage_height,
           sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, custom_seats_json, total_seats, version, parent_map_id, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
       )
       .run(
         newName,
@@ -1196,6 +1356,11 @@ export function createExtensionsRouter(upload: multer.Multer) {
         src.canvas_width,
         src.canvas_height,
         src.stage_label,
+        src.stage_shape || 'rectangle',
+        src.stage_x ?? null,
+        src.stage_y ?? null,
+        src.stage_width ?? null,
+        src.stage_height ?? null,
         src.sections_json,
         src.rows_json || '[]',
         src.seats_json || '[]',
@@ -1317,11 +1482,13 @@ export function createExtensionsRouter(upload: multer.Multer) {
           eventHallMapRow = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(eventHallMapId) as Record<string, any> | undefined;
           if (eventHallMapRow) {
             eventSeatsSpec = extractRealSeatsFromHallMap(eventHallMapRow);
+            const eventStageGeo = normalizeStageGeometry(eventHallMapRow, Number(eventHallMapRow.canvas_width || 960));
             eventSnapshotJson = JSON.stringify({
               hall_map_id: eventHallMapRow.id,
               hall_map_name: eventHallMapRow.name,
               hall_map_version: eventHallMapRow.version,
               stage_label: eventHallMapRow.stage_label,
+              ...eventStageGeo,
               canvas_width: eventHallMapRow.canvas_width,
               canvas_height: eventHallMapRow.canvas_height,
               sections: JSON.parse(eventHallMapRow.sections_json || '[]'),
@@ -1600,8 +1767,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
             event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
             sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent,
             sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, allow_late_rep_sale,
+            discount_enabled, discount_percent,
             access_status, rep_access_enabled, online_sale_status, timer_enabled, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const createdSessionIds: number[] = [];
@@ -1609,6 +1777,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
           const isSeated = s.sale_type === 'seated';
           const sessionPrice = isSeated ? eventPricingRules.base_price_toman : Number(s.price_toman || eventPricingRules.base_price_toman || 350000);
           const ctrl = normalizeSessionControls(s);
+          const sDiscPct = Math.min(100, Math.max(0, Number(s.discount_percent ?? 0) || 0));
+          const sDiscEnabled = s.discount_enabled && sDiscPct > 0 ? 1 : 0;
 
           const sInfo = insSession.run(
             eventId,
@@ -1629,6 +1799,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
             String(s.badge_color || 'violet'),
             0,
             s.allow_late_rep_sale ? 1 : 0,
+            sDiscEnabled,
+            sDiscEnabled ? sDiscPct : 0,
             ctrl.access_status,
             ctrl.rep_access_enabled,
             ctrl.online_sale_status,
@@ -1753,6 +1925,15 @@ export function createExtensionsRouter(upload: multer.Multer) {
 
     const ctrl = normalizeSessionControls(b, existing);
 
+    const nextDiscountPercent =
+      b.discount_percent !== undefined
+        ? Math.min(100, Math.max(0, Number(b.discount_percent) || 0))
+        : Math.min(100, Math.max(0, Number(existing.discount_percent) || 0));
+    const nextDiscountEnabled =
+      b.discount_enabled !== undefined
+        ? (b.discount_enabled && nextDiscountPercent > 0 ? 1 : 0)
+        : (Number(existing.discount_enabled || 0) === 1 && nextDiscountPercent > 0 ? 1 : 0);
+
     const updateTx = db.transaction(() => {
       db.prepare(
         `UPDATE event_sessions SET
@@ -1770,6 +1951,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
           badge_color = COALESCE(?, badge_color),
           badge_active = COALESCE(?, badge_active),
           allow_late_rep_sale = COALESCE(?, allow_late_rep_sale),
+          discount_enabled = ?,
+          discount_percent = ?,
           access_status = ?,
           rep_access_enabled = ?,
           online_sale_status = ?,
@@ -1791,6 +1974,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
         b.badge_color ?? null,
         b.badge_active !== undefined ? (b.badge_active ? 1 : 0) : null,
         b.allow_late_rep_sale !== undefined ? (b.allow_late_rep_sale ? 1 : 0) : null,
+        nextDiscountEnabled,
+        nextDiscountEnabled ? nextDiscountPercent : 0,
         ctrl.access_status,
         ctrl.rep_access_enabled,
         ctrl.online_sale_status,
@@ -1944,8 +2129,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
             event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
             sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent,
             sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, allow_late_rep_sale,
+            discount_enabled, discount_percent,
             access_status, rep_access_enabled, online_sale_status, timer_enabled, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           src.event_id,
@@ -1966,6 +2152,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
           src.badge_color,
           src.badge_active,
           src.allow_late_rep_sale || 0,
+          Number(src.discount_enabled || 0) === 1 && Number(src.discount_percent || 0) > 0 ? 1 : 0,
+          Number(src.discount_enabled || 0) === 1 ? Number(src.discount_percent || 0) : 0,
           src.access_status || 'public',
           src.rep_access_enabled ?? 1,
           src.online_sale_status === 'sold_out' ? 'active' : src.online_sale_status || 'active',
@@ -2177,39 +2365,285 @@ export function createExtensionsRouter(upload: multer.Multer) {
   // G. COMMENTS MODERATION (PENDING / APPROVED / REJECTED + VERIFIED BUYER)
   // =========================================================================
 
-  router.get('/api/admin/reviews', requireSuperAdmin, (req, res) => {
-    const status = String(req.query.status || 'all');
-    let sql = `
-      SELECT r.*, u.full_name as author_name, u.mobile as author_mobile, e.title as event_title
-      FROM event_reviews r
-      JOIN users u ON u.id = r.user_id
-      JOIN events e ON e.id = r.event_id
-      WHERE 1=1
-    `;
+  const buildReviewsFilterSql = (opts: { status?: string; eventId?: number | null; search?: string }) => {
+    const clauses: string[] = ['1=1'];
     const params: unknown[] = [];
-    if (status !== 'all') {
-      sql += ' AND r.status = ?';
-      params.push(status);
+
+    const allowedStatuses = new Set(['pending', 'approved', 'rejected']);
+    if (opts.status && opts.status !== 'all' && allowedStatuses.has(opts.status)) {
+      clauses.push('r.status = ?');
+      params.push(opts.status);
     }
-    sql += ' ORDER BY r.created_at DESC LIMIT 200';
-    res.json({ reviews: db.prepare(sql).all(...params) });
+
+    if (opts.eventId && Number.isFinite(opts.eventId) && opts.eventId > 0) {
+      clauses.push('r.event_id = ?');
+      params.push(Math.floor(opts.eventId));
+    }
+
+    const q = String(opts.search || '').trim();
+    if (q.length > 0) {
+      const like = `%${q}%`;
+      const numId = /^\d+$/.test(q) ? Number(q) : -1;
+      clauses.push(`(
+        u.full_name LIKE ?
+        OR u.mobile LIKE ?
+        OR r.comment LIKE ?
+        OR e.title LIKE ?
+        OR EXISTS (
+          SELECT 1 FROM orders o
+          WHERE o.event_id = r.event_id
+            AND o.user_id = r.user_id
+            AND (o.order_number LIKE ? OR (? > 0 AND o.id = ?))
+        )
+      )`);
+      params.push(like, like, like, like, like, numId, numId);
+    }
+
+    return { whereSql: clauses.join(' AND '), params };
+  };
+
+  router.get('/api/admin/reviews', requireSuperAdmin, (req, res) => {
+    const status = String(req.query.status || 'all').trim();
+    const rawEventId = String(req.query.eventId || 'all').trim();
+    const eventId = rawEventId !== 'all' && /^\d+$/.test(rawEventId) ? Number(rawEventId) : null;
+    const search = String(req.query.search || '').trim();
+    const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '20'), 10) || 20));
+    const offset = (page - 1) * limit;
+
+    const filter = buildReviewsFilterSql({ status, eventId, search });
+    const countsFilter = buildReviewsFilterSql({ status: 'all', eventId, search });
+
+    const countRow = db
+      .prepare(
+        `SELECT COUNT(*) as total
+         FROM event_reviews r
+         JOIN users u ON u.id = r.user_id
+         JOIN events e ON e.id = r.event_id
+         WHERE ${filter.whereSql}`
+      )
+      .get(...filter.params) as { total: number };
+
+    const totalCount = Number(countRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    const safePage = Math.min(page, totalPages);
+    const safeOffset = (safePage - 1) * limit;
+
+    const reviews = db
+      .prepare(
+        `SELECT r.*,
+                u.full_name as author_name,
+                u.mobile as author_mobile,
+                e.title as event_title,
+                e.slug as event_slug,
+                (
+                  SELECT o.order_number
+                  FROM orders o
+                  WHERE o.event_id = r.event_id AND o.user_id = r.user_id
+                  ORDER BY CASE WHEN o.status = 'paid' THEN 0 ELSE 1 END, o.id DESC
+                  LIMIT 1
+                ) as related_order_number,
+                (
+                  SELECT o.id
+                  FROM orders o
+                  WHERE o.event_id = r.event_id AND o.user_id = r.user_id
+                  ORDER BY CASE WHEN o.status = 'paid' THEN 0 ELSE 1 END, o.id DESC
+                  LIMIT 1
+                ) as related_order_id
+         FROM event_reviews r
+         JOIN users u ON u.id = r.user_id
+         JOIN events e ON e.id = r.event_id
+         WHERE ${filter.whereSql}
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...filter.params, limit, safeOffset);
+
+    const statusRows = db
+      .prepare(
+        `SELECT r.status, COUNT(*) as cnt
+         FROM event_reviews r
+         JOIN users u ON u.id = r.user_id
+         JOIN events e ON e.id = r.event_id
+         WHERE ${countsFilter.whereSql}
+         GROUP BY r.status`
+      )
+      .all(...countsFilter.params) as { status: string; cnt: number }[];
+
+    const statusCounts = { pending: 0, approved: 0, rejected: 0, all: 0 };
+    for (const row of statusRows) {
+      const c = Number(row.cnt || 0);
+      if (row.status === 'pending') statusCounts.pending = c;
+      else if (row.status === 'approved') statusCounts.approved = c;
+      else if (row.status === 'rejected') statusCounts.rejected = c;
+      statusCounts.all += c;
+    }
+
+    res.json({
+      reviews,
+      totalCount,
+      page: safePage,
+      limit,
+      totalPages,
+      statusCounts,
+    });
+  });
+
+  router.put('/api/admin/reviews/batch-moderate', requireSuperAdmin, (req, res) => {
+    const body = req.body || {};
+    const status = String(body.status || '');
+    if (status !== 'approved' && status !== 'rejected') {
+      res.status(400).json({ error: 'وضعیت انتخاب‌شده نامعتبر است. فقط approved یا rejected مجاز است.' });
+      return;
+    }
+    const rejectionReason = status === 'rejected' ? String(body.rejection_reason || '').trim().slice(0, 500) : '';
+    const adminId = req.authUser!.id;
+
+    let affectedCount = 0;
+    let scopeLabel = '';
+
+    try {
+      const tx = db.transaction(() => {
+        if (Array.isArray(body.reviewIds) && body.reviewIds.length > 0) {
+          const validIds = Array.from(
+            new Set(
+              body.reviewIds
+                .map((x: unknown) => Number(x))
+                .filter((n: number) => Number.isInteger(n) && n > 0)
+            )
+          );
+          if (validIds.length === 0) {
+            throw new Error('INVALID_IDS');
+          }
+          if (validIds.length > 1000) {
+            throw new Error('TOO_MANY_IDS');
+          }
+          const placeholders = validIds.map(() => '?').join(',');
+          const info = db
+            .prepare(
+              `UPDATE event_reviews
+               SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = datetime('now')
+               WHERE id IN (${placeholders})`
+            )
+            .run(status, rejectionReason, adminId, ...validIds);
+          affectedCount = Number(info.changes || 0);
+          scopeLabel = 'selected_ids';
+        } else if (body.applyToAllFiltered) {
+          const rawEventId = body.eventId !== undefined && body.eventId !== null && String(body.eventId) !== 'all'
+            ? Number(body.eventId)
+            : null;
+          const filter = buildReviewsFilterSql({
+            status: body.filterStatus ? String(body.filterStatus) : 'all',
+            eventId: rawEventId && Number.isInteger(rawEventId) && rawEventId > 0 ? rawEventId : null,
+            search: body.filterSearch ? String(body.filterSearch) : '',
+          });
+          const targetRows = db
+            .prepare(
+              `SELECT r.id
+               FROM event_reviews r
+               JOIN users u ON u.id = r.user_id
+               JOIN events e ON e.id = r.event_id
+               WHERE ${filter.whereSql}`
+            )
+            .all(...filter.params) as { id: number }[];
+          const ids = targetRows.map((row) => row.id);
+          if (ids.length > 0) {
+            const stmt = db.prepare(
+              `UPDATE event_reviews
+               SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = datetime('now')
+               WHERE id = ?`
+            );
+            for (const id of ids) {
+              affectedCount += Number(stmt.run(status, rejectionReason, adminId, id).changes || 0);
+            }
+          }
+          scopeLabel = 'filtered_all';
+        } else if (body.eventId !== undefined && body.eventId !== null && String(body.eventId) !== 'all') {
+          const evId = Number(body.eventId);
+          if (!Number.isInteger(evId) || evId <= 0) {
+            throw new Error('INVALID_EVENT');
+          }
+          const info = db
+            .prepare(
+              `UPDATE event_reviews
+               SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = datetime('now')
+               WHERE event_id = ?`
+            )
+            .run(status, rejectionReason, adminId, evId);
+          affectedCount = Number(info.changes || 0);
+          scopeLabel = `event_${evId}`;
+        } else {
+          throw new Error('MISSING_TARGET');
+        }
+      });
+
+      tx();
+    } catch (err: any) {
+      if (err?.message === 'INVALID_IDS') {
+        res.status(400).json({ error: 'شناسه دیدگاه‌های انتخاب‌شده نامعتبر است.' });
+        return;
+      }
+      if (err?.message === 'TOO_MANY_IDS') {
+        res.status(400).json({ error: 'حداکثر ۱۰۰۰ دیدگاه در هر عملیات گروهی مجاز است.' });
+        return;
+      }
+      if (err?.message === 'INVALID_EVENT') {
+        res.status(400).json({ error: 'شناسه رویداد نامعتبر است.' });
+        return;
+      }
+      if (err?.message === 'MISSING_TARGET') {
+        res.status(400).json({ error: 'هیچ دیدگاه یا رویدادی برای تغییر وضعیت گروهی مشخص نشده است.' });
+        return;
+      }
+      res.status(500).json({ error: 'خطا در اجرای عملیات گروهی روی دیدگاه‌ها.' });
+      return;
+    }
+
+    writeAuditLog(
+      req.authUser!.id,
+      req.authUser!.full_name,
+      `reviews_batch_${status}`,
+      'review_batch',
+      scopeLabel,
+      { affectedCount, rejectionReason },
+      req.ip
+    );
+    res.json({ ok: true, affectedCount, status });
   });
 
   router.put('/api/admin/reviews/:id/moderate', requireSuperAdmin, (req, res) => {
     const id = Number(req.params.id);
-    const status = req.body?.status === 'approved' ? 'approved' : 'rejected';
-    const rejectionReason = String(req.body?.rejection_reason || '').trim();
-    db.prepare(`
-      UPDATE event_reviews
-      SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = datetime('now')
-      WHERE id = ?
-    `).run(status, rejectionReason, req.authUser!.id, id);
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, `review_${status}`, 'review', id, { rejectionReason }, req.ip);
-    res.json({ ok: true });
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'شناسه دیدگاه نامعتبر است.' });
+      return;
+    }
+    const rawStatus = String(req.body?.status || '');
+    if (rawStatus !== 'approved' && rawStatus !== 'rejected') {
+      res.status(400).json({ error: 'وضعیت نامعتبر است.' });
+      return;
+    }
+    const rejectionReason = rawStatus === 'rejected' ? String(req.body?.rejection_reason || '').trim().slice(0, 500) : '';
+    const info = db
+      .prepare(
+        `UPDATE event_reviews
+         SET status = ?, rejection_reason = ?, moderated_by_user_id = ?, moderated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .run(rawStatus, rejectionReason, req.authUser!.id, id);
+    if (Number(info.changes || 0) === 0) {
+      res.status(404).json({ error: 'دیدگاه موردنظر یافت نشد.' });
+      return;
+    }
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, `review_${rawStatus}`, 'review', id, { rejectionReason }, req.ip);
+    res.json({ ok: true, status: rawStatus });
   });
 
   router.delete('/api/admin/reviews/:id', requireSuperAdmin, (req, res) => {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'شناسه دیدگاه نامعتبر است.' });
+      return;
+    }
     db.prepare('DELETE FROM event_reviews WHERE id = ?').run(id);
     writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'review_deleted', 'review', id, {}, req.ip);
     res.json({ ok: true });
@@ -2702,9 +3136,11 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const rows = (
       db
         .prepare(
-          `SELECT t.id, t.ticket_number, t.ticket_code, t.buyer_name, t.row_label, t.seat_number,
-                  t.seat_label, t.section_name, t.sale_type, t.event_id, t.session_id,
-                  e.title as event_title, s.title as session_title, s.session_date, s.jalali_date, s.start_time,
+          `SELECT t.id, t.order_id, t.rep_batch_key, t.ticket_number, t.ticket_code, t.qr_token, t.buyer_name,
+                  t.row_label, t.seat_number, t.seat_label, t.section_name, t.sale_type, t.event_id, t.session_id,
+                  t.is_guest, e.title as event_title, e.venue_name, e.complex_name, e.province, e.city, e.district,
+                  e.address, e.venue_phone, e.cover_image, e.poster_image, e.pre_show_notice_html,
+                  e.pre_show_notice_style_json, s.title as session_title, s.session_date, s.jalali_date, s.start_time,
                   t.status, t.created_at
            FROM tickets t
            JOIN events e ON e.id = t.event_id
@@ -3022,20 +3458,40 @@ export function createExtensionsRouter(upload: multer.Multer) {
     'showcase_tab_featured',
     'showcase_tab_popular',
     'showcase_tab_special',
+    'enamad_enabled',
+    'enamad_code',
   ]);
 
   router.put('/api/admin/settings', requireSuperAdmin, (req, res) => {
     const incoming = req.body || {};
+    const toWrite: [string, string][] = [];
+    for (const [k, v] of Object.entries(incoming)) {
+      if (!ALLOWED_SETTINGS.has(k)) continue;
+      if (k === 'enamad_code') {
+        const check = validateEnamadSnippet(String(v ?? ''));
+        if (!check.ok) {
+          res.status(400).json({ error: check.error || 'کد اینماد نامعتبر یا غیرایمن است.' });
+          return;
+        }
+        toWrite.push([k, check.value]);
+      } else if (k === 'enamad_enabled') {
+        toWrite.push([k, String(v) === '1' || v === true ? '1' : '0']);
+      } else {
+        toWrite.push([k, String(v ?? '')]);
+      }
+    }
     const upsert = db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES (?, ?, datetime('now'))`);
     const tx = db.transaction(() => {
-      for (const [k, v] of Object.entries(incoming)) {
-        if (ALLOWED_SETTINGS.has(k)) {
-          upsert.run(k, String(v));
-        }
+      for (const [k, val] of toWrite) {
+        upsert.run(k, val);
       }
     });
     tx();
-    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'site_settings_updated', 'system_config', 'settings', incoming, req.ip);
+    const auditMeta = { ...incoming };
+    if (typeof auditMeta.enamad_code === 'string') {
+      auditMeta.enamad_code = `[length:${auditMeta.enamad_code.length}]`;
+    }
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'site_settings_updated', 'system_config', 'settings', auditMeta, req.ip);
     res.json({ ok: true, settings: getSystemSettingsMap() });
   });
 
@@ -3079,10 +3535,12 @@ export function createExtensionsRouter(upload: multer.Multer) {
       : null;
 
     if (!snapshot && masterHm) {
+      const mStage = normalizeStageGeometry(masterHm, Number(masterHm.canvas_width || 960));
       snapshot = {
         hall_map_id: masterHm.id,
         hall_map_name: masterHm.name,
         stage_label: masterHm.stage_label,
+        ...mStage,
         canvas_width: masterHm.canvas_width,
         canvas_height: masterHm.canvas_height,
         sections: JSON.parse(masterHm.sections_json || '[]'),
@@ -3093,6 +3551,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
     }
 
     // Build a HallMapRecord-compatible object strictly from this event's snapshot (isolated from future master edits!)
+    const snapCw = Number(snapshot?.canvas_width || 960);
+    const snapStage = snapshot ? normalizeStageGeometry(snapshot, snapCw) : null;
     const hallMap = snapshot
       ? {
           id: snapshot.hall_map_id || ev.hall_map_id || 0,
@@ -3101,7 +3561,8 @@ export function createExtensionsRouter(upload: multer.Multer) {
           city: ev.city || masterHm?.city || '',
           description: masterHm?.description || '',
           stage_label: snapshot.stage_label || 'صحنه اجرا / STAGE',
-          canvas_width: Number(snapshot.canvas_width || 960),
+          ...(snapStage || {}),
+          canvas_width: snapCw,
           canvas_height: Number(snapshot.canvas_height || 620),
           sections_json: JSON.stringify(snapshot.sections || []),
           rows_json: JSON.stringify(snapshot.rows || []),
@@ -4146,11 +4607,13 @@ export function createExtensionsRouter(upload: multer.Multer) {
           nextHallMapRow = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(candidateMapId) as Record<string, any> | undefined;
           if (nextHallMapRow) {
             const seatsSpec = extractRealSeatsFromHallMap(nextHallMapRow);
+            const nextStageGeo = normalizeStageGeometry(nextHallMapRow, Number(nextHallMapRow.canvas_width || 960));
             nextHallSnapshotJson = JSON.stringify({
               hall_map_id: nextHallMapRow.id,
               hall_map_name: nextHallMapRow.name,
               hall_map_version: nextHallMapRow.version,
               stage_label: nextHallMapRow.stage_label,
+              ...nextStageGeo,
               canvas_width: nextHallMapRow.canvas_width,
               canvas_height: nextHallMapRow.canvas_height,
               sections: JSON.parse(nextHallMapRow.sections_json || '[]'),

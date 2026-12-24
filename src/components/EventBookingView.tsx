@@ -154,9 +154,23 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   const [aisles, setAisles] = useState<HallMapAisle[]>([]);
   const [hallLayoutMeta, setHallLayoutMeta] = useState<{
     stage_label: string;
+    stage_shape: 'ellipse' | 'rectangle' | 'square' | 'circle';
+    stage_x: number | null;
+    stage_y: number | null;
+    stage_width: number | null;
+    stage_height: number | null;
     canvas_width: number;
     canvas_height: number;
-  }>({ stage_label: 'صحنه اجرا / STAGE', canvas_width: 960, canvas_height: 620 });
+  }>({
+    stage_label: 'صحنه اجرا / STAGE',
+    stage_shape: 'rectangle',
+    stage_x: null,
+    stage_y: null,
+    stage_width: null,
+    stage_height: null,
+    canvas_width: 960,
+    canvas_height: 620,
+  });
 
   const [selectedSession, setSelectedSession] = useState<EventSession | null>(null);
   const [seats, setSeats] = useState<HallSeat[]>([]);
@@ -173,7 +187,33 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   const [pdfDownloading, setPdfDownloading] = useState<string>('');
 
   const [mapZoom, setMapZoom] = useState<number>(1);
+  const [mapPan, setMapPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [selectedPriceFilter, setSelectedPriceFilter] = useState<number | null>(null);
   const mapViewportRef = useRef<HTMLDivElement | null>(null);
+  const gestureRef = useRef<{
+    mode: 'none' | 'pan' | 'pinch';
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    startZoom: number;
+    startDist: number;
+    startMidX: number;
+    startMidY: number;
+    moved: boolean;
+  }>({
+    mode: 'none',
+    startX: 0,
+    startY: 0,
+    startPanX: 0,
+    startPanY: 0,
+    startZoom: 1,
+    startDist: 0,
+    startMidX: 0,
+    startMidY: 0,
+    moved: false,
+  });
+  const suppressClickRef = useRef<boolean>(false);
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [addressCopied, setAddressCopied] = useState<boolean>(false);
@@ -214,7 +254,17 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
         announcements?: EventAnnouncement[];
         contentBlocks?: EventContentBlock[];
         similarEvents?: EventItem[];
-        hallMapLayout?: { stage_label?: string; canvas_width?: number; canvas_height?: number; aisles?: HallMapAisle[] } | null;
+        hallMapLayout?: {
+          stage_label?: string;
+          stage_shape?: 'ellipse' | 'rectangle' | 'square' | 'circle';
+          stage_x?: number | null;
+          stage_y?: number | null;
+          stage_width?: number | null;
+          stage_height?: number | null;
+          canvas_width?: number;
+          canvas_height?: number;
+          aisles?: HallMapAisle[];
+        } | null;
       }>(`/api/events/${eventSlugOrId}`),
       apiRequest<{ gateways: any[] }>('/api/gateways/active'),
     ]);
@@ -241,6 +291,11 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
       setAisles(evData.hallMapLayout.aisles || []);
       setHallLayoutMeta({
         stage_label: evData.hallMapLayout.stage_label || 'صحنه اجرا / STAGE',
+        stage_shape: (evData.hallMapLayout.stage_shape as any) || 'rectangle',
+        stage_x: evData.hallMapLayout.stage_x ?? null,
+        stage_y: evData.hallMapLayout.stage_y ?? null,
+        stage_width: evData.hallMapLayout.stage_width ?? null,
+        stage_height: evData.hallMapLayout.stage_height ?? null,
         canvas_width: Number(evData.hallMapLayout.canvas_width || 960),
         canvas_height: Number(evData.hallMapLayout.canvas_height || 620),
       });
@@ -281,7 +336,17 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
       seats: HallSeat[];
       hasSeatMap: boolean;
       aisles?: HallMapAisle[];
-      hallMapLayout?: { stage_label?: string; canvas_width?: number; canvas_height?: number; aisles?: HallMapAisle[] };
+      hallMapLayout?: {
+        stage_label?: string;
+        stage_shape?: 'ellipse' | 'rectangle' | 'square' | 'circle';
+        stage_x?: number | null;
+        stage_y?: number | null;
+        stage_width?: number | null;
+        stage_height?: number | null;
+        canvas_width?: number;
+        canvas_height?: number;
+        aisles?: HallMapAisle[];
+      };
       availability?: EventSession['availability'];
       seatColors?: SeatColors;
     }>(`/api/sessions/${sid}/seats`);
@@ -291,6 +356,11 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     if (res.hallMapLayout) {
       setHallLayoutMeta({
         stage_label: res.hallMapLayout.stage_label || 'صحنه اجرا / STAGE',
+        stage_shape: (res.hallMapLayout.stage_shape as any) || 'rectangle',
+        stage_x: res.hallMapLayout.stage_x ?? null,
+        stage_y: res.hallMapLayout.stage_y ?? null,
+        stage_width: res.hallMapLayout.stage_width ?? null,
+        stage_height: res.hallMapLayout.stage_height ?? null,
         canvas_width: Number(res.hallMapLayout.canvas_width || 960),
         canvas_height: Number(res.hallMapLayout.canvas_height || 620),
       });
@@ -305,11 +375,64 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   useEffect(() => {
     if (!selectedSession?.id || bookingStage !== 'seat_selection') return;
     setSelectedSeatIds([]);
+    setSelectedPriceFilter(null);
     setQuantity(1);
     setErrorMsg('');
     setInfoMsg('');
     refreshSessionSeats(selectedSession.id).catch((err) => setErrorMsg(err.message));
   }, [selectedSession?.id, bookingStage]);
+
+  const clampPan = (x: number, y: number, zoom: number) => {
+    const vp = mapViewportRef.current;
+    if (!vp) return { x, y };
+    const vpW = vp.clientWidth || 360;
+    const vpH = vp.clientHeight || 480;
+    const scaledW = hallLayoutMeta.canvas_width * zoom;
+    const scaledH = hallLayoutMeta.canvas_height * zoom;
+    const minX = scaledW > vpW ? vpW - scaledW - 24 : (vpW - scaledW) / 2;
+    const maxX = scaledW > vpW ? 24 : (vpW - scaledW) / 2;
+    const minY = scaledH > vpH ? vpH - scaledH - 24 : Math.max(8, (vpH - scaledH) / 2);
+    const maxY = scaledH > vpH ? 24 : Math.max(8, (vpH - scaledH) / 2);
+    return {
+      x: Math.max(minX, Math.min(maxX, x)),
+      y: Math.max(minY, Math.min(maxY, y)),
+    };
+  };
+
+  const fitSeatMap = () => {
+    const vp = mapViewportRef.current;
+    if (!vp) {
+      setMapZoom(1);
+      setMapPan({ x: 0, y: 0 });
+      return;
+    }
+    const availW = Math.max(240, vp.clientWidth - 24);
+    const availH = Math.max(260, vp.clientHeight - 24);
+    const scaleW = availW / hallLayoutMeta.canvas_width;
+    const scaleH = availH / hallLayoutMeta.canvas_height;
+    const scale = Math.min(1.05, Math.max(0.28, Math.min(scaleW, scaleH)));
+    const nextZoom = Number(scale.toFixed(3));
+    setMapZoom(nextZoom);
+    const centeredX = (vp.clientWidth - hallLayoutMeta.canvas_width * nextZoom) / 2;
+    const centeredY = Math.max(10, (vp.clientHeight - hallLayoutMeta.canvas_height * nextZoom) / 2);
+    setMapPan({ x: centeredX, y: centeredY });
+  };
+
+  const hasCoordinateMapEarly = useMemo(() => {
+    return seats.some((s) => Number(s.pos_x || 0) > 0 || Number(s.pos_y || 0) > 0) || aisles.length > 0;
+  }, [seats, aisles]);
+
+  // Auto-fit overview on entering seat selection or hall dimensions change
+  useEffect(() => {
+    if (bookingStage !== 'seat_selection' || !hasSeatMap || !hasCoordinateMapEarly) return;
+    const raf = window.requestAnimationFrame(() => fitSeatMap());
+    const onResize = () => fitSeatMap();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [bookingStage, hasSeatMap, hasCoordinateMapEarly, hallLayoutMeta.canvas_width, hallLayoutMeta.canvas_height, seats.length]);
 
   const visibleSessions = useMemo(
     () => (sessions || []).filter((s) => s.access_status !== 'draft' && s.access_status !== 'reps_only'),
@@ -390,6 +513,27 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     }
   }, [event?.gallery_json]);
 
+  const activeSessionDiscountPercent = useMemo(() => {
+    if (!selectedSession) return 0;
+    const pct = Number(selectedSession.discount_percent || 0);
+    return Number(selectedSession.discount_enabled || 0) === 1 && pct > 0 ? Math.min(100, pct) : 0;
+  }, [selectedSession]);
+
+  const priceGroups = useMemo(() => {
+    const map = new Map<number, { price: number; availableCount: number; totalCount: number }>();
+    for (const s of seats) {
+      if (Number(s.seat_number) < 1) continue;
+      const st = s.display_status || s.status;
+      const price = Math.max(0, Math.round(Number(s.price_toman || 0)));
+      if (price <= 0) continue;
+      const prev = map.get(price) || { price, availableCount: 0, totalCount: 0 };
+      prev.totalCount += 1;
+      if (st === 'available') prev.availableCount += 1;
+      map.set(price, prev);
+    }
+    return Array.from(map.values()).sort((a, b) => a.price - b.price);
+  }, [seats]);
+
   const selectedSeats = useMemo(() => seats.filter((s) => selectedSeatIds.includes(s.id)), [seats, selectedSeatIds]);
 
   const subtotalToman = useMemo(() => {
@@ -397,6 +541,11 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     if (hasSeatMap) return selectedSeats.reduce((sum, s) => sum + Number(s.price_toman || 0), 0);
     return Number(selectedSession.price_toman || 0) * quantity;
   }, [selectedSession, hasSeatMap, selectedSeats, quantity]);
+
+  const discountedSubtotalToman = useMemo(() => {
+    if (activeSessionDiscountPercent <= 0) return subtotalToman;
+    return Math.max(0, subtotalToman - Math.round((subtotalToman * activeSessionDiscountPercent) / 100));
+  }, [subtotalToman, activeSessionDiscountPercent]);
 
   const sessionAvail = selectedSession?.availability;
   const saleCountdown = getSecondsUntilSale(selectedSession, nowTick, serverClockOffsetMs);
@@ -456,9 +605,14 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   }
 
   function toggleSeat(seat: HallSeat) {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
     if (!canPurchaseSession || !selectedSession) return;
     const st = seat.display_status || seat.status;
     if (st === 'permanent_locked' || st === 'sold' || st === 'blocked' || st === 'guest') return;
+    if (selectedPriceFilter !== null && Math.round(Number(seat.price_toman || 0)) !== selectedPriceFilter) return;
 
     setErrorMsg('');
     const alreadySelected = selectedSeatIds.includes(seat.id);
@@ -533,15 +687,135 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   }
 
   const hasVisibleGuest = seats.some((s) => s.display_status === 'guest');
-  const fitSeatMap = () => {
+
+  const applyZoomAroundCenter = (targetZoom: number) => {
+    const nextZoom = Math.max(0.28, Math.min(2.6, +targetZoom.toFixed(3)));
     const vp = mapViewportRef.current;
     if (!vp) {
-      setMapZoom(1);
+      setMapZoom(nextZoom);
       return;
     }
-    const availW = Math.max(260, vp.clientWidth - 28);
-    const scale = Math.min(1.05, Math.max(0.38, availW / hallLayoutMeta.canvas_width));
-    setMapZoom(Number(scale.toFixed(2)));
+    const cx = vp.clientWidth / 2;
+    const cy = vp.clientHeight / 2;
+    const ratio = nextZoom / (mapZoom || 1);
+    const nextX = cx - (cx - mapPan.x) * ratio;
+    const nextY = cy - (cy - mapPan.y) * ratio;
+    setMapZoom(nextZoom);
+    setMapPan(clampPan(nextX, nextY, nextZoom));
+  };
+
+  const handleMapTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const rect = e.currentTarget.getBoundingClientRect();
+      gestureRef.current = {
+        mode: 'pinch',
+        startX: 0,
+        startY: 0,
+        startPanX: mapPan.x,
+        startPanY: mapPan.y,
+        startZoom: mapZoom,
+        startDist: Math.hypot(dx, dy) || 1,
+        startMidX: (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left,
+        startMidY: (e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top,
+        moved: true,
+      };
+      suppressClickRef.current = true;
+    } else if (e.touches.length === 1) {
+      gestureRef.current = {
+        mode: 'pan',
+        startX: e.touches[0].clientX,
+        startY: e.touches[0].clientY,
+        startPanX: mapPan.x,
+        startPanY: mapPan.y,
+        startZoom: mapZoom,
+        startDist: 0,
+        startMidX: 0,
+        startMidY: 0,
+        moved: false,
+      };
+    }
+  };
+
+  const handleMapTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (g.mode === 'pinch' && e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy) || 1;
+      const nextZoom = Math.max(0.28, Math.min(2.6, g.startZoom * (dist / g.startDist)));
+      const ratio = nextZoom / (g.startZoom || 1);
+      const rect = e.currentTarget.getBoundingClientRect();
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top;
+      const nextX = midX - (g.startMidX - g.startPanX) * ratio;
+      const nextY = midY - (g.startMidY - g.startPanY) * ratio;
+      setMapZoom(nextZoom);
+      setMapPan(clampPan(nextX, nextY, nextZoom));
+    } else if (g.mode === 'pan' && e.touches.length === 1) {
+      const dx = e.touches[0].clientX - g.startX;
+      const dy = e.touches[0].clientY - g.startY;
+      if (Math.hypot(dx, dy) > 8) {
+        g.moved = true;
+        suppressClickRef.current = true;
+        setMapPan(clampPan(g.startPanX + dx, g.startPanY + dy, mapZoom));
+      }
+    }
+  };
+
+  const handleMapTouchEnd = () => {
+    const wasMoved = gestureRef.current.moved;
+    gestureRef.current.mode = 'none';
+    gestureRef.current.moved = false;
+    if (wasMoved) {
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 60);
+    } else {
+      suppressClickRef.current = false;
+    }
+  };
+
+  const handleMapMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    gestureRef.current = {
+      mode: 'pan',
+      startX: e.clientX,
+      startY: e.clientY,
+      startPanX: mapPan.x,
+      startPanY: mapPan.y,
+      startZoom: mapZoom,
+      startDist: 0,
+      startMidX: 0,
+      startMidY: 0,
+      moved: false,
+    };
+  };
+
+  const handleMapMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (g.mode !== 'pan') return;
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    if (Math.hypot(dx, dy) > 6) {
+      g.moved = true;
+      suppressClickRef.current = true;
+      setMapPan(clampPan(g.startPanX + dx, g.startPanY + dy, mapZoom));
+    }
+  };
+
+  const handleMapMouseUp = () => {
+    const wasMoved = gestureRef.current.moved;
+    gestureRef.current.mode = 'none';
+    gestureRef.current.moved = false;
+    if (wasMoved) {
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 60);
+    } else {
+      suppressClickRef.current = false;
+    }
   };
 
   // =========================================================================
@@ -858,16 +1132,89 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                 )}
               </div>
 
+              {/* Interactive Price Grouping & Filtering Bar */}
+              {priceGroups.length > 0 && (
+                <div className="space-y-2 pb-4 border-b border-slate-200 dark:border-white/10">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-slate-700 dark:text-slate-200">
+                      فیلتر بر اساس قیمت صندلی
+                      {activeSessionDiscountPercent > 0 && (
+                        <span className="mr-2 px-2 py-0.5 rounded-md text-[11px] font-black text-white" style={{ backgroundColor: 'var(--tikama-primary)' }}>
+                          {toPersianDigits(activeSessionDiscountPercent)}٪ تخفیف سانس
+                        </span>
+                      )}
+                    </span>
+                    {selectedPriceFilter !== null && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPriceFilter(null)}
+                        className="text-xs font-bold text-[var(--tikama-primary)] hover:underline cursor-pointer"
+                      >
+                        نمایش همه صندلی‌ها
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPriceFilter(null)}
+                      className={`px-3 py-2 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                        selectedPriceFilter === null
+                          ? 'bg-[var(--tikama-primary)] text-white border-[var(--tikama-primary)] shadow-xs'
+                          : 'bg-slate-50 dark:bg-[#090B14] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:border-[var(--tikama-primary)]'
+                      }`}
+                    >
+                      نمایش همه ({formatNumberFa(seats.filter((s) => (s.display_status || s.status) === 'available').length)} آزاد)
+                    </button>
+                    {priceGroups.map((grp) => {
+                      const active = selectedPriceFilter === grp.price;
+                      const discounted = activeSessionDiscountPercent > 0
+                        ? Math.max(0, grp.price - Math.round((grp.price * activeSessionDiscountPercent) / 100))
+                        : grp.price;
+                      return (
+                        <button
+                          key={grp.price}
+                          type="button"
+                          onClick={() => setSelectedPriceFilter(active ? null : grp.price)}
+                          className={`px-3 py-2 rounded-xl border text-xs transition cursor-pointer flex items-center gap-2 ${
+                            active
+                              ? 'bg-[var(--tikama-primary)]/12 border-2 border-[var(--tikama-primary)] text-slate-900 dark:text-white'
+                              : 'bg-slate-50 dark:bg-[#090B14] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:border-[var(--tikama-primary)]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 font-data">
+                            {activeSessionDiscountPercent > 0 ? (
+                              <>
+                                <span className="line-through text-slate-400 text-[11px]">{formatNumberFa(grp.price)}</span>
+                                <span className="font-black text-[var(--tikama-primary)]">{formatToman(discounted)}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--tikama-primary)] text-white text-[10px] font-black">
+                                  {toPersianDigits(activeSessionDiscountPercent)}٪
+                                </span>
+                              </>
+                            ) : (
+                              <span className="font-black">{formatToman(grp.price)}</span>
+                            )}
+                          </div>
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400 font-data">
+                            ({formatNumberFa(grp.availableCount)} آزاد)
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {hasCoordinateMap ? (
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-slate-500 dark:text-slate-400">
-                      روی صندلی‌های سبز (آزاد) کلیک کنید تا صندلی‌های دلخواه خود را انتخاب نمایید.
+                      در موبایل با دو انگشت بزرگ‌نمایی (Pinch) و با کشیدن نقشه را جابه‌جا کنید.
                     </span>
                     <div className="flex items-center gap-1 border border-slate-200 dark:border-white/10 rounded-lg px-1.5 py-1 bg-slate-50 dark:bg-[#090B10]">
                       <button
                         type="button"
-                        onClick={() => setMapZoom((z) => Math.max(0.38, +(z - 0.15).toFixed(2)))}
+                        onClick={() => applyZoomAroundCenter(mapZoom - 0.18)}
                         title="کوچک‌نمایی"
                         className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                       >
@@ -878,7 +1225,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setMapZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
+                        onClick={() => applyZoomAroundCenter(mapZoom + 0.18)}
                         title="بزرگ‌نمایی"
                         className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                       >
@@ -887,7 +1234,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                       <button
                         type="button"
                         onClick={fitSeatMap}
-                        title="تناسب با صفحه"
+                        title="تناسب کامل با صفحه"
                         className="p-1.5 border-r border-slate-200 dark:border-white/10 text-amber-500 cursor-pointer"
                       >
                         <Maximize2 className="w-4 h-4" />
@@ -897,24 +1244,63 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
 
                   <div
                     ref={mapViewportRef}
-                    className="overflow-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-950 p-4"
-                    style={{ maxHeight: 600 }}
+                    onTouchStart={handleMapTouchStart}
+                    onTouchMove={handleMapTouchMove}
+                    onTouchEnd={handleMapTouchEnd}
+                    onTouchCancel={handleMapTouchEnd}
+                    onMouseDown={handleMapMouseDown}
+                    onMouseMove={handleMapMouseMove}
+                    onMouseUp={handleMapMouseUp}
+                    onMouseLeave={handleMapMouseUp}
+                    className="relative overflow-hidden rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-950 select-none cursor-grab active:cursor-grabbing"
+                    style={{ height: 'min(66vh, 580px)', minHeight: 340, touchAction: 'none' }}
                   >
                     <div
-                      className="relative mx-auto origin-top-left"
+                      className="absolute top-0 left-0 origin-top-left"
                       style={{
                         width: hallLayoutMeta.canvas_width,
                         height: hallLayoutMeta.canvas_height,
-                        transform: `scale(${mapZoom})`,
-                        marginBottom: Math.max(0, Math.round(hallLayoutMeta.canvas_height * (mapZoom - 1))),
+                        transform: `translate3d(${mapPan.x}px, ${mapPan.y}px, 0) scale(${mapZoom})`,
+                        willChange: 'transform',
                       }}
                     >
-                      <div
-                        className="absolute left-1/2 -translate-x-1/2 top-2 px-14 py-2 rounded-b-3xl bg-amber-500/20 border border-amber-500/40 text-amber-300 font-extrabold text-xs text-center"
-                        style={{ minWidth: 280 }}
-                      >
-                        {hallLayoutMeta.stage_label}
-                      </div>
+                      {(() => {
+                        const shape = hallLayoutMeta.stage_shape || 'rectangle';
+                        const cw = hallLayoutMeta.canvas_width || 960;
+                        const defW = shape === 'square' || shape === 'circle' ? 140 : 300;
+                        const defH = shape === 'square' || shape === 'circle' ? 140 : 44;
+                        const sw = hallLayoutMeta.stage_width != null && hallLayoutMeta.stage_width > 0 ? hallLayoutMeta.stage_width : defW;
+                        const sh =
+                          shape === 'square' || shape === 'circle'
+                            ? sw
+                            : hallLayoutMeta.stage_height != null && hallLayoutMeta.stage_height > 0
+                              ? hallLayoutMeta.stage_height
+                              : defH;
+                        const sx = hallLayoutMeta.stage_x != null ? hallLayoutMeta.stage_x : Math.round((cw - sw) / 2);
+                        const sy = hallLayoutMeta.stage_y != null ? hallLayoutMeta.stage_y : 12;
+                        const radius =
+                          shape === 'circle'
+                            ? '9999px'
+                            : shape === 'ellipse'
+                              ? '50% / 50%'
+                              : shape === 'square'
+                                ? '16px'
+                                : '10px 10px 28px 28px';
+                        return (
+                          <div
+                            className="absolute bg-amber-500/20 border-2 border-amber-500/50 text-amber-200 font-extrabold text-xs flex items-center justify-center text-center px-3 pointer-events-none select-none shadow-md"
+                            style={{
+                              left: sx,
+                              top: sy,
+                              width: sw,
+                              height: sh,
+                              borderRadius: radius,
+                            }}
+                          >
+                            <span className="leading-snug">{hallLayoutMeta.stage_label}</span>
+                          </div>
+                        );
+                      })()}
 
                       {/* Independent Aisles */}
                       {aisles.map((a) => (
@@ -950,9 +1336,12 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                           const st = seat.display_status || seat.status;
                           const isPermLocked = st === 'permanent_locked';
                           const isSelected = selectedSeatIds.includes(seat.id);
+                          const isFilteredOut =
+                            selectedPriceFilter !== null && Math.round(Number(seat.price_toman || 0)) !== selectedPriceFilter;
                           const isUnavailable =
                             !canPurchaseSession ||
                             isPermLocked ||
+                            isFilteredOut ||
                             st === 'sold' ||
                             st === 'blocked' ||
                             st === 'guest';
@@ -986,11 +1375,13 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                               className={`absolute rounded-lg text-[10px] font-data font-bold text-white flex items-center justify-center transition ${
                                 isSelected ? 'ring-2 ring-white scale-110 z-20 shadow-lg' : 'z-10'
                               } ${
-                                isPermLocked
-                                  ? 'border border-zinc-600 opacity-100 cursor-not-allowed'
-                                  : isUnavailable
-                                    ? 'opacity-50 cursor-not-allowed'
-                                    : 'cursor-pointer hover:scale-110'
+                                isFilteredOut
+                                  ? 'opacity-20 cursor-not-allowed grayscale'
+                                  : isPermLocked
+                                    ? 'border border-zinc-600 opacity-100 cursor-not-allowed'
+                                    : isUnavailable
+                                      ? 'opacity-50 cursor-not-allowed'
+                                      : 'cursor-pointer hover:scale-110'
                               }`}
                             >
                               {isPermLocked ? <Lock className="w-3 h-3 text-zinc-400" /> : toPersianDigits(seat.seat_number)}
@@ -1017,9 +1408,12 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                               const st = seat.display_status || seat.status;
                               const isPermLocked = st === 'permanent_locked';
                               const isSelected = selectedSeatIds.includes(seat.id);
+                              const isFilteredOut =
+                                selectedPriceFilter !== null && Math.round(Number(seat.price_toman || 0)) !== selectedPriceFilter;
                               const isUnavailable =
                                 !canPurchaseSession ||
                                 isPermLocked ||
+                                isFilteredOut ||
                                 st === 'sold' ||
                                 st === 'blocked' ||
                                 st === 'guest';
@@ -1045,11 +1439,13 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                                   className={`w-9 h-9 rounded-lg text-[11px] font-data font-bold text-white flex items-center justify-center transition ${
                                     isSelected ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white scale-105' : ''
                                   } ${
-                                    isPermLocked
-                                      ? 'border border-zinc-600 opacity-100 cursor-not-allowed'
-                                      : isUnavailable
-                                        ? 'opacity-55 cursor-not-allowed'
-                                        : 'cursor-pointer hover:opacity-90'
+                                    isFilteredOut
+                                      ? 'opacity-20 cursor-not-allowed grayscale'
+                                      : isPermLocked
+                                        ? 'border border-zinc-600 opacity-100 cursor-not-allowed'
+                                        : isUnavailable
+                                          ? 'opacity-55 cursor-not-allowed'
+                                          : 'cursor-pointer hover:opacity-90'
                                   }`}
                                 >
                                   {isPermLocked ? <Lock className="w-3.5 h-3.5 text-zinc-400" /> : toPersianDigits(seat.seat_number)}
@@ -1130,9 +1526,14 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
               <div className="h-8 w-px bg-slate-200 dark:bg-white/10 shrink-0" />
 
               <div className="shrink-0">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">مبلغ کل</div>
-                <div className="text-xs sm:text-base font-extrabold font-data text-[var(--tikama-primary)]">
-                  {formatToman(subtotalToman)}
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {activeSessionDiscountPercent > 0 ? `مبلغ کل (با ${toPersianDigits(activeSessionDiscountPercent)}٪ تخفیف)` : 'مبلغ کل'}
+                </div>
+                <div className="text-xs sm:text-base font-extrabold font-data text-[var(--tikama-primary)] flex items-center gap-2">
+                  {activeSessionDiscountPercent > 0 && subtotalToman > 0 && (
+                    <span className="line-through text-slate-400 text-[11px] font-semibold">{formatNumberFa(subtotalToman)}</span>
+                  )}
+                  <span>{formatToman(discountedSubtotalToman)}</span>
                 </div>
               </div>
 
@@ -1546,20 +1947,46 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                               cardClass: 'bg-slate-100/90 dark:bg-[#0D101B] border border-slate-200 dark:border-white/[0.08]',
                             };
 
+                const sDiscPct = Number(s.discount_enabled || 0) === 1 && Number(s.discount_percent || 0) > 0
+                  ? Math.min(100, Number(s.discount_percent || 0))
+                  : 0;
+
                 return (
                   <div
                     key={s.id}
-                    className={`p-5 rounded-2xl transition-all duration-200 flex flex-col justify-between gap-4 ${statusConfig.cardClass}`}
+                    className={`relative overflow-hidden p-5 rounded-2xl transition-all duration-200 flex flex-col justify-between gap-4 ${statusConfig.cardClass}`}
                   >
+                    {/* Black-and-white Rubber Stamp SOLD OUT Badge */}
+                    {isSoldOut && (
+                      <div
+                        aria-label="تکمیل ظرفیت | SOLD OUT"
+                        className="pointer-events-none select-none absolute inset-0 z-20 flex items-center justify-center bg-white/40 dark:bg-black/35"
+                      >
+                        <div className="-rotate-12 px-4 py-2 border-4 border-double border-neutral-900 dark:border-white bg-white/95 dark:bg-neutral-950/95 text-neutral-900 dark:text-white rounded-lg shadow-lg text-center">
+                          <div className="text-xs sm:text-sm font-black tracking-wide leading-tight whitespace-nowrap">
+                            تکمیل ظرفیت | SOLD OUT
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="space-y-3.5">
-                      {/* Top Row: Weekday + Jalali Full Date + Explicit Sale State */}
+                      {/* Top Row: Weekday + Jalali Full Date + Explicit Sale State & Discount Badge */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="space-y-1 min-w-0">
                           <div className="text-base sm:text-lg font-black text-slate-900 dark:text-white tracking-tight truncate font-data">
                             {dateParts.weekdayFa ? `${dateParts.weekdayFa}، ${dateParts.shortDateFa}` : dateParts.fullDateFa}
                           </div>
-                          {sessionTags.length > 0 && (
+                          {(sessionTags.length > 0 || sDiscPct > 0) && (
                             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {sDiscPct > 0 && !isSoldOut && (
+                                <span
+                                  style={{ backgroundColor: 'var(--tikama-primary)' }}
+                                  className="px-2 py-0.5 rounded-md text-[10px] font-black text-white shadow-xs"
+                                >
+                                  {toPersianDigits(sDiscPct)}٪ تخفیف
+                                </span>
+                              )}
                               {sessionTags.map((tag, tidx) => (
                                 <span
                                   key={tag.id || `${s.id}-t-${tidx}`}

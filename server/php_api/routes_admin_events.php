@@ -150,20 +150,58 @@ function tikama_handle_admin_events_routes(
 
     if ($method === 'POST' && $path === '/api/admin/brand/upload') {
         $u = tikama_require_super_admin($authUser);
+        if (!empty($_FILES['file']) && (int)($_FILES['file']['size'] ?? 0) > 4 * 1024 * 1024) {
+            tikama_json_response(400, ['error' => 'حجم فایل لوگو نباید بیشتر از ۴ مگابایت باشد.']);
+        }
         $up = tikama_handle_file_upload_to_uploads('file');
-        $field = trim((string)($_POST['field'] ?? 'logo_main'));
+        if (($up['mime_type'] ?? '') === 'image/svg+xml') {
+            $svgPath = tikama_uploads_dir() . '/' . basename((string)$up['filename']);
+            $svgContent = is_file($svgPath) ? (string)file_get_contents($svgPath) : '';
+            if (
+                !preg_match('/<svg[\s>]/i', $svgContent) ||
+                !preg_match('/<\/svg\s*>/i', $svgContent) ||
+                preg_match('/<\s*(script|foreignObject|iframe|object|embed)\b|\bon[a-z]+\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html/i', $svgContent)
+            ) {
+                @unlink($svgPath);
+                tikama_json_response(400, ['error' => 'فایل SVG حاوی کد یا تگ غیرایمن است و مجاز نیست.']);
+            }
+        }
+        $field = trim((string)($_POST['slot'] ?? $_POST['field'] ?? 'logo_header'));
         $allowedFields = [
             'logo_main', 'logo_header', 'logo_dark', 'logo_light', 'logo_admin', 'logo_rep',
             'logo_ticket', 'logo_pdf', 'logo_footer', 'favicon', 'browser_icon', 'pwa_icon',
             'android_icon', 'ios_icon', 'shortcut_icon',
         ];
         if (!in_array($field, $allowedFields, true)) {
-            $field = 'logo_main';
+            $field = 'logo_header';
         }
         $pdo->prepare("UPDATE brand_settings SET `{$field}` = ?, asset_version = asset_version + 1 WHERE id = 1")->execute([$up['url']]);
         $pdo->prepare('INSERT INTO media_library (title, filename, original_name, url, mime_type, size_bytes, uploaded_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
             ->execute([$field, $up['filename'], $up['original_name'], $up['url'], $up['mime_type'], $up['size_bytes'], (int)$u['id']]);
         tikama_json_response(200, ['ok' => true, 'url' => $up['url'], 'brand' => tikama_get_brand($pdo)]);
+    }
+
+    if ($method === 'DELETE' && preg_match('#^/api/admin/brand/assets/([a-z_]+)$#', $path, $m)) {
+        $u = tikama_require_super_admin($authUser);
+        $field = (string)$m[1];
+        $allowedFields = [
+            'logo_main', 'logo_header', 'logo_dark', 'logo_light', 'logo_admin', 'logo_rep',
+            'logo_ticket', 'logo_pdf', 'logo_footer', 'favicon', 'browser_icon', 'pwa_icon',
+            'android_icon', 'ios_icon', 'shortcut_icon',
+        ];
+        if (!in_array($field, $allowedFields, true)) {
+            tikama_json_response(400, ['error' => 'جایگاه فایل برندینگ نامعتبر است.']);
+        }
+        $pdo->prepare("UPDATE brand_settings SET `{$field}` = '', asset_version = asset_version + 1 WHERE id = 1")->execute();
+        tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'brand_asset_deleted', 'brand_settings', $field);
+        tikama_json_response(200, ['ok' => true, 'brand' => tikama_get_brand($pdo)]);
+    }
+
+    if ($method === 'DELETE' && $path === '/api/admin/brand/logo') {
+        $u = tikama_require_super_admin($authUser);
+        $pdo->prepare("UPDATE brand_settings SET `logo_header` = '', asset_version = asset_version + 1 WHERE id = 1")->execute();
+        tikama_audit_log($pdo, (int)$u['id'], (string)$u['full_name'], 'brand_logo_deleted', 'brand_settings', 'logo_header');
+        tikama_json_response(200, ['ok' => true, 'brand' => tikama_get_brand($pdo)]);
     }
 
     if ($method === 'GET' && $path === '/api/admin/media') {
@@ -286,9 +324,11 @@ function tikama_handle_admin_events_routes(
         $disabledJson = is_string($b['disabled_seats_json'] ?? null) ? $b['disabled_seats_json'] : json_encode($b['disabled_seats'] ?? [], JSON_UNESCAPED_UNICODE);
         $totalSeats = (int)($b['total_seats'] ?? count(json_decode((string)$seatsJson, true) ?: []));
 
+        $canvasW = (int)($b['canvas_width'] ?? 880);
+        $stageGeo = tikama_normalize_stage_geometry($b, $canvasW);
         $pdo->prepare(
-            'INSERT INTO hall_maps (name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description, neshan_code, neshan_url, geo_lat, geo_lng, stage_label, stage_position, canvas_width, canvas_height, sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, total_seats, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
+            'INSERT INTO hall_maps (name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description, neshan_code, neshan_url, geo_lat, geo_lng, stage_label, stage_position, stage_shape, stage_x, stage_y, stage_width, stage_height, canvas_width, canvas_height, sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, total_seats, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
         )->execute([
             $name,
             (string)($b['venue_name'] ?? $name),
@@ -306,7 +346,12 @@ function tikama_handle_admin_events_routes(
             isset($b['geo_lng']) && $b['geo_lng'] !== '' ? (float)$b['geo_lng'] : null,
             (string)($b['stage_label'] ?? 'صحنه اجرا / استیج'),
             (string)($b['stage_position'] ?? 'top'),
-            (int)($b['canvas_width'] ?? 880),
+            $stageGeo['stage_shape'],
+            $stageGeo['stage_x'],
+            $stageGeo['stage_y'],
+            $stageGeo['stage_width'],
+            $stageGeo['stage_height'],
+            $canvasW,
             (int)($b['canvas_height'] ?? 540),
             $sectionsJson,
             $rowsJson,
@@ -339,6 +384,15 @@ function tikama_handle_admin_events_routes(
                 $vals[] = (int)$b[$ic];
             }
         }
+        if (array_key_exists('stage_shape', $b) || array_key_exists('stage_x', $b) || array_key_exists('stage_y', $b) || array_key_exists('stage_width', $b) || array_key_exists('stage_height', $b)) {
+            $curMap = $pdo->query("SELECT stage_shape, stage_x, stage_y, stage_width, stage_height, canvas_width FROM hall_maps WHERE id = {$id}")->fetch(PDO::FETCH_ASSOC) ?: [];
+            $merged = array_merge($curMap, array_intersect_key($b, array_flip(['stage_shape', 'stage_x', 'stage_y', 'stage_width', 'stage_height', 'canvas_width'])));
+            $stageGeo = tikama_normalize_stage_geometry($merged, (int)($merged['canvas_width'] ?? 880));
+            foreach (['stage_shape', 'stage_x', 'stage_y', 'stage_width', 'stage_height'] as $sk) {
+                $sets[] = "`{$sk}` = ?";
+                $vals[] = $stageGeo[$sk];
+            }
+        }
         foreach (['sections' => 'sections_json', 'rows' => 'rows_json', 'seats' => 'seats_json', 'aisles' => 'aisles_json', 'disabled_seats' => 'disabled_seats_json'] as $ak => $jc) {
             if (array_key_exists($jc, $b)) {
                 $sets[] = "`{$jc}` = ?";
@@ -368,12 +422,15 @@ function tikama_handle_admin_events_routes(
             tikama_json_response(404, ['error' => 'نقشه یافت نشد.']);
         }
         $pdo->prepare(
-            'INSERT INTO hall_maps (name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description, stage_label, stage_position, canvas_width, canvas_height, sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, total_seats, parent_map_id, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
+            'INSERT INTO hall_maps (name, venue_name, complex_name, province, city, district, address, postal_code, phone, venue_description, stage_label, stage_position, stage_shape, stage_x, stage_y, stage_width, stage_height, canvas_width, canvas_height, sections_json, rows_json, seats_json, aisles_json, disabled_seats_json, total_seats, parent_map_id, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
         )->execute([
             $orig['name'] . ' (کپی)', $orig['venue_name'], $orig['complex_name'], $orig['province'], $orig['city'],
             $orig['district'], $orig['address'], $orig['postal_code'], $orig['phone'], $orig['venue_description'],
-            $orig['stage_label'], $orig['stage_position'], $orig['canvas_width'], $orig['canvas_height'],
+            $orig['stage_label'], $orig['stage_position'],
+            $orig['stage_shape'] ?? 'rectangle', $orig['stage_x'] ?? null, $orig['stage_y'] ?? null,
+            $orig['stage_width'] ?? null, $orig['stage_height'] ?? null,
+            $orig['canvas_width'], $orig['canvas_height'],
             $orig['sections_json'], $orig['rows_json'], $orig['seats_json'], $orig['aisles_json'], $orig['disabled_seats_json'],
             $orig['total_seats'], $id,
         ]);
@@ -657,8 +714,8 @@ function tikama_handle_admin_events_routes(
             $sessions = is_array($b['sessions'] ?? null) ? $b['sessions'] : [];
             $hallSeatsTemplate = $hallMap ? tikama_extract_hall_seats($hallMap) : [];
             $insSess = $pdo->prepare(
-                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, access_status, online_sale_status, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
+                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, discount_enabled, discount_percent, access_status, online_sale_status, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
             );
             $insSeat = $pdo->prepare(
                 'INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation)
@@ -676,6 +733,8 @@ function tikama_handle_admin_events_routes(
                 if ($sTitle === '') {
                     $sTitle = 'سانس ' . $jDate . ' ساعت ' . $sTime;
                 }
+                $sDiscPct = min(100, max(0, (float)($s['discount_percent'] ?? 0)));
+                $sDiscEn = (!empty($s['discount_enabled']) && $sDiscPct > 0) ? 1 : 0;
                 $insSess->execute([
                     $eventId,
                     $sTitle,
@@ -688,6 +747,8 @@ function tikama_handle_admin_events_routes(
                     $sType,
                     $hallMapId,
                     $mapSnapshot,
+                    $sDiscEn,
+                    $sDiscEn ? $sDiscPct : 0,
                     (string)($s['access_status'] ?? 'public'),
                     (string)($s['online_sale_status'] ?? 'active'),
                 ]);
@@ -939,9 +1000,12 @@ function tikama_handle_admin_events_routes(
             $sTitle = 'سانس ' . $jDate . ' ساعت ' . $sTime;
         }
 
+        $discPct = min(100, max(0, (float)($b['discount_percent'] ?? 0)));
+        $discEn = (!empty($b['discount_enabled']) && $discPct > 0) ? 1 : 0;
+
         $pdo->prepare(
-            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, access_status, online_sale_status, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
+            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, discount_enabled, discount_percent, access_status, online_sale_status, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
         )->execute([
             $evId,
             $sTitle,
@@ -954,6 +1018,8 @@ function tikama_handle_admin_events_routes(
             $saleType,
             $mapId,
             $hallMap ? json_encode($hallMap, JSON_UNESCAPED_UNICODE) : null,
+            $discEn,
+            $discEn ? $discPct : 0,
             (string)($b['access_status'] ?? 'public'),
             (string)($b['online_sale_status'] ?? 'active'),
         ]);
@@ -992,6 +1058,15 @@ function tikama_handle_admin_events_routes(
                 $vals[] = (int)$b[$ic];
             }
         }
+        if (array_key_exists('discount_enabled', $b) || array_key_exists('discount_percent', $b)) {
+            $curS = $pdo->query("SELECT discount_enabled, discount_percent FROM event_sessions WHERE id = {$sid}")->fetch(PDO::FETCH_ASSOC) ?: [];
+            $nextPct = array_key_exists('discount_percent', $b) ? min(100, max(0, (float)$b['discount_percent'])) : min(100, max(0, (float)($curS['discount_percent'] ?? 0)));
+            $nextEn = array_key_exists('discount_enabled', $b) ? (!empty($b['discount_enabled']) && $nextPct > 0 ? 1 : 0) : (!empty($curS['discount_enabled']) && $nextPct > 0 ? 1 : 0);
+            $sets[] = '`discount_enabled` = ?';
+            $vals[] = $nextEn;
+            $sets[] = '`discount_percent` = ?';
+            $vals[] = $nextEn ? $nextPct : 0;
+        }
         if (!empty($sets)) {
             $vals[] = $sid;
             $pdo->prepare('UPDATE event_sessions SET ' . implode(', ', $sets) . ' WHERE id = ?')->execute($vals);
@@ -1025,12 +1100,14 @@ function tikama_handle_admin_events_routes(
             tikama_json_response(404, ['error' => 'سانس یافت نشد.']);
         }
         $pdo->prepare(
-            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent, access_status, rep_access_enabled, online_sale_status, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
+            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent, discount_enabled, discount_percent, access_status, rep_access_enabled, online_sale_status, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
         )->execute([
             $orig['event_id'], $orig['title'] . ' (کپی)', $orig['session_date'], $orig['jalali_date'],
             $orig['start_time'], $orig['end_time'], $orig['capacity'], $orig['price_toman'], $orig['sale_type'],
             $orig['hall_map_id'], $orig['hall_map_snapshot_json'], $orig['site_commission_percent'],
+            (!empty($orig['discount_enabled']) && (float)($orig['discount_percent'] ?? 0) > 0) ? 1 : 0,
+            !empty($orig['discount_enabled']) ? (float)($orig['discount_percent'] ?? 0) : 0,
             $orig['access_status'], $orig['rep_access_enabled'], $orig['online_sale_status'],
         ]);
         $newSid = (int)$pdo->lastInsertId();

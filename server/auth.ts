@@ -118,9 +118,10 @@ export function parseTicketNumberInput(rawInput: string): {
 } {
   const trimmed = normalizeDigitsToAscii(String(rawInput || '').trim());
   const upper = trimmed.toUpperCase();
-  if (upper.startsWith('TKM8.')) {
-    const parts = upper.split('.');
-    if (parts.length === 4 && /^\d{8}$/.test(parts[1])) {
+  if (upper.startsWith('TKM8.') || upper.startsWith('TKM8:')) {
+    const sep = upper.startsWith('TKM8.') ? '.' : ':';
+    const parts = upper.split(sep);
+    if (parts.length >= 4 && /^\d{8}$/.test(parts[1])) {
       return { ticketNumber: parts[1], isQrToken: true, rawNormalized: upper };
     }
   }
@@ -128,7 +129,7 @@ export function parseTicketNumberInput(rawInput: string): {
   if (/^\d{8}$/.test(digitsOnly)) {
     return { ticketNumber: digitsOnly, isQrToken: false, rawNormalized: digitsOnly };
   }
-  return { ticketNumber: '', isQrToken: upper.startsWith('TKM2.') || upper.startsWith('TIKAMA:'), rawNormalized: trimmed };
+  return { ticketNumber: '', isQrToken: upper.startsWith('TKM2.') || upper.startsWith('TKM:') || upper.startsWith('TIKAMA:'), rawNormalized: trimmed };
 }
 
 /**
@@ -179,6 +180,24 @@ export function verifyQrTokenIntegrity(
     if (sigBuf.length !== expBuf.length) return false;
     return crypto.timingSafeEqual(sigBuf, expBuf);
   }
+  if (token.startsWith('TKM8:')) {
+    const cleanBase = token.replace(/-\d+$/, '');
+    const parts = cleanBase.split(':');
+    if (parts.length !== 5) return false;
+    const [, num, evIdStr, sessIdStr, sig] = parts;
+    if (!/^\d{8}$/.test(num) || Number(evIdStr) !== Number(eventId) || Number(sessIdStr) !== Number(sessionId)) return false;
+    if (sharedTicketNumber && num !== String(sharedTicketNumber).trim()) return false;
+    const expected = crypto
+      .createHmac('sha256', getSecret())
+      .update(`TKM8:${num}:${evIdStr}:${sessIdStr}`)
+      .digest('hex')
+      .slice(0, 16)
+      .toUpperCase();
+    const sigBuf = Buffer.from(sig.toUpperCase());
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length) return false;
+    return crypto.timingSafeEqual(sigBuf, expBuf);
+  }
   if (token.startsWith('TKM2.')) {
     const parts = token.split('.');
     if (parts.length !== 3) return false;
@@ -224,11 +243,19 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function createSessionToken(userId: number, role: string): string {
+  let tokenVersion = 1;
+  try {
+    const row = db.prepare('SELECT token_version FROM users WHERE id = ?').get(userId) as { token_version?: number } | undefined;
+    if (row && Number(row.token_version) > 0) tokenVersion = Number(row.token_version);
+  } catch {
+    tokenVersion = 1;
+  }
   const payload = Buffer.from(
     JSON.stringify({
       uid: userId,
       role,
-      exp: Date.now() + 1000 * 60 * 60 * 24 * 7, // 7 days
+      tv: tokenVersion,
+      exp: Date.now() + 1000 * 60 * 60 * 24 * 30, // 30 days persistent login
       nonce: crypto.randomBytes(8).toString('hex'),
     })
   ).toString('base64url');
@@ -236,7 +263,15 @@ export function createSessionToken(userId: number, role: string): string {
   return `${payload}.${sig}`;
 }
 
-export function verifySessionToken(token: string): { uid: number; role: string } | null {
+export function revokeUserSessions(userId: number): void {
+  try {
+    db.prepare('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(userId);
+  } catch {
+    // non-fatal if column pending
+  }
+}
+
+export function verifySessionToken(token: string): { uid: number; role: string; tv?: number } | null {
   if (!token || !token.includes('.')) return null;
   const [payload, sig] = token.split('.');
   const expectedSig = crypto.createHmac('sha256', getSecret()).update(payload).digest('base64url');
@@ -246,17 +281,24 @@ export function verifySessionToken(token: string): { uid: number; role: string }
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (!parsed.uid || !parsed.exp || Date.now() > parsed.exp) return null;
-    return { uid: Number(parsed.uid), role: String(parsed.role) };
+    return {
+      uid: Number(parsed.uid),
+      role: String(parsed.role),
+      tv: parsed.tv !== undefined ? Number(parsed.tv) : undefined,
+    };
   } catch {
     return null;
   }
 }
 
-export function loadAuthUser(userId: number): AuthUser | null {
+export function loadAuthUser(userId: number, tokenVersion?: number): AuthUser | null {
   const row = db
-    .prepare('SELECT id, full_name, first_name, last_name, username, mobile, email, role, is_active FROM users WHERE id = ?')
-    .get(userId) as Omit<AuthUser, 'permissions' | 'allowed_event_ids'> | undefined;
+    .prepare('SELECT id, full_name, first_name, last_name, username, mobile, email, role, is_active, COALESCE(token_version, 1) as token_version FROM users WHERE id = ?')
+    .get(userId) as (Omit<AuthUser, 'permissions' | 'allowed_event_ids'> & { token_version?: number }) | undefined;
   if (!row || !row.is_active) return null;
+  if (tokenVersion !== undefined && Number(row.token_version || 1) !== Number(tokenVersion)) {
+    return null;
+  }
   const parts = String(row.full_name || '').trim().split(/\s+/);
   if (!row.first_name && parts.length > 0) row.first_name = parts[0];
   if (!row.last_name && parts.length > 1) row.last_name = parts.slice(1).join(' ');
@@ -312,7 +354,7 @@ export function loadAuthUser(userId: number): AuthUser | null {
 }
 
 export const SESSION_COOKIE_NAME = 'tikama_token';
-const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
+const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
 
 export function parseCookies(headerValue: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -346,10 +388,13 @@ export function setSessionCookie(res: Response, req: Request, token: string) {
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${SESSION_MAX_AGE_SECONDS}`,
   ];
-  if (secure) parts.push('Secure');
+  if (secure) {
+    parts.push('Secure');
+    parts.push('Partitioned');
+  }
   res.append('Set-Cookie', parts.join('; '));
 }
 
@@ -359,11 +404,14 @@ export function clearSessionCookie(res: Response, req: Request) {
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ];
-  if (secure) parts.push('Secure');
+  if (secure) {
+    parts.push('Secure');
+    parts.push('Partitioned');
+  }
   res.append('Set-Cookie', parts.join('; '));
 }
 
@@ -374,7 +422,7 @@ export function extractAuthMiddleware(req: Request, _res: Response, next: NextFu
     const token = header.slice(7).trim();
     const verified = verifySessionToken(token);
     if (verified) {
-      const user = loadAuthUser(verified.uid);
+      const user = loadAuthUser(verified.uid, verified.tv);
       if (user) {
         req.authUser = user;
         req.authSource = 'bearer';
@@ -388,7 +436,7 @@ export function extractAuthMiddleware(req: Request, _res: Response, next: NextFu
   if (cookieToken) {
     const verified = verifySessionToken(cookieToken);
     if (verified) {
-      const user = loadAuthUser(verified.uid);
+      const user = loadAuthUser(verified.uid, verified.tv);
       if (user) {
         req.authUser = user;
         req.authSource = 'cookie';

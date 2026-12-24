@@ -26,6 +26,7 @@ import {
   requirePermission,
   requireSuperAdmin,
   resetRateLimit,
+  revokeUserSessions,
   setSessionCookie,
   signPaymentReceipt,
   validateSafeExternalUrl,
@@ -37,6 +38,7 @@ import { buildCpanelInstallerZip, INSTALLER_ZIP_PATH } from './server/cpanelBuil
 import {
   attachTagsToSessions,
   buildVenueSnapshot,
+  computeSessionDiscountBreakdown,
   db,
   DB_PATH,
   decryptSecret,
@@ -53,6 +55,7 @@ import {
   instantiateSessionSeatsFromSnapshot,
   maskSecret,
   normalizeSessionControls,
+  normalizeStageGeometry,
   resolveSafeNeshanUrl,
   syncSessionTags,
   toJalaliDate,
@@ -129,6 +132,7 @@ const ALLOWED_MIMES: Record<string, string> = {
   'image/png': '.png',
   'image/jpeg': '.jpg',
   'image/webp': '.webp',
+  'image/svg+xml': '.svg',
   'image/x-icon': '.ico',
   'image/vnd.microsoft.icon': '.ico',
 };
@@ -141,12 +145,76 @@ const upload = multer({
       cb(null, `${crypto.randomUUID()}${ext}`);
     },
   }),
-  limits: { fileSize: 3 * 1024 * 1024 },
+  limits: { fileSize: 4 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (ALLOWED_MIMES[file.mimetype]) cb(null, true);
-    else cb(new Error('فرمت فایل مجاز نیست. فرمت‌های مجاز: PNG، WebP، JPG، ICO'));
+    else cb(new Error('فرمت فایل مجاز نیست. فرمت‌های مجاز: PNG، SVG، WebP، JPG، ICO'));
   },
 });
+
+function validateUploadedImageFile(filePath: string, mimeType: string): { ok: boolean; error?: string } {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length === 0) return { ok: false, error: 'فایل آپلودشده خالی است.' };
+
+  if (mimeType === 'image/svg+xml') {
+    const svgText = buf.toString('utf8');
+    if (!/<svg[\s>]/i.test(svgText) || !/<\/svg\s*>/i.test(svgText)) {
+      return { ok: false, error: 'فایل SVG نامعتبر است.' };
+    }
+    const dangerousPatterns = [
+      /<\s*script[\s>]/i,
+      /<\s*foreignObject[\s>]/i,
+      /<\s*iframe[\s>]/i,
+      /<\s*object[\s>]/i,
+      /<\s*embed[\s>]/i,
+      /\bon[a-z]+\s*=/i,
+      /javascript\s*:/i,
+      /vbscript\s*:/i,
+      /data\s*:\s*text\/html/i,
+    ];
+    if (dangerousPatterns.some((re) => re.test(svgText))) {
+      return { ok: false, error: 'فایل SVG حاوی کد یا تگ غیرایمن است و مجاز نیست.' };
+    }
+    return { ok: true };
+  }
+
+  if (mimeType === 'image/png') {
+    const isPng = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    return isPng ? { ok: true } : { ok: false, error: 'محتوای فایل با فرمت PNG مطابقت ندارد.' };
+  }
+  if (mimeType === 'image/jpeg') {
+    const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    return isJpg ? { ok: true } : { ok: false, error: 'محتوای فایل با فرمت JPG مطابقت ندارد.' };
+  }
+  if (mimeType === 'image/webp') {
+    const isWebp = buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
+    return isWebp ? { ok: true } : { ok: false, error: 'محتوای فایل با فرمت WebP مطابقت ندارد.' };
+  }
+  if (mimeType === 'image/x-icon' || mimeType === 'image/vnd.microsoft.icon') {
+    const isIco = buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && (buf[2] === 0x01 || buf[2] === 0x02) && buf[3] === 0x00;
+    return isIco ? { ok: true } : { ok: false, error: 'محتوای فایل با فرمت ICO مطابقت ندارد.' };
+  }
+  return { ok: false, error: 'فرمت فایل پشتیبانی نمی‌شود.' };
+}
+
+function removeBrandUploadIfUnused(oldUrl: string | null | undefined) {
+  const trimmed = String(oldUrl || '').trim();
+  if (!trimmed.startsWith('/uploads/')) return;
+  const brandRow = db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() as Record<string, unknown> | undefined;
+  if (brandRow) {
+    const stillUsed = Array.from(ALLOWED_BRAND_SLOTS).some((k) => String(brandRow[k] || '') === trimmed);
+    if (stillUsed) return;
+  }
+  const safeName = path.basename(trimmed);
+  const resolved = path.resolve(UPLOADS_DIR, safeName);
+  if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+    try {
+      fs.unlinkSync(resolved);
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+}
 
 app.use(createExtensionsRouter(upload));
 
@@ -338,6 +406,7 @@ app.get('/api/auth/me', (req, res) => {
 app.post('/api/auth/logout', (req, res) => {
   if (req.authUser) {
     const u = req.authUser;
+    revokeUserSessions(u.id);
     writeAuditLog(u.id, u.full_name, 'user_logout', 'user', u.id, { role: u.role }, req.ip);
   }
   clearSessionCookie(res, req);
@@ -921,9 +990,12 @@ app.get('/api/events/:idOrSlug', (req, res) => {
   if (typeof event.hall_map_snapshot_json === 'string' && event.hall_map_snapshot_json) {
     try {
       const parsed = JSON.parse(event.hall_map_snapshot_json);
+      const cw = Number(parsed.canvas_width || 960);
+      const stageGeo = normalizeStageGeometry(parsed, cw);
       hallMapLayout = {
         stage_label: parsed.stage_label || 'صحنه اجرا / STAGE',
-        canvas_width: Number(parsed.canvas_width || 960),
+        ...stageGeo,
+        canvas_width: cw,
         canvas_height: Number(parsed.canvas_height || 620),
         aisles: Array.isArray(parsed.aisles) ? parsed.aisles : [],
         rows: Array.isArray(parsed.rows) ? parsed.rows : [],
@@ -1077,6 +1149,11 @@ app.get('/api/sessions/:id/seats', (req, res) => {
 
   let hallMapLayout: {
     stage_label: string;
+    stage_shape: 'ellipse' | 'rectangle' | 'square' | 'circle';
+    stage_x: number | null;
+    stage_y: number | null;
+    stage_width: number | null;
+    stage_height: number | null;
     canvas_width: number;
     canvas_height: number;
     aisles: any[];
@@ -1084,6 +1161,11 @@ app.get('/api/sessions/:id/seats', (req, res) => {
     sections: any[];
   } = {
     stage_label: 'صحنه اجرا / STAGE',
+    stage_shape: 'rectangle',
+    stage_x: null,
+    stage_y: null,
+    stage_width: null,
+    stage_height: null,
     canvas_width: 960,
     canvas_height: 620,
     aisles: [],
@@ -1095,12 +1177,15 @@ app.get('/api/sessions/:id/seats', (req, res) => {
   if (snapRaw) {
     try {
       const parsed = JSON.parse(snapRaw);
+      const cw = Number(parsed.canvas_width || 960);
+      const stageGeo = normalizeStageGeometry(parsed, cw);
       const aislesVal = parsed.aisles ?? (typeof parsed.aisles_json === 'string' ? JSON.parse(parsed.aisles_json || '[]') : []);
       const rowsVal = parsed.rows ?? (typeof parsed.rows_json === 'string' ? JSON.parse(parsed.rows_json || '[]') : []);
       const secsVal = parsed.sections ?? (typeof parsed.sections_json === 'string' ? JSON.parse(parsed.sections_json || '[]') : []);
       hallMapLayout = {
         stage_label: parsed.stage_label || 'صحنه اجرا / STAGE',
-        canvas_width: Number(parsed.canvas_width || 960),
+        ...stageGeo,
+        canvas_width: cw,
         canvas_height: Number(parsed.canvas_height || 620),
         aisles: Array.isArray(aislesVal) ? aislesVal : [],
         rows: Array.isArray(rowsVal) ? rowsVal : [],
@@ -1112,9 +1197,12 @@ app.get('/api/sessions/:id/seats', (req, res) => {
   } else if (resolvedMapId) {
     const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(resolvedMapId) as any;
     if (hm) {
+      const cw = Number(hm.canvas_width || 960);
+      const stageGeo = normalizeStageGeometry(hm, cw);
       hallMapLayout = {
         stage_label: hm.stage_label || 'صحنه اجرا / STAGE',
-        canvas_width: Number(hm.canvas_width || 960),
+        ...stageGeo,
+        canvas_width: cw,
         canvas_height: Number(hm.canvas_height || 620),
         aisles: JSON.parse(hm.aisles_json || '[]'),
         rows: JSON.parse(hm.rows_json || '[]'),
@@ -1234,6 +1322,7 @@ app.post('/api/discounts/validate', (req, res) => {
       d.type === 'percent' && maxDiscToman > 0 ? Math.min(rawDiscountToman, maxDiscToman) : rawDiscountToman
     )
   );
+  // Strictly exclusive: valid promo code overrides session discount (applied on ORIGINAL undiscounted subtotal)
   const finalTotalToman = Math.max(0, authoritativeSubtotal - discountToman);
   res.json({
     ok: true,
@@ -1242,6 +1331,10 @@ app.post('/api/discounts/validate', (req, res) => {
     type: d.type,
     value: d.value,
     max_discount_toman: maxDiscToman,
+    discountType: discountToman > 0 ? 'promo_code' : 'none',
+    sessionDiscountPercent: 0,
+    sessionDiscountToman: 0,
+    promoDiscountToman: discountToman,
     subtotalToman: authoritativeSubtotal,
     discountToman,
     finalTotalToman,
@@ -1409,7 +1502,8 @@ app.post('/api/orders', async (req, res) => {
         }
       }
 
-      let discountToman = 0;
+      let promoDiscToman = 0;
+      let hasValidPromo = false;
       let cleanCode = '';
       const rawDiscountInput = discountCode ?? (req.body?.discount_code as string | undefined);
       if (rawDiscountInput && String(rawDiscountInput).trim()) {
@@ -1436,7 +1530,7 @@ app.post('/api/orders', async (req, res) => {
         if (!check.valid) throw new Error(check.error);
         const rawDiscAmt = disc.type === 'percent' ? Math.round((subtotal * disc.value) / 100) : Math.min(subtotal, disc.value);
         const maxDiscCap = Math.max(0, Number(disc.max_discount_toman || 0));
-        discountToman = Math.max(
+        promoDiscToman = Math.max(
           0,
           Math.min(subtotal, disc.type === 'percent' && maxDiscCap > 0 ? Math.min(rawDiscAmt, maxDiscCap) : rawDiscAmt)
         );
@@ -1446,9 +1540,14 @@ app.post('/api/orders', async (req, res) => {
         if (updDisc.changes !== 1) {
           throw new Error('سقف استفاده از این کد تخفیف به پایان رسیده است.');
         }
+        hasValidPromo = true;
       }
 
-      const totalToman = Math.max(0, subtotal - discountToman);
+      // STRICT EXCLUSIVITY: session discount applies ONLY when no valid promo code is applied.
+      // When a valid promo code is applied, session discount is 0 and promo applies strictly to original subtotal.
+      const pricing = computeSessionDiscountBreakdown(subtotal, session, promoDiscToman, hasValidPromo);
+      const discountToman = pricing.discountToman;
+      const totalToman = pricing.totalToman;
       const feePercent = Number(session.site_commission_percent ?? 5);
       const siteFeeToman = Math.round((totalToman * feePercent) / 100);
       const orderNumber = `TK-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
@@ -1500,9 +1599,10 @@ app.post('/api/orders', async (req, res) => {
           `INSERT INTO orders (
             order_number, idempotency_key, user_id, rep_id, rep_username_snapshot, event_id, session_id,
             buyer_name, buyer_first_name, buyer_last_name, buyer_mobile, buyer_email, channel, payment_method, gateway_id,
-            subtotal_toman, discount_code, discount_toman, site_fee_toman, site_fee_percent, total_toman, ticket_count,
+            subtotal_toman, discount_code, discount_toman, discount_type, session_discount_percent, session_discount_toman, promo_discount_toman,
+            site_fee_toman, site_fee_percent, total_toman, ticket_count,
             terms_version_id, terms_version_number, payment_authority, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment')`
         )
         .run(
           orderNumber,
@@ -1521,8 +1621,12 @@ app.post('/api/orders', async (req, res) => {
           finalPaymentMethod,
           resolvedGatewayId,
           subtotal,
-          cleanCode,
+          hasValidPromo ? cleanCode : '',
           discountToman,
+          pricing.discountType,
+          pricing.sessionDiscountPercent,
+          pricing.sessionDiscountToman,
+          pricing.promoDiscountToman,
           siteFeeToman,
           feePercent,
           totalToman,
@@ -2462,7 +2566,7 @@ function loadScannerTicketGroup(rawInput: string): {
   const baseSelect = `
     SELECT t.*, e.title as event_title, e.venue_name, e.city, e.sale_status as event_sale_status,
            s.title as session_title, s.session_date, s.jalali_date, s.start_time, s.status as session_status,
-           o.status as order_status, o.ticket_number as order_ticket_number
+           o.status as order_status, o.ticket_number as order_ticket_number, o.order_number as order_number
     FROM tickets t
     JOIN events e ON e.id = t.event_id
     JOIN event_sessions s ON s.id = t.session_id
@@ -2603,11 +2707,11 @@ function buildScannerGroupPayload(
     used_at: t.used_at || null,
   }));
 
-  // Strictly ZERO reservation_code, ZERO order_number, ZERO financial prices for operators
   return {
     id: primary.id,
     ticket_number: displayNumber,
     ticket_code: displayNumber,
+    order_number: primary.order_number || '',
     is_legacy: isLegacy,
     event_id: primary.event_id,
     session_id: primary.session_id,
@@ -3348,21 +3452,66 @@ const ALLOWED_BRAND_SLOTS = new Set([
   'shortcut_icon',
 ]);
 
-app.post('/api/admin/brand/upload', requireSuperAdmin, upload.single('file'), (req, res) => {
-  const slot = String(req.body?.slot || '');
+app.post('/api/admin/brand/upload', requireSuperAdmin, (req, res) => {
+  upload.single('file')(req, res, (uploadErr: any) => {
+    if (uploadErr) {
+      const msg =
+        uploadErr?.code === 'LIMIT_FILE_SIZE'
+          ? 'حجم فایل نباید بیشتر از ۴ مگابایت باشد.'
+          : uploadErr?.message || 'خطا در آپلود فایل.';
+      res.status(400).json({ error: msg });
+      return;
+    }
+    const slot = String(req.body?.slot || 'logo_header');
+    if (!ALLOWED_BRAND_SLOTS.has(slot)) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
+        try { fs.unlinkSync(req.file.path); } catch {}
+      }
+      res.status(400).json({ error: 'جایگاه فایل برندینگ نامعتبر است.' });
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({ error: 'فایلی برای آپلود ارسال نشده است.' });
+      return;
+    }
+    const validation = validateUploadedImageFile(req.file.path, req.file.mimetype);
+    if (!validation.ok) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+      res.status(400).json({ error: validation.error || 'فایل ارسالی معتبر نیست.' });
+      return;
+    }
+    const previousBrand = db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() as Record<string, any> | undefined;
+    const oldUrl = previousBrand ? String(previousBrand[slot] || '') : '';
+    const url = `/uploads/${req.file.filename}`;
+    // Safe column name verified strictly against ALLOWED_BRAND_SLOTS allowlist
+    db.prepare(`UPDATE brand_settings SET ${slot} = ?, asset_version = asset_version + 1, updated_at = datetime('now') WHERE id = 1`).run(url);
+    removeBrandUploadIfUnused(oldUrl);
+    writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'brand_asset_uploaded', 'brand_settings', slot, { url }, req.ip);
+    res.json({ ok: true, url, brand: db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() });
+  });
+});
+
+app.delete('/api/admin/brand/assets/:slot', requireSuperAdmin, (req, res) => {
+  const slot = String(req.params.slot || '');
   if (!ALLOWED_BRAND_SLOTS.has(slot)) {
     res.status(400).json({ error: 'جایگاه فایل برندینگ نامعتبر است.' });
     return;
   }
-  if (!req.file) {
-    res.status(400).json({ error: 'فایلی برای آپلود ارسال نشده است.' });
-    return;
-  }
-  const url = `/uploads/${req.file.filename}`;
-  // Safe column name verified strictly against ALLOWED_BRAND_SLOTS allowlist
-  db.prepare(`UPDATE brand_settings SET ${slot} = ?, asset_version = asset_version + 1, updated_at = datetime('now') WHERE id = 1`).run(url);
-  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'brand_asset_uploaded', 'brand_settings', slot, { url }, req.ip);
-  res.json({ ok: true, url, brand: db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() });
+  const previousBrand = db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() as Record<string, any> | undefined;
+  const oldUrl = previousBrand ? String(previousBrand[slot] || '') : '';
+  db.prepare(`UPDATE brand_settings SET ${slot} = '', asset_version = asset_version + 1, updated_at = datetime('now') WHERE id = 1`).run();
+  removeBrandUploadIfUnused(oldUrl);
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'brand_asset_deleted', 'brand_settings', slot, { oldUrl }, req.ip);
+  res.json({ ok: true, brand: db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() });
+});
+
+app.delete('/api/admin/brand/logo', requireSuperAdmin, (req, res) => {
+  const previousBrand = db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() as Record<string, any> | undefined;
+  const oldUrl = previousBrand ? String(previousBrand.logo_header || '') : '';
+  db.prepare(`UPDATE brand_settings SET logo_header = '', asset_version = asset_version + 1, updated_at = datetime('now') WHERE id = 1`).run();
+  removeBrandUploadIfUnused(oldUrl);
+  writeAuditLog(req.authUser!.id, req.authUser!.full_name, 'brand_logo_deleted', 'brand_settings', 'logo_header', { oldUrl }, req.ip);
+  res.json({ ok: true, brand: db.prepare('SELECT * FROM brand_settings WHERE id = 1').get() });
 });
 
 // Event & Session Management
@@ -3541,11 +3690,13 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
       const hm = db.prepare('SELECT * FROM hall_maps WHERE id = ?').get(resolvedHallMapId) as Record<string, any> | undefined;
       if (hm) {
         snapshotSeats = extractRealSeatsFromHallMap(hm);
+        const hmStageGeo = normalizeStageGeometry(hm, Number(hm.canvas_width || 960));
         snapshotJson = JSON.stringify({
           hall_map_id: hm.id,
           hall_map_name: hm.name,
           hall_map_version: hm.version,
           stage_label: hm.stage_label,
+          ...hmStageGeo,
           canvas_width: hm.canvas_width,
           canvas_height: hm.canvas_height,
           sections: JSON.parse(hm.sections_json || '[]'),
@@ -3564,6 +3715,8 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
     : Math.max(1, Number(capacity || 100));
 
   const ctrl = normalizeSessionControls(b);
+  const discPct = Math.min(100, Math.max(0, Number(b.discount_percent ?? 0) || 0));
+  const discEnabled = b.discount_enabled && discPct > 0 ? 1 : 0;
 
   const tx = db.transaction(() => {
     const info = db
@@ -3572,8 +3725,9 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
           event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman,
           sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent,
           sale_starts_at, sale_ends_at, badge_text, badge_color, badge_active, allow_late_rep_sale,
+          discount_enabled, discount_percent,
           access_status, rep_access_enabled, online_sale_status, timer_enabled, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         eventId,
@@ -3594,6 +3748,8 @@ app.post('/api/admin/events/:id/sessions', requireSuperAdmin, (req, res) => {
         String(b.badge_color || 'violet'),
         0,
         b.allow_late_rep_sale ? 1 : 0,
+        discEnabled,
+        discEnabled ? discPct : 0,
         ctrl.access_status,
         ctrl.rep_access_enabled,
         ctrl.online_sale_status,
@@ -5219,6 +5375,10 @@ app.get('/uploads/:filename', (req, res) => {
   if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
     res.status(404).end();
     return;
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (safeName.toLowerCase().endsWith('.svg')) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
   }
   res.sendFile(resolved);
 });

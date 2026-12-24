@@ -1,4 +1,4 @@
-import { Check, Palette, Upload } from 'lucide-react';
+import { Check, Image as ImageIcon, Palette, Trash2, Upload } from 'lucide-react';
 import React, { useState } from 'react';
 import { apiRequest, brandAssetUrl } from '../../lib/api';
 import type { BrandSettings } from '../../types/tikama';
@@ -56,6 +56,15 @@ export const AdminBrandManager: React.FC<AdminBrandManagerProps> = ({ brand, onB
 
   async function handleUpload(slot: string, file: File | undefined) {
     if (!file) return;
+    if (file.size > 4 * 1024 * 1024) {
+      setFeedback({ type: 'err', text: 'حجم فایل نباید بیشتر از ۴ مگابایت باشد.' });
+      return;
+    }
+    const allowedExts = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml', 'image/x-icon', 'image/vnd.microsoft.icon'];
+    if (file.type && !allowedExts.includes(file.type)) {
+      setFeedback({ type: 'err', text: 'فرمت فایل مجاز نیست. فرمت‌های مجاز: PNG، SVG، WebP، JPG' });
+      return;
+    }
     setUploadingSlot(slot);
     setFeedback(null);
     try {
@@ -68,7 +77,10 @@ export const AdminBrandManager: React.FC<AdminBrandManagerProps> = ({ brand, onB
       });
       setForm(res.brand);
       onBrandUpdated(res.brand);
-      setFeedback({ type: 'ok', text: 'فایل برند با موفقیت آپلود و در تمام بخش‌های سایت به‌روزرسانی شد.' });
+      setFeedback({
+        type: 'ok',
+        text: `فایل با موفقیت آپلود و نسخه Cache Busting به v${res.brand.asset_version} ارتقا یافت.`,
+      });
     } catch (err: any) {
       setFeedback({ type: 'err', text: err.message });
     } finally {
@@ -76,7 +88,26 @@ export const AdminBrandManager: React.FC<AdminBrandManagerProps> = ({ brand, onB
     }
   }
 
-  const activeHeaderLogo = form.logo_header || form.logo_main;
+  async function handleDeleteSlot(slot: string) {
+    setUploadingSlot(slot);
+    setFeedback(null);
+    try {
+      const endpoint = slot === 'logo_header' ? '/api/admin/brand/logo' : `/api/admin/brand/assets/${slot}`;
+      const res = await apiRequest<{ brand: BrandSettings }>(endpoint, { method: 'DELETE' });
+      setForm(res.brand);
+      onBrandUpdated(res.brand);
+      setFeedback({
+        type: 'ok',
+        text: 'لوگوی اختصاصی حذف شد و نمایش برند به حالت متنی بازگشت.',
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err.message });
+    } finally {
+      setUploadingSlot('');
+    }
+  }
+
+  const activeHeaderLogo = form.logo_header || form.logo_dark || form.logo_light || form.logo_main;
   const activeTicketLogo = form.logo_ticket || form.logo_main;
 
   return (
@@ -102,6 +133,93 @@ export const AdminBrandManager: React.FC<AdminBrandManagerProps> = ({ brand, onB
           {feedback.text}
         </div>
       )}
+
+      {/* Dedicated Site Logo Section (لوگوی سایت) */}
+      <div className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+              <ImageIcon className="w-5 h-5 text-[var(--tikama-primary)]" />
+              لوگوی سایت
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              این لوگو در هدر بالای تمام صفحات عمومی سایت، در سمت راست عبارت «تیکاما | TIKAMA» با حفظ نسبت تصویر نمایش داده می‌شود. فرمت‌های مجاز: PNG، SVG، WebP، JPG (حداکثر ۴ مگابایت)
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[var(--tikama-primary)] text-white text-xs font-bold hover:opacity-95 transition cursor-pointer">
+              <Upload className="w-4 h-4" />
+              <span>{uploadingSlot === 'logo_header' ? 'در حال آپلود...' : form.logo_header ? 'جایگزینی لوگو' : 'آپلود لوگوی تیکاما'}</span>
+              <input
+                type="file"
+                accept="image/png,image/svg+xml,image/webp,image/jpeg"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  handleUpload('logo_header', file);
+                }}
+              />
+            </label>
+            {form.logo_header && (
+              <button
+                type="button"
+                disabled={uploadingSlot === 'logo_header'}
+                onClick={() => handleDeleteSlot('logo_header')}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>حذف لوگوی اختصاصی</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Light & Dark Header Previews */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">پیش‌نمایش در هدر روشن (Light)</div>
+            <div className="h-16 px-5 rounded-xl bg-[#F9FAFC] border border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-[#0E1320]">
+                {form.logo_header && (
+                  <img
+                    src={brandAssetUrl(form.logo_header, form.asset_version)}
+                    alt="لوگوی سایت"
+                    className="h-8 sm:h-9 w-auto max-w-[140px] object-contain"
+                  />
+                )}
+                <span className="inline-flex items-center whitespace-nowrap">
+                  <span>تیکاما</span>
+                  <span className="mx-1.5 text-slate-300">|</span>
+                  <span className="font-latin tracking-wide">TIKAMA</span>
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-400">نمایش هدر</span>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">پیش‌نمایش در هدر تاریک (Dark)</div>
+            <div className="h-16 px-5 rounded-xl bg-[#090B10] border border-white/10 flex items-center justify-between">
+              <div className="flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-[#F4F6FA]">
+                {form.logo_header && (
+                  <img
+                    src={brandAssetUrl(form.logo_header, form.asset_version)}
+                    alt="لوگوی سایت"
+                    className="h-8 sm:h-9 w-auto max-w-[140px] object-contain"
+                  />
+                )}
+                <span className="inline-flex items-center whitespace-nowrap">
+                  <span>تیکاما</span>
+                  <span className="mx-1.5 text-white/25">|</span>
+                  <span className="font-latin tracking-wide">TIKAMA</span>
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-500">نمایش هدر</span>
+            </div>
+          </div>
+        </div>
+      </div>
 
       {/* Live Multi-Context Preview */}
       <div className="p-5 rounded-2xl bg-slate-50 dark:bg-[#090B10] border border-slate-200 dark:border-white/10 space-y-4">
@@ -238,7 +356,7 @@ export const AdminBrandManager: React.FC<AdminBrandManagerProps> = ({ brand, onB
 
       {/* Logo Upload Grid (All 9 Required Slots) */}
       <div className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
-        <h3 className="text-sm font-bold text-slate-900 dark:text-white">مدیریت ۹ جایگاه لوگو (PNG، WebP، JPG، ICO)</h3>
+        <h3 className="text-sm font-bold text-slate-900 dark:text-white">مدیریت ۹ جایگاه لوگو (PNG، SVG، WebP، JPG، ICO)</h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {LOGO_SLOTS.map((slot) => {
             const current = String(form[slot.key] || '');
@@ -252,16 +370,33 @@ export const AdminBrandManager: React.FC<AdminBrandManagerProps> = ({ brand, onB
                     <div className="text-[11px] text-slate-400">تایپوگرافی پیش‌فرض</div>
                   )}
                 </div>
-                <label className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer inline-flex items-center gap-1.5 shrink-0">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>{uploadingSlot === slot.key ? '...' : 'آپلود'}</span>
-                  <input
-                    type="file"
-                    accept="image/png,image/webp,image/jpeg,image/x-icon"
-                    className="hidden"
-                    onChange={(e) => handleUpload(String(slot.key), e.target.files?.[0])}
-                  />
-                </label>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <label className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-white/15 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer inline-flex items-center gap-1.5">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{uploadingSlot === slot.key ? '...' : 'آپلود'}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/svg+xml,image/webp,image/jpeg,image/x-icon"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        handleUpload(String(slot.key), file);
+                      }}
+                    />
+                  </label>
+                  {current && (
+                    <button
+                      type="button"
+                      disabled={uploadingSlot === slot.key}
+                      onClick={() => handleDeleteSlot(String(slot.key))}
+                      title="حذف فایل"
+                      className="p-2 rounded-lg text-rose-500 border border-rose-500/25 hover:bg-rose-500/10 cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

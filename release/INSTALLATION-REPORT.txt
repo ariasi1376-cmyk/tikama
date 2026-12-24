@@ -1,0 +1,39 @@
+====================================================================
+گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
+====================================================================
+
+نسخه برنامه: 4.4.0
+نسخه اسکیمای دیتابیس: 2026.12.24-v44
+زمان ساخت بسته: 2026-12-24T16:38:09.056Z
+آمار دقیق اسکیمای MariaDB / MySQL:
+  - تعداد جداول: 61 جدول (InnoDB / utf8mb4_unicode_ci)
+  - تعداد کل ستون‌ها در Migrationها: 879 ستون
+  - تعداد Indexهای صریح همگام‌سازی‌شده: 26 ایندکس
+  - فایل‌های PHP API بسته‌بندی‌شده: 9 فایل
+  - آداپتورهای Tikama Connect: 12 فایل
+  - فونت‌های فارسی PDF (Vazirmatn): 2 فایل
+  - فرانت‌اند Buildشده (dist -> public/): موجود و هماهنگ با آخرین سورس
+
+تغییرات کلیدی نسخه 4.4.0 در این Installer:
+- هماهنگ‌سازی کامل با تمام ۱۳ اصلاح اخیر تیکاما (تخفیف اختصاصی سانس، انحصار متقابل تخفیف سانس و کد تخفیف، هندسه پویا و قابل جابه‌جایی سن/استیج روی نقشه سالن، ابطال توکن با token_version، دسته‌بندی بلیت‌ها بر اساس سفارش در پنل مشتری و نماینده، حذف مالی از نمایش بلیت نماینده، اصلاح QR و PDF بدون برعکس‌سازی اعداد و حذف تب تخفیف از پروفایل مشتری).
+- به‌روزرسانی Sentinel Columnها از ۶ ستون به ۲۰ ستون (شامل تمام ۱۲ ستون جدید v44) در installer و bootstrap.php تا ارتقاهای قبلی هم بدون خطای SQLSTATE[42S22] همگام شوند.
+- محافظت چندلایه در برابر نصب مجدد ناخواسته و حذف اطلاعات: بررسی storage/installed.lock و وجود .env، پشتیبان‌گیری خودکار از .env قبلی در storage/env.backup.*، نیاز به تأیید صریح برای دیتابیس غیرخالی و نیز تأیید صریح قبل از بازنویسی حساب super_admin موجود.
+- اصلاح فرم ساخت حساب مدیر اصلی: حذف پورت از HTTP_HOST هنگام ساخت ایمیل پیش‌فرض، اعتبارسنجی نام کاربری و طول رمز عبور UTF-8، پر کردن first_name/last_name طبق قرارداد واحد نام، و افزایش token_version هنگام بازنشانی رمز.
+- امن‌سازی پوشه uploads/ با فایل uploads/.htaccess جهت مسدودسازی اجرای اسکریپت‌های PHP.
+
+ساختار فایل‌های داخل پکیج:
+- install/index.php و install/.htaccess
+- index.php
+- public/install/index.php و public/install/.htaccess
+- public/.htaccess
+- storage/.htaccess و uploads/.htaccess
+- public/index.html و public/assets/* (شامل قالب رسمی بلیت T)
+- api/*.php (9 فایل REST API خالص PHP 8.2)
+- src/Connect/* (12 فایل آداپتور پرداخت و پیامک)
+- database/migrations/001_tikama_schema.sql
+- database/migrations/002_tikama_parity_and_errors.sql
+- database/migrations/003_tikama_full_schema_sync.sql
+- server/fonts/* (2 فایل فونت PDF)
+- .htaccess و cron/sync_archive_states.php
+- README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt و TEST-REPORT.txt
+- docs/*
