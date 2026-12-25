@@ -307,7 +307,7 @@ function tikama_handle_engagement_routes(PDO $pdo, array $env, string $method, s
         ]);
     }
 
-    // 2. Smart Recommendations (Public)
+    // 2. Smart Recommendations (Homepage strictly for logged-in users, based on real purchase history)
     if ($method === 'GET' && $path === '/api/recommendations') {
         if (tikama_eng_cfg($pdo, 'recs_enabled', '1') !== '1') {
             tikama_json_response(200, ['enabled' => false, 'personalized' => false, 'items' => []]);
@@ -315,29 +315,136 @@ function tikama_handle_engagement_routes(PDO $pdo, array $env, string $method, s
         $limit = max(1, min(12, (int)($_GET['limit'] ?? 4)));
         $excludeId = (int)($_GET['eventId'] ?? ($_GET['excludeEventId'] ?? 0));
         $context = (($_GET['context'] ?? 'home') === 'similar') ? 'similar' : 'home';
-        $sql = "SELECT e.id, e.title, e.slug, e.category_id, e.cover_image, e.poster_image, e.venue_name, e.city,
-                       e.sale_status, e.is_featured, e.is_bestseller, e.is_recommended, e.base_price_toman,
+
+        // Homepage «پیشنهاد تیکاما برای شما» is strictly hidden for guests
+        if ($context === 'home' && !$authUser) {
+            tikama_json_response(200, ['enabled' => true, 'personalized' => false, 'requiresAuth' => true, 'items' => []]);
+        }
+
+        $tokenize = static function (string $raw): array {
+            $t = trim($raw);
+            if ($t === '') return [];
+            $t = str_replace(["\u{064A}", "\u{0643}", "\u{200C}"], ["\u{06CC}", "\u{06A9}", ' '], mb_strtolower($t, 'UTF-8'));
+            $parts = preg_split('/[,،;\n|\/]+|\s+و\s+/u', $t) ?: [];
+            $out = [];
+            foreach ($parts as $p) {
+                $c = trim(preg_replace('/\s+/u', ' ', $p) ?? '');
+                if (mb_strlen($c, 'UTF-8') >= 2) {
+                    $out[$c] = true;
+                }
+            }
+            return array_keys($out);
+        };
+
+        $sql = "SELECT e.id, e.title, e.slug, e.category_id, e.director, e.artists,
+                       e.cover_image, e.poster_image, e.venue_name, e.city,
+                       e.sale_status, e.is_featured, e.is_bestseller, e.is_recommended, e.is_special_offer, e.base_price_toman,
                        c.name AS category_name, c.slug AS category_slug
                 FROM events e JOIN categories c ON c.id = e.category_id
-                WHERE e.sale_status = 'on_sale' AND COALESCE(e.is_archived, 0) = 0" . ($excludeId > 0 ? ' AND e.id != ?' : '') . ' ORDER BY e.is_recommended DESC, e.is_featured DESC, e.id DESC LIMIT 30';
+                WHERE e.sale_status = 'on_sale' AND COALESCE(e.is_archived, 0) = 0" . ($excludeId > 0 ? ' AND e.id != ?' : '') . ' ORDER BY e.is_recommended DESC, e.is_featured DESC, e.id DESC LIMIT 60';
         $st = $pdo->prepare($sql);
         $st->execute($excludeId > 0 ? [$excludeId] : []);
         $candidates = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        $catW = [];
+        $dirW = [];
+        $artW = [];
+        $purchasedIds = [];
+        $personalized = false;
+
+        $addPeople = static function (string $dRaw, string $aRaw, int $dw, int $aw) use (&$dirW, &$artW, $tokenize): void {
+            foreach ($tokenize($dRaw) as $d) $dirW[$d] = ($dirW[$d] ?? 0) + $dw;
+            foreach ($tokenize($aRaw) as $a) $artW[$a] = ($artW[$a] ?? 0) + $aw;
+        };
+
+        if ($context === 'similar' && $excludeId > 0) {
+            $bSt = $pdo->prepare('SELECT category_id, director, artists FROM events WHERE id = ? LIMIT 1');
+            $bSt->execute([$excludeId]);
+            $bEv = $bSt->fetch(PDO::FETCH_ASSOC);
+            if ($bEv) {
+                $cid = (int)$bEv['category_id'];
+                $catW[$cid] = ($catW[$cid] ?? 0) + 12;
+                $addPeople((string)($bEv['director'] ?? ''), (string)($bEv['artists'] ?? ''), 16, 12);
+            }
+        }
+
+        if ($authUser) {
+            $uid = (int)$authUser['id'];
+            $oSt = $pdo->prepare(
+                "SELECT DISTINCT o.event_id, e.category_id, e.director, e.artists
+                 FROM orders o JOIN events e ON e.id = o.event_id
+                 WHERE o.user_id = ? AND o.status IN ('paid','completed') AND COALESCE(o.is_guest, 0) = 0"
+            );
+            $oSt->execute([$uid]);
+            $oRows = $oSt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            if (!empty($oRows)) $personalized = true;
+            foreach ($oRows as $or) {
+                $purchasedIds[(int)$or['event_id']] = true;
+                $cid = (int)$or['category_id'];
+                $catW[$cid] = ($catW[$cid] ?? 0) + 10;
+                $addPeople((string)($or['director'] ?? ''), (string)($or['artists'] ?? ''), 16, 12);
+            }
+            $fSt = $pdo->prepare('SELECT uf.event_id, e.category_id, e.director, e.artists FROM user_favorites uf JOIN events e ON e.id = uf.event_id WHERE uf.user_id = ?');
+            $fSt->execute([$uid]);
+            foreach ($fSt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $fr) {
+                if (!$personalized) $personalized = true;
+                $cid = (int)$fr['category_id'];
+                $catW[$cid] = ($catW[$cid] ?? 0) + 4;
+                $addPeople((string)($fr['director'] ?? ''), (string)($fr['artists'] ?? ''), 4, 3);
+            }
+        }
+
         $nowMs = (int)round(microtime(true) * 1000);
         $sessSt = $pdo->prepare("SELECT session_date, start_time, capacity, sold_count, guest_count, price_toman FROM event_sessions WHERE event_id = ? AND access_status = 'public' AND status IN ('on_sale','scheduled')");
-        $items = [];
+        $scored = [];
         foreach ($candidates as $ev) {
-            $sessSt->execute([(int)$ev['id']]);
+            $eid = (int)$ev['id'];
+            $sessSt->execute([$eid]);
             $valid = [];
+            $minPrice = 0;
             foreach ($sessSt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $s) {
                 if (function_exists('tikama_is_session_started') && tikama_is_session_started($s, $nowMs)) continue;
                 $cap = (int)($s['capacity'] ?? 0);
                 if ($cap > 0 && ((int)$s['sold_count'] + (int)($s['guest_count'] ?? 0)) >= $cap) continue;
                 $valid[] = $s;
+                $p = (int)($s['price_toman'] ?: ($ev['base_price_toman'] ?? 0));
+                if ($p > 0 && ($minPrice === 0 || $p < $minPrice)) $minPrice = $p;
             }
             if (empty($valid)) continue;
-            $items[] = [
-                'id' => (int)$ev['id'],
+
+            $cw = (int)($catW[(int)$ev['category_id']] ?? 0);
+            $dw = 0;
+            foreach ($tokenize((string)($ev['director'] ?? '')) as $d) $dw += (int)($dirW[$d] ?? 0);
+            $aw = 0;
+            foreach ($tokenize((string)($ev['artists'] ?? '')) as $a) $aw += (int)($artW[$a] ?? 0);
+            $aw = min(36, $aw);
+
+            $score = $cw + $dw + $aw;
+            if (!empty($ev['is_recommended'])) $score += 3;
+            if (!empty($ev['is_featured'])) $score += 2;
+            if (!empty($ev['is_bestseller'])) $score += 2;
+            if (!empty($ev['is_special_offer'])) $score += 1;
+
+            $bought = isset($purchasedIds[$eid]);
+            if ($context === 'home' && $bought) $score -= 25;
+
+            $reason = 'پیشنهاد فعال تیکاما';
+            if ($context === 'similar') {
+                if ($dw >= 16) $reason = 'از همان کارگردان';
+                elseif ($aw >= 12) $reason = 'با حضور هنرمندان مشابه';
+                else $reason = 'مشابه این رویداد';
+            } elseif ($bought) {
+                $reason = 'قبلاً خریداری کرده‌اید';
+            } elseif ($dw >= 16) {
+                $reason = 'بر اساس کارگردان خریدهای قبلی شما';
+            } elseif ($aw >= 12) {
+                $reason = 'با حضور بازیگران/هنرمندان خریدهای قبلی شما';
+            } elseif ($cw >= 10) {
+                $reason = 'مطابق ژانر خریدهای قبلی شما';
+            }
+
+            $scored[] = [
+                'id' => $eid,
                 'title' => (string)$ev['title'],
                 'slug' => (string)$ev['slug'],
                 'cover_image' => (string)($ev['cover_image'] ?? ''),
@@ -346,13 +453,20 @@ function tikama_handle_engagement_routes(PDO $pdo, array $env, string $method, s
                 'city' => (string)($ev['city'] ?? ''),
                 'category_name' => (string)($ev['category_name'] ?? ''),
                 'category_slug' => (string)($ev['category_slug'] ?? ''),
-                'min_price_toman' => (int)($ev['base_price_toman'] ?? 0),
+                'min_price_toman' => $minPrice > 0 ? $minPrice : (int)($ev['base_price_toman'] ?? 0),
                 'upcoming_sessions_count' => count($valid),
-                'reason_label' => $context === 'similar' ? 'مشابه این رویداد' : 'پیشنهاد ویژه تیکاما',
+                'reason_label' => $reason,
+                '_bought' => ($context === 'home' && $bought) ? 1 : 0,
+                '_score' => $score,
             ];
-            if (count($items) >= $limit) break;
         }
-        tikama_json_response(200, ['enabled' => true, 'personalized' => (bool)$authUser, 'items' => $items]);
+        usort($scored, static fn($a, $b) => ($a['_bought'] <=> $b['_bought']) ?: (($b['_score'] <=> $a['_score']) ?: ($b['id'] <=> $a['id'])));
+        $items = [];
+        foreach (array_slice($scored, 0, $limit) as $row) {
+            unset($row['_score'], $row['_bought']);
+            $items[] = $row;
+        }
+        tikama_json_response(200, ['enabled' => true, 'personalized' => $personalized, 'requiresAuth' => false, 'items' => $items]);
     }
 
     if ($method === 'POST' && preg_match('#^/api/events/(\d+)/view$#', $path, $m)) {

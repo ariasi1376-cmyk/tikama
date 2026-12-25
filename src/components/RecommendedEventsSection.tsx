@@ -24,6 +24,7 @@ interface RecommendedEventsSectionProps {
   limit?: number;
   onOpenEventSlug: (slug: string) => void;
   refreshKey?: number;
+  isLoggedIn?: boolean;
 }
 
 export const RecommendedEventsSection: React.FC<RecommendedEventsSectionProps> = ({
@@ -32,6 +33,7 @@ export const RecommendedEventsSection: React.FC<RecommendedEventsSectionProps> =
   limit = 4,
   onOpenEventSlug,
   refreshKey = 0,
+  isLoggedIn = false,
 }) => {
   const [items, setItems] = useState<RecommendedEventItem[]>([]);
   const [personalized, setPersonalized] = useState(false);
@@ -39,6 +41,12 @@ export const RecommendedEventsSection: React.FC<RecommendedEventsSectionProps> =
   const trackedRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
+    if (context === 'home' && !isLoggedIn) {
+      setItems([]);
+      setPersonalized(false);
+      setLoaded(true);
+      return;
+    }
     let active = true;
     const visitorKey = getOrCreateVisitorKey();
     const params = new URLSearchParams({
@@ -81,8 +89,9 @@ export const RecommendedEventsSection: React.FC<RecommendedEventsSectionProps> =
     return () => {
       active = false;
     };
-  }, [context, excludeEventId, limit, refreshKey]);
+  }, [context, excludeEventId, limit, refreshKey, isLoggedIn]);
 
+  if (context === 'home' && !isLoggedIn) return null;
   if (!loaded || items.length === 0) return null;
 
   const handleOpen = (item: RecommendedEventItem) => {
@@ -112,8 +121,8 @@ export const RecommendedEventsSection: React.FC<RecommendedEventsSectionProps> =
           <p className="text-xs text-[#5A6478] dark:text-[#8F99AD]">
             {context === 'home'
               ? personalized
-                ? 'برگزیده بر اساس خریدها، علاقه‌مندی‌ها و بازدیدهای اخیر شما'
-                : 'رویدادهای فعال و پرمخاطب با سانس‌های پیش‌رو'
+                ? 'بر اساس ژانر، کارگردان و بازیگران رویدادهایی که خریداری کرده‌اید'
+                : 'رویدادهای فعال و قابل خرید با سانس‌های پیش‌رو'
               : 'سایر رویدادهای فعال متناسب با این برنامه'}
           </p>
         </div>

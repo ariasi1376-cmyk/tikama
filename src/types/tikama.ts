@@ -457,6 +457,10 @@ export interface HeroBanner {
   link_url: string;
   cta_label: string;
   display_duration_ms: number;
+  focal_x?: number;
+  focal_y?: number;
+  mobile_focal_x?: number;
+  mobile_focal_y?: number;
   starts_at: string | null;
   ends_at: string | null;
   sort_order: number;

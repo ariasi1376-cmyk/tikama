@@ -689,6 +689,26 @@ export function trackRecommendationAction(
   ).run(userId, cleanVisitor, eventId, context === 'similar' ? 'similar' : 'home', action === 'click' ? 'click' : 'impression');
 }
 
+function normalizePersonToken(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\u064a/g, '\u06cc') // ي -> ی
+    .replace(/\u0643/g, '\u06a9') // ك -> ک
+    .replace(/\u200c/g, ' ')
+    .replace(/\s+/g, ' ');
+}
+
+function extractPeopleTokens(raw: string): string[] {
+  const txt = String(raw || '').trim();
+  if (!txt) return [];
+  const parts = txt
+    .split(/[,،;\n|/]+|\s+و\s+/g)
+    .map((p) => normalizePersonToken(p))
+    .filter((p) => p.length >= 2);
+  return Array.from(new Set(parts));
+}
+
 export function getSmartRecommendations(opts: {
   userId?: number | null;
   visitorKey?: string;
@@ -702,14 +722,19 @@ export function getSmartRecommendations(opts: {
   const nowMs = Date.now();
   const limit = Math.min(12, Math.max(1, Number(opts.limit || 4)));
   const userId = opts.userId && Number.isInteger(opts.userId) && opts.userId > 0 ? opts.userId : null;
-  const visitorKey = sanitizePlainText(opts.visitorKey || '', 80);
   const excludeEventId = opts.excludeEventId && Number.isInteger(opts.excludeEventId) ? opts.excludeEventId : null;
   const context = opts.context === 'similar' ? 'similar' : 'home';
 
-  // Fetch all public active, non-archived, non-ended, non-sold-out candidate events
+  // Homepage «پیشنهاد تیکاما برای شما» is strictly visible only for authenticated users
+  if (context === 'home' && !userId) {
+    return { enabled: true, personalized: false, requiresAuth: true, items: [] as any[] };
+  }
+
+  // Fetch all public active, non-archived candidate events (including director & artists for similarity)
   const candidates = db
     .prepare(
-      `SELECT e.id, e.title, e.slug, e.category_id, e.cover_image, e.poster_image, e.venue_name, e.city,
+      `SELECT e.id, e.title, e.slug, e.category_id, e.director, e.artists,
+              e.cover_image, e.poster_image, e.venue_name, e.city,
               e.sale_status, e.is_featured, e.is_bestseller, e.is_recommended, e.is_special_offer, e.base_price_toman,
               c.name as category_name, c.slug as category_slug,
               (SELECT COUNT(*) FROM event_views ev WHERE ev.event_id = e.id AND ev.created_at >= datetime('now', '-30 days')) as view_count_30d,
@@ -759,90 +784,103 @@ export function getSmartRecommendations(opts: {
     return { enabled: true, personalized: false, items: [] as any[] };
   }
 
-  // Build interest weights strictly from DB signals
+  // Build interest weights strictly from DB signals (no external AI APIs, zero PII returned)
   const categoryWeights = new Map<number, number>();
+  const directorWeights = new Map<string, number>();
+  const artistWeights = new Map<string, number>();
   const purchasedEventIds = new Set<number>();
   const favoritedEventIds = new Set<number>();
   let personalized = false;
 
+  const addPeopleWeights = (dirRaw: string, artRaw: string, dirWeight: number, artWeight: number) => {
+    for (const d of extractPeopleTokens(dirRaw)) {
+      directorWeights.set(d, (directorWeights.get(d) || 0) + dirWeight);
+    }
+    for (const a of extractPeopleTokens(artRaw)) {
+      artistWeights.set(a, (artistWeights.get(a) || 0) + artWeight);
+    }
+  };
+
   // Similar event boost if context === 'similar'
   if (context === 'similar' && excludeEventId) {
-    const baseEv = db.prepare(`SELECT category_id, city FROM events WHERE id = ?`).get(excludeEventId) as
-      | { category_id: number; city: string }
-      | undefined;
+    const baseEv = db
+      .prepare(`SELECT category_id, director, artists FROM events WHERE id = ?`)
+      .get(excludeEventId) as { category_id: number; director?: string; artists?: string } | undefined;
     if (baseEv) {
       categoryWeights.set(Number(baseEv.category_id), (categoryWeights.get(Number(baseEv.category_id)) || 0) + 12);
+      addPeopleWeights(baseEv.director || '', baseEv.artists || '', 16, 12);
     }
   }
 
   if (userId) {
-    const favRows = db
-      .prepare(`SELECT uf.event_id, e.category_id FROM user_favorites uf JOIN events e ON e.id = uf.event_id WHERE uf.user_id = ?`)
-      .all(userId) as { event_id: number; category_id: number }[];
-    if (favRows.length > 0) personalized = true;
-    for (const f of favRows) {
-      favoritedEventIds.add(Number(f.event_id));
-      categoryWeights.set(Number(f.category_id), (categoryWeights.get(Number(f.category_id)) || 0) + 6);
-    }
-
+    // 1. Primary signal: REAL paid non-guest non-cancelled non-refunded purchases
     const orderRows = db
       .prepare(
-        `SELECT DISTINCT o.event_id, e.category_id
+        `SELECT DISTINCT o.event_id, e.category_id, e.director, e.artists
          FROM orders o JOIN events e ON e.id = o.event_id
          WHERE o.user_id = ? AND o.status IN ('paid', 'completed') AND COALESCE(o.is_guest, 0) = 0`
       )
-      .all(userId) as { event_id: number; category_id: number }[];
+      .all(userId) as { event_id: number; category_id: number; director?: string; artists?: string }[];
+
     if (orderRows.length > 0) personalized = true;
     for (const o of orderRows) {
       purchasedEventIds.add(Number(o.event_id));
-      categoryWeights.set(Number(o.category_id), (categoryWeights.get(Number(o.category_id)) || 0) + 8);
+      categoryWeights.set(Number(o.category_id), (categoryWeights.get(Number(o.category_id)) || 0) + 10);
+      addPeopleWeights(o.director || '', o.artists || '', 16, 12);
     }
 
-    const viewRows = db
-      .prepare(
-        `SELECT ev.event_id, e.category_id, COUNT(*) as cnt
-         FROM event_views ev JOIN events e ON e.id = ev.event_id
-         WHERE ev.user_id = ? AND ev.created_at >= datetime('now', '-60 days')
-         GROUP BY ev.event_id`
-      )
-      .all(userId) as { event_id: number; category_id: number; cnt: number }[];
-    if (viewRows.length > 0) personalized = true;
-    for (const v of viewRows) {
-      categoryWeights.set(Number(v.category_id), (categoryWeights.get(Number(v.category_id)) || 0) + Math.min(5, Number(v.cnt || 1)) * 2);
-    }
-  } else if (visitorKey) {
-    const viewRows = db
-      .prepare(
-        `SELECT ev.event_id, e.category_id, COUNT(*) as cnt
-         FROM event_views ev JOIN events e ON e.id = ev.event_id
-         WHERE ev.visitor_key = ? AND ev.created_at >= datetime('now', '-30 days')
-         GROUP BY ev.event_id`
-      )
-      .all(visitorKey) as { event_id: number; category_id: number; cnt: number }[];
-    if (viewRows.length > 0) personalized = true;
-    for (const v of viewRows) {
-      categoryWeights.set(Number(v.category_id), (categoryWeights.get(Number(v.category_id)) || 0) + Math.min(4, Number(v.cnt || 1)) * 2);
+    // 2. Secondary signal: user's own favorites
+    const favRows = db
+      .prepare(`SELECT uf.event_id, e.category_id, e.director, e.artists FROM user_favorites uf JOIN events e ON e.id = uf.event_id WHERE uf.user_id = ?`)
+      .all(userId) as { event_id: number; category_id: number; director?: string; artists?: string }[];
+    for (const f of favRows) {
+      favoritedEventIds.add(Number(f.event_id));
+      if (!personalized) personalized = true;
+      categoryWeights.set(Number(f.category_id), (categoryWeights.get(Number(f.category_id)) || 0) + 4);
+      addPeopleWeights(f.director || '', f.artists || '', 4, 3);
     }
   }
 
   const scored = eligibleCandidates.map((ev) => {
-    let score = 0;
     const catW = categoryWeights.get(Number(ev.category_id)) || 0;
-    score += catW;
-    if (ev.is_recommended) score += 5;
-    if (ev.is_featured) score += 4;
-    if (ev.is_bestseller) score += 3;
-    if (ev.is_special_offer) score += 2;
-    score += Math.min(6, Math.log1p(Number(ev.paid_tickets || 0)) * 1.5);
-    score += Math.min(4, Math.log1p(Number(ev.view_count_30d || 0)) * 1.0);
-    // Slight deprioritization if user already bought it (for home feed)
-    if (context === 'home' && purchasedEventIds.has(Number(ev.id))) score -= 10;
+    const dirMatchScore = extractPeopleTokens(ev.director || '').reduce(
+      (sum, d) => sum + (directorWeights.get(d) || 0),
+      0
+    );
+    const artMatchRaw = extractPeopleTokens(ev.artists || '').reduce(
+      (sum, a) => sum + (artistWeights.get(a) || 0),
+      0
+    );
+    const artMatchScore = Math.min(36, artMatchRaw);
 
-    let reasonLabel = 'پیشنهاد ویژه تیکاما';
-    if (context === 'similar') reasonLabel = 'مشابه این رویداد';
-    else if (catW >= 8) reasonLabel = 'مطابق خریدها و علاقه‌مندی شما';
-    else if (catW > 0) reasonLabel = 'بر اساس بازدیدهای اخیر شما';
-    else if (Number(ev.paid_tickets || 0) > 0) reasonLabel = 'پرمخاطب و فعال';
+    let score = catW + dirMatchScore + artMatchScore;
+    if (ev.is_recommended) score += 3;
+    if (ev.is_featured) score += 2;
+    if (ev.is_bestseller) score += 2;
+    if (ev.is_special_offer) score += 1;
+    score += Math.min(4, Math.log1p(Number(ev.paid_tickets || 0)) * 1.1);
+    score += Math.min(2, Math.log1p(Number(ev.view_count_30d || 0)) * 0.6);
+
+    // Strongly deprioritize events the user already purchased (home feed)
+    const alreadyBought = purchasedEventIds.has(Number(ev.id));
+    if (context === 'home' && alreadyBought) score -= 25;
+
+    let reasonLabel = 'پیشنهاد فعال تیکاما';
+    if (context === 'similar') {
+      if (dirMatchScore >= 16) reasonLabel = 'از همان کارگردان';
+      else if (artMatchScore >= 12) reasonLabel = 'با حضور هنرمندان مشابه';
+      else reasonLabel = 'مشابه این رویداد';
+    } else if (alreadyBought) {
+      reasonLabel = 'قبلاً خریداری کرده‌اید';
+    } else if (dirMatchScore >= 16) {
+      reasonLabel = 'بر اساس کارگردان خریدهای قبلی شما';
+    } else if (artMatchScore >= 12) {
+      reasonLabel = 'با حضور بازیگران/هنرمندان خریدهای قبلی شما';
+    } else if (catW >= 10) {
+      reasonLabel = 'مطابق ژانر خریدهای قبلی شما';
+    } else if (Number(ev.paid_tickets || 0) > 0) {
+      reasonLabel = 'پرمخاطب و فعال';
+    }
 
     return {
       id: Number(ev.id),
@@ -859,14 +897,15 @@ export function getSmartRecommendations(opts: {
       upcoming_sessions_count: Number(ev.upcoming_sessions_count || 0),
       is_favorited: favoritedEventIds.has(Number(ev.id)),
       reason_label: reasonLabel,
+      _bought: context === 'home' && alreadyBought ? 1 : 0,
       _score: score,
     };
   });
 
-  scored.sort((a, b) => b._score - a._score || b.id - a.id);
-  const items = scored.slice(0, limit).map(({ _score, ...rest }) => rest);
+  scored.sort((a, b) => a._bought - b._bought || b._score - a._score || b.id - a.id);
+  const items = scored.slice(0, limit).map(({ _score, _bought, ...rest }) => rest);
 
-  return { enabled: true, personalized, items };
+  return { enabled: true, personalized, requiresAuth: false, items };
 }
 
 export function getRecommendationStats() {

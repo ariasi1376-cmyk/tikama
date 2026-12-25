@@ -1185,8 +1185,13 @@ function tikama_handle_admin_operations_routes(
         $desktopImg = trim((string)($b['desktop_image_url'] ?? $b['desktop_image'] ?? ''));
         $mobileImg = trim((string)($b['mobile_image_url'] ?? $b['mobile_image'] ?? ''));
         $linkUrl = trim((string)($b['target_url'] ?? $b['link_url'] ?? ''));
-        $ctaText = trim((string)($b['button_text'] ?? $b['cta_label'] ?? 'مشاهده'));
+        $ctaText = trim((string)($b['button_text'] ?? $b['cta_label'] ?? ''));
         $linkedEventId = !empty($b['event_id']) ? (int)$b['event_id'] : null;
+        $clampFocal = static fn($v, int $fb = 50): int => is_numeric($v) ? max(0, min(100, (int)round((float)$v))) : $fb;
+        $focalX = $clampFocal($b['focal_x'] ?? null, 50);
+        $focalY = $clampFocal($b['focal_y'] ?? null, 50);
+        $mobileFocalX = $clampFocal($b['mobile_focal_x'] ?? null, $focalX);
+        $mobileFocalY = $clampFocal($b['mobile_focal_y'] ?? null, $focalY);
 
         if ($desktopImg === '' && $mobileImg === '') {
             tikama_json_response(400, ['error' => 'حداقل یک تصویر برای بنر (دسکتاپ یا موبایل) الزامی است.']);
@@ -1199,8 +1204,8 @@ function tikama_handle_admin_operations_routes(
         $isActive = (array_key_exists('is_active', $b) && ($b['is_active'] === false || $b['is_active'] === 0 || $b['is_active'] === '0')) ? 0 : 1;
 
         $pdo->prepare(
-            'INSERT INTO hero_banners (event_id, title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url, display_duration_ms, starts_at, ends_at, sort_order, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            'INSERT INTO hero_banners (event_id, title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url, display_duration_ms, focal_x, focal_y, mobile_focal_x, mobile_focal_y, starts_at, ends_at, sort_order, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         )->execute([
             $linkedEventId,
             trim((string)($b['title'] ?? '')),
@@ -1210,6 +1215,10 @@ function tikama_handle_admin_operations_routes(
             $desktopImg !== '' ? $desktopImg : $mobileImg,
             $mobileImg !== '' ? $mobileImg : $desktopImg,
             $dur,
+            $focalX,
+            $focalY,
+            $mobileFocalX,
+            $mobileFocalY,
             $startsAt,
             $endsAt,
             $sortOrder,
@@ -1246,6 +1255,11 @@ function tikama_handle_admin_operations_routes(
         $mobileImg = array_key_exists('mobile_image_url', $b) ? $b['mobile_image_url'] : ($b['mobile_image'] ?? null);
         $linkUrl = array_key_exists('target_url', $b) ? $b['target_url'] : ($b['link_url'] ?? null);
         $ctaText = array_key_exists('button_text', $b) ? $b['button_text'] : ($b['cta_label'] ?? null);
+        $clampFocal = static fn($v, int $fb = 50): int => is_numeric($v) ? max(0, min(100, (int)round((float)$v))) : $fb;
+        $focalX = array_key_exists('focal_x', $b) ? $clampFocal($b['focal_x'], 50) : null;
+        $focalY = array_key_exists('focal_y', $b) ? $clampFocal($b['focal_y'], 50) : null;
+        $mobileFocalX = array_key_exists('mobile_focal_x', $b) ? $clampFocal($b['mobile_focal_x'], 50) : null;
+        $mobileFocalY = array_key_exists('mobile_focal_y', $b) ? $clampFocal($b['mobile_focal_y'], 50) : null;
 
         $pdo->prepare(
             'UPDATE hero_banners SET
@@ -1256,6 +1270,10 @@ function tikama_handle_admin_operations_routes(
                 desktop_image_url = COALESCE(?, desktop_image_url),
                 mobile_image_url = COALESCE(?, mobile_image_url),
                 display_duration_ms = COALESCE(?, display_duration_ms),
+                focal_x = COALESCE(?, focal_x),
+                focal_y = COALESCE(?, focal_y),
+                mobile_focal_x = COALESCE(?, mobile_focal_x),
+                mobile_focal_y = COALESCE(?, mobile_focal_y),
                 starts_at = ?,
                 ends_at = ?,
                 sort_order = COALESCE(?, sort_order),
@@ -1270,6 +1288,10 @@ function tikama_handle_admin_operations_routes(
             $desktopImg !== null ? (string)$desktopImg : null,
             $mobileImg !== null ? (string)$mobileImg : null,
             isset($b['display_duration_ms']) ? max(1500, min(30000, (int)$b['display_duration_ms'])) : null,
+            $focalX,
+            $focalY,
+            $mobileFocalX,
+            $mobileFocalY,
             array_key_exists('starts_at', $b) ? (!empty($b['starts_at']) ? (string)$b['starts_at'] : null) : $ex['starts_at'],
             array_key_exists('ends_at', $b) ? (!empty($b['ends_at']) ? (string)$b['ends_at'] : null) : $ex['ends_at'],
             isset($b['sort_order']) ? (int)$b['sort_order'] : null,

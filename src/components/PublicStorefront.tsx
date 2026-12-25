@@ -31,6 +31,8 @@ interface PublicStorefrontProps {
   onSearchQuery: (q: string) => void;
   searchQuery: string;
   bestsellersRefreshKey?: number;
+  isLoggedIn?: boolean;
+  userId?: number | null;
 }
 
 export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
@@ -51,12 +53,11 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   onSearchQuery,
   searchQuery,
   bestsellersRefreshKey = 0,
+  isLoggedIn = false,
+  userId = null,
 }) => {
   const [selectedCity, setSelectedCity] = useState<string>('all');
   const [sortFilter, setSortFilter] = useState<'all' | 'bestseller' | 'featured' | 'special'>('all');
-  const [newsletterEmail, setNewsletterEmail] = useState('');
-  const [newsletterStatus, setNewsletterStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
-  const [submittingNews, setSubmittingNews] = useState(false);
 
   const [bestsellers, setBestsellers] = useState<{
     enabled: boolean;
@@ -198,24 +199,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     }
     return matched;
   }, [events, liveResults, selectedCategory, selectedCity, sortFilter, searchQuery]);
-
-  async function handleNewsletter(e: React.FormEvent) {
-    e.preventDefault();
-    setNewsletterStatus(null);
-    setSubmittingNews(true);
-    try {
-      const res = await apiRequest<{ message: string }>('/api/newsletter', {
-        method: 'POST',
-        body: JSON.stringify({ email: newsletterEmail }),
-      });
-      setNewsletterStatus({ type: 'ok', msg: res.message });
-      setNewsletterEmail('');
-    } catch (err: any) {
-      setNewsletterStatus({ type: 'err', msg: err.message });
-    } finally {
-      setSubmittingNews(false);
-    }
-  }
 
   const renderSearchBar = (customStyle?: {
     bg?: string;
@@ -601,20 +584,24 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         )}
       </section>
 
-      {/* 3.5. Smart Event Recommendations («پیشنهاد تیکاما برای شما» — DB-only, excludes sold-out/archived/started) */}
-      <RecommendedEventsSection
-        context="home"
-        limit={4}
-        refreshKey={bestsellersRefreshKey}
-        onOpenEventSlug={(slug) => {
-          if (onOpenEventSlug) {
-            onOpenEventSlug(slug);
-          } else {
-            const match = events.find((e) => e.slug === slug);
-            if (match) onOpenEvent(match);
-          }
-        }}
-      />
+      {/* 3.5. Smart Event Recommendations («پیشنهاد تیکاما برای شما» — logged-in users only, purchase-history matching) */}
+      {isLoggedIn && (
+        <RecommendedEventsSection
+          key={`home-recs-${userId || 'auth'}`}
+          context="home"
+          isLoggedIn={isLoggedIn}
+          limit={4}
+          refreshKey={bestsellersRefreshKey}
+          onOpenEventSlug={(slug) => {
+            if (onOpenEventSlug) {
+              onOpenEventSlug(slug);
+            } else {
+              const match = events.find((e) => e.slug === slug);
+              if (match) onOpenEvent(match);
+            }
+          }}
+        />
+      )}
 
       {/* 4. Online Bestsellers («بیشترین استقبال» — Modern Vertical Ranked List, Max 10 Events, Real Paid Online Tickets Only) */}
       {bestsellers?.enabled && bestsellers.items.length > 0 && (
@@ -816,48 +803,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           )}
         </div>
       </section>
-
-      {/* 6. Minimal Newsletter */}
-      {isSectionActive('organizers_newsletter') && (
-        <section className="border-t border-slate-200/80 dark:border-white/[0.08] bg-[#F9FAFC] dark:bg-[#090B10]">
-          <div className="mx-auto max-w-[1360px] px-4 sm:px-6 lg:px-10 py-12">
-            <div className="max-w-2xl mx-auto p-6 sm:p-8 rounded-2xl bg-white dark:bg-[#121620] border border-slate-200/90 dark:border-white/[0.08] space-y-4">
-              <div className="space-y-1.5 text-center">
-                <h3 className="text-lg font-extrabold text-[#0E1320] dark:text-[#F4F6FA]">
-                  خبرنامه اجراها و پیش‌فروش بلیت
-                </h3>
-                <p className="text-xs leading-6 text-[#5A6478] dark:text-[#8F99AD]">
-                  پیش از آغاز بلیت‌فروشی کنسرت‌ها، نمایش‌های ویژه و جشنواره‌های فصلی مطلع شوید.
-                </p>
-              </div>
-              <form onSubmit={handleNewsletter} className="flex flex-col sm:flex-row gap-3">
-                <input
-                  type="email"
-                  required
-                  value={newsletterEmail}
-                  onChange={(e) => setNewsletterEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  dir="ltr"
-                  className="flex-1 px-4 py-3 rounded-xl bg-[#F9FAFC] dark:bg-[#090B10] border border-slate-200 dark:border-white/[0.1] text-sm text-[#0E1320] dark:text-[#F4F6FA] focus:outline-none focus:border-[#3B6BFF]"
-                />
-                <button
-                  type="submit"
-                  disabled={submittingNews}
-                  style={{ backgroundColor: 'var(--tikama-button)' }}
-                  className="px-6 py-3 rounded-xl text-sm font-semibold text-white hover:opacity-95 transition disabled:opacity-50 cursor-pointer shrink-0"
-                >
-                  {submittingNews ? 'در حال ثبت...' : 'عضویت در خبرنامه'}
-                </button>
-              </form>
-              {newsletterStatus && (
-                <p className={`text-xs text-center ${newsletterStatus.type === 'ok' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                  {newsletterStatus.msg}
-                </p>
-              )}
-            </div>
-          </div>
-        </section>
-      )}
     </div>
   );
 };

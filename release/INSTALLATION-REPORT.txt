@@ -2,37 +2,27 @@
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.5.0
-نسخه اسکیمای دیتابیس: 2026.12.25-v45
-زمان ساخت بسته: 2026-12-25T08:28:27.434Z
+نسخه برنامه: 4.5.1
+نسخه اسکیمای دیتابیس: 2026.12.25-v45-1
+زمان ساخت بسته: 2026-12-25T09:11:42.708Z
 آمار اسکیمای MariaDB / MySQL:
   - جداول پایه + همگام‌سازی v44: 61 جدول (InnoDB / utf8mb4_unicode_ci)
   - جداول افزایشی v45 (Migration 004): ۱۳ جدول جدید (مجموع ۷۴ جدول)
-  - تعداد کل ستون‌های Migration 001..003: 879 ستون
+  - ستون‌های افزایشی v45.1 (Migration 005): focal_x, focal_y, mobile_focal_x, mobile_focal_y روی hero_banners
   - فایل‌های PHP API بسته‌بندی‌شده: 10 فایل (شامل api/routes_engagement.php)
   - آداپتورهای Tikama Connect: 12 فایل
   - فونت‌های فارسی PDF (Vazirmatn): 2 فایل
-  - فرانت‌اند Buildشده (dist -> public/): موجود و هماهنگ با آخرین سورس (شامل manifest و sw.js و آیکون‌های PWA)
+  - فرانت‌اند Buildشده (dist -> public/): موجود و هماهنگ با آخرین سورس (شامل تغییرات صفحه اصلی و PWA)
 
-نیازهای پیکربندی خارجی برای Web Push واقعی مرورگر:
-- برای تحویل اعلان واقعی مرورگر، باید سه متغیر VAPID_PUBLIC_KEY، VAPID_PRIVATE_KEY و VAPID_SUBJECT (به‌صورت mailto:...) را در فایل .env سمت سرور تنظیم کنید و HTTPS فعال باشد.
-- کلید VAPID_PRIVATE_KEY هرگز در فرانت‌اند یا پاسخ‌های API نمایش داده نمی‌شود.
-- در صورت خالی بودن کلیدهای VAPID، اعلان‌ها بدون خطا در صندوق درون‌برنامه‌ای (In-App Inbox) ذخیره و نمایش داده می‌شوند.
+نصب و ارتقا:
+- نصب تازه و ارتقای نسخه قبلی هر دو بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL پشتیبانی می‌شوند.
+- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند تا از اجرای تکراری و حذف اطلاعات قبلی جلوگیری شود.
+- Migration 005 از الگوی استاندارد information_schema.COLUMNS + PREPARE/EXECUTE استفاده می‌کند تا هم روی MariaDB 10.6+ و هم روی MySQL 8.0+ بدون خطا اجرا شود.
 
-ساختار فایل‌های داخل پکیج:
+فایل‌های کلیدی داخل بسته:
 - install/index.php و install/.htaccess
-- index.php
-- public/install/index.php و public/install/.htaccess
-- public/.htaccess
+- index.php، .htaccess و cron/sync_archive_states.php
+- public/* (بیلد کامل فرانت‌اند + manifest.webmanifest، sw.js و آیکون‌های PWA)
+- api/*.php (10 فایل REST API خالص PHP 8.2)
+- database/migrations/001..005_*.sql
 - storage/.htaccess و uploads/.htaccess
-- public/index.html، public/manifest.webmanifest، public/sw.js، public/icon.svg، public/pwa-*.png، public/apple-touch-icon.png و public/assets/*
-- api/*.php (10 فایل REST API خالص PHP 8.2 شامل routes_engagement.php)
-- src/Connect/* (12 فایل آداپتور پرداخت و پیامک)
-- database/migrations/001_tikama_schema.sql
-- database/migrations/002_tikama_parity_and_errors.sql
-- database/migrations/003_tikama_full_schema_sync.sql
-- database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql
-- server/fonts/* (2 فایل فونت PDF)
-- .htaccess و cron/sync_archive_states.php
-- README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt و TEST-REPORT.txt و CHANGELOG.txt
-- docs/*

@@ -1094,8 +1094,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
-  ('app_version', '4.5.0'),
-  ('schema_version', '2026.12.25-v45'),
+  ('app_version', '4.5.1'),
+  ('schema_version', '2026.12.25-v45-1'),
   ('timezone', 'Asia/Tehran'),
   ('default_site_fee_percent', '5');
 
@@ -1311,7 +1311,7 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
   ]);
 
   const lines: string[] = [
-    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.25-v45)',
+    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.25-v45-1)',
     '-- Idempotent upgrade across all tables, columns, and indexes (MySQL 8.0+ / MariaDB 10.6+)',
     'SET NAMES utf8mb4;',
     'SET FOREIGN_KEY_CHECKS = 0;',
@@ -1403,8 +1403,8 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
   lines.push(...idxBlocks);
   lines.push('');
   lines.push(
-    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.25-v45') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);",
-    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.5.0') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
+    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.25-v45-1') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);",
+    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.5.1') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
   );
   lines.push('SET FOREIGN_KEY_CHECKS = 1;');
 
@@ -1624,10 +1624,47 @@ INSERT IGNORE INTO system_config (config_key, config_value) VALUES
   ('loyalty_allow_tier_discount', '1'),
   ('recs_enabled', '1'),
   ('reviews_auto_approve_replies', '0'),
-  ('app_version', '4.5.0'),
-  ('schema_version', '2026.12.25-v45');
+  ('app_version', '4.5.1'),
+  ('schema_version', '2026.12.25-v45-1');
 
 SET FOREIGN_KEY_CHECKS = 1;
+`;
+
+const MYSQL_MIGRATION_005_SQL = `-- ============================================================================
+-- TIKAMA v4.5.1 — Additive Hero Banner Focal Point Columns (2026.12.25-v45-1)
+-- Compatible with BOTH MariaDB 10.6+ AND MySQL 8.0+.
+-- Strictly non-destructive and safe to re-run (idempotent).
+-- ============================================================================
+SET NAMES utf8mb4;
+
+SET @col_fx := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'focal_x');
+SET @sql_fx := IF(@col_fx = 0, 'ALTER TABLE hero_banners ADD COLUMN focal_x INT NOT NULL DEFAULT 50', 'SELECT 1');
+PREPARE stmt_fx FROM @sql_fx;
+EXECUTE stmt_fx;
+DEALLOCATE PREPARE stmt_fx;
+
+SET @col_fy := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'focal_y');
+SET @sql_fy := IF(@col_fy = 0, 'ALTER TABLE hero_banners ADD COLUMN focal_y INT NOT NULL DEFAULT 50', 'SELECT 1');
+PREPARE stmt_fy FROM @sql_fy;
+EXECUTE stmt_fy;
+DEALLOCATE PREPARE stmt_fy;
+
+SET @col_mfx := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'mobile_focal_x');
+SET @sql_mfx := IF(@col_mfx = 0, 'ALTER TABLE hero_banners ADD COLUMN mobile_focal_x INT NOT NULL DEFAULT 50', 'SELECT 1');
+PREPARE stmt_mfx FROM @sql_mfx;
+EXECUTE stmt_mfx;
+DEALLOCATE PREPARE stmt_mfx;
+
+SET @col_mfy := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'mobile_focal_y');
+SET @sql_mfy := IF(@col_mfy = 0, 'ALTER TABLE hero_banners ADD COLUMN mobile_focal_y INT NOT NULL DEFAULT 50', 'SELECT 1');
+PREPARE stmt_mfy FROM @sql_mfy;
+EXECUTE stmt_mfy;
+DEALLOCATE PREPARE stmt_mfy;
+
+INSERT INTO system_config (config_key, config_value) VALUES
+  ('app_version', '4.5.1'),
+  ('schema_version', '2026.12.25-v45-1')
+ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);
 `;
 
 const PHP_INSTALLER_INDEX = `<?php
@@ -2259,7 +2296,8 @@ function checkServerRequirements(string $rootDir): array
     $schemaPresent = is_file($rootDir . '/database/migrations/001_tikama_schema.sql')
         && is_file($rootDir . '/database/migrations/002_tikama_parity_and_errors.sql')
         && is_file($rootDir . '/database/migrations/003_tikama_full_schema_sync.sql')
-        && is_file($rootDir . '/database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql');
+        && is_file($rootDir . '/database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql')
+        && is_file($rootDir . '/database/migrations/005_tikama_banner_focal_point.sql');
     $frontendPresent = is_file($rootDir . '/public/index.html');
     $apiPresent = is_file($rootDir . '/api/index.php');
     $envExists = is_file($rootDir . '/.env');
@@ -2278,7 +2316,7 @@ function checkServerRequirements(string $rootDir): array
         ['label' => 'فضای آزاد دیسک (حداقل ۵۰ مگابایت)', 'ok' => $freeMb >= 50 || $freeBytes === false, 'value' => $freeBytes === false ? 'نامشخص' : "{$freeMb} MB", 'required' => true],
         ['label' => 'گواهی امنیتی SSL (HTTPS)', 'ok' => $isHttps, 'value' => $isHttps ? 'HTTPS فعال' : 'HTTP (توصیه به فعال‌سازی SSL)', 'required' => false],
         ['label' => 'وضعیت فایل پیکربندی قبلی (.env)', 'ok' => !$envExists, 'value' => $envExists ? 'فایل .env موجود است (نصب مجدد نیازمند تأیید است)' : 'نصب تازه', 'required' => false],
-        ['label' => 'فایل‌های هسته بسته (Schema 001..004 / Public / API)', 'ok' => $schemaPresent && $frontendPresent && $apiPresent, 'value' => ($schemaPresent && $frontendPresent && $apiPresent) ? 'کامل (' . h(basename($rootDir)) . ')' : 'ناقص', 'required' => true],
+        ['label' => 'فایل‌های هسته بسته (Schema 001..005 / Public / API)', 'ok' => $schemaPresent && $frontendPresent && $apiPresent, 'value' => ($schemaPresent && $frontendPresent && $apiPresent) ? 'کامل (' . h(basename($rootDir)) . ')' : 'ناقص', 'required' => true],
     ];
 
     $allRequiredOk = true;
@@ -2503,6 +2541,13 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'orders.session_discount_percent',
                 'orders.session_discount_toman',
                 'orders.promo_discount_toman',
+                'hero_banners.focal_x',
+                'hero_banners.focal_y',
+                'hero_banners.mobile_focal_x',
+                'hero_banners.mobile_focal_y',
+                'loyalty_accounts.points_balance',
+                'review_replies.depth',
+                'event_gallery_images.image_url',
             ];
             $sentinelPlaceholders = implode(',', array_fill(0, count($sentinelColumns), '?'));
             $existingBefore = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
@@ -2876,8 +2921,8 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             @mkdir($storageDir, 0755, true);
             $lockData = json_encode([
                 'installed_at' => date('c'),
-                'version' => '4.5.0',
-                'schema_version' => '2026.12.25-v45',
+                'version' => '4.5.1',
+                'schema_version' => '2026.12.25-v45-1',
                 'php_version' => PHP_VERSION,
                 'tables_count' => $tablesCount,
             ], JSON_UNESCAPED_UNICODE);
@@ -3908,38 +3953,26 @@ function buildChangelogText(builtAtIso: string): string {
 ====================================================================
 
 تاریخ انتشار این نسخه: ${builtAtIso}
-نسخه فعلی: 4.5.0
-نسخه اسکیمای دیتابیس: 2026.12.25-v45
+نسخه فعلی: 4.5.1
+نسخه اسکیمای دیتابیس: 2026.12.25-v45-1
+
+--------------------------------------------------------------------
+نسخه 4.5.1 — اصلاحات صفحه اصلی، بنرهای 16:9، پیشنهاد بر اساس خرید واقعی و حذف خبرنامه
+--------------------------------------------------------------------
+- استانداردسازی اسلایدر بنر صفحه اصلی به نسبت 16:9 (پیشنهاد آپلود 1920×1080) با پشتیبانی از نقطه تمرکز تصویر (focal_x / focal_y / mobile_focal_x / mobile_focal_y) در پنل مدیریت، پیش‌نمایش تعاملی و دیتابیس.
+- حذف کامل دکمه «مشاهده جزئیات» و تبدیل تمام سطح بنر به لینک قابل کلیک/لمس؛ جداسازی کامل فلش‌ها و نقاط اسلایدر (stopPropagation) تا تغییر اسلاید باعث ورود به صفحه رویداد نشود.
+- اصلاح جایگاه عنوان و توضیح بنر در موبایل و دسکتاپ تا فلش سمت راست هرگز روی عنوان قرار نگیرد.
+- حذف دکمه «نصب اپ» از هدر بالای صفحه با حفظ کامل لوگو، عنوان تیکاما، منوی همبرگری، دکمه تغییر تم و قابلیت نصب PWA.
+- اصلاح بخش «پیشنهاد تیکاما برای شما»:
+  * مخفی‌سازی کامل برای کاربران مهمان (در Frontend و Backend).
+  * برای کاربران واردشده، رتبه‌بندی بر اساس سوابق خرید واقعی پرداخت‌شده (ژانر/دسته‌بندی، کارگردان، بازیگران/هنرمندان)، اولویت کمتر برای رویدادهای قبلاً خریداری‌شده، فقط رویدادهای فعال و قابل خرید و بدون نشت اطلاعات شخصی.
+- حذف کامل بخش خبرنامه از صفحه اصلی بدون تغییر سایر بخش‌ها، فوتر یا حذف اطلاعات احتمالی جدول newsletter_subscribers.
+- افزودن Migration افزایشی و سازگار با هر دو موتور MariaDB 10.6+ و MySQL 8.0+: database/migrations/005_tikama_banner_focal_point.sql.
 
 --------------------------------------------------------------------
 نسخه 4.5.0 — باشگاه مشتریان، پیشنهاد هوشمند، PWA، دیدگاه پیشرفته و گالری اختصاصی
 --------------------------------------------------------------------
-- باشگاه مشتریان (Loyalty Club):
-  * اختصاص امتیاز خودکار پس از تسویه قطعی سفارش پرداخت‌شده (Node.js و PHP 8.2)، جلوگیری از ثبت تکراری (UNIQUE idempotency_key) و بازگشت خودکار امتیاز در استرداد یا لغو.
-  * سطوح قابل مدیریت (برنزی، نقره‌ای، طلایی، VIP)، درصد تخفیف/مزایا، نرخ تبدیل مبلغ به امتیاز، تنظیم دستی امتیاز توسط مدیر و تاریخچه ارتقا/تراکنش‌ها.
-  * تب اختصاصی «باشگاه مشتریان» در حساب کاربری با نوار پیشرفت سطح و پنل کامل مدیریت در Super Admin.
-- پیشنهاد هوشمند رویدادها (بدون وابستگی به سرویس AI خارجی):
-  * موتور رتبه‌بندی مبتنی بر دیتابیس (بازدیدها، خریدها، علاقه‌مندی‌ها و دسته‌بندی‌ها) با حذف رویدادهای پیش‌نویس، بایگانی، تمام‌شده و سانس‌های شروع‌شده/تکمیل‌ظرفیت.
-  * نمایش در صفحه اصلی («پیشنهاد تیکاما برای شما») و صفحه رویداد («رویدادهای مشابه») + ثبت آمار نمایش/کلیک/CTR در پنل ادمین.
-- PWA و اعلان‌ها (Push Notifications):
-  * افزودن manifest.webmanifest راست‌به‌چپ، آیکون‌های PNG واقعی (192، 512، maskable 512، apple-touch-icon 180) و icon.svg، Service Worker با بای‌پس کامل مسیرهای حساس (/api/*, /install/*, /uploads/*, /payment*, /checkout*, /salers, /scanner) و صفحه آفلاین فارسی.
-  * دکمه نصب PWA (شامل راهنمای iOS Safari)، نشانگر آفلاین، میانبرهای حساب کاربری، صندوق اعلان‌ها و ترجیحات opt-in کاربر، و ارسال هدفمند اعلان از پنل ادمین.
-  * پیکربندی اختیاری کلیدهای Web Push (VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT) فقط در .env سمت سرور؛ در نبود کلیدها سیستم به‌صورت ایمن در حالت اعلان درون‌برنامه‌ای فعال می‌ماند.
-- ارتقای سیستم دیدگاه‌ها و گالری اختصاصی رویدادها:
-  * دو نشان مستقل و تأییدشده توسط Backend برای هر دیدگاه/پاسخ: سطح وفاداری + نشان «خریدار» فقط برای سفارش پرداخت‌شده غیردرجه‌مهمان و مستردنشده همان رویداد.
-  * پاسخ‌های تودرتو (حداکثر ۲ سطح)، پاسخ رسمی مدیر، گزارش تخلف با جلوگیری از ثبت تکراری و تب‌های مدیریت در Super Admin.
-  * گالری اختصاصی هر رویداد با جدول event_gallery_images، آپلود چندتایی با بررسی نوع واقعی فایل (magic-bytes)، ویرایش کپشن/Alt، مرتب‌سازی، حذف، Lightbox تمام‌صفحه با کلیدهای جهت/ESC و سوایپ موبایل (مخفی هنگام نبود تصویر).
-- افزودن Migration افزایشی database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql (۱۳ جدول جدید، بدون DROP/TRUNCATE).
-
---------------------------------------------------------------------
-نسخه 4.4.2 — حذف دقیق سانس‌های شروع‌شده و همگام‌سازی شمارش معکوس با ساعت سرور (Asia/Tehran)
---------------------------------------------------------------------
-- حذف خودکار و دقیق تمام سانس‌های شروع‌شده از APIهای عمومی، مسدودسازی خرید پس از شروع و شمارش معکوس یکنواخت با لنگر performance.now().
-
---------------------------------------------------------------------
-نسخه 4.4.1 — رفع ریشه‌ای خطای HTTP 409 و عدم ایجاد storage/installer.log
---------------------------------------------------------------------
-- حذف کامل پاسخ HTTP 409 از مراحل save_db و create_admin و بازطراحی لاگ‌گیری storage/installer.log با سانسور رمز عبور.
+- پیاده‌سازی باشگاه مشتریان، پیشنهاد هوشمند دیتابیس‌محور، PWA/اعلان‌ها، دو نشان مستقل دیدگاه‌ها + پاسخ‌های تودرتو/گزارش تخلف، گالری اختصاصی رویدادها و Migration 004.
 `;
 }
 
@@ -3948,40 +3981,30 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.5.0
-نسخه اسکیمای دیتابیس: 2026.12.25-v45
+نسخه برنامه: 4.5.1
+نسخه اسکیمای دیتابیس: 2026.12.25-v45-1
 زمان ساخت بسته: ${builtAtIso}
 آمار اسکیمای MariaDB / MySQL:
   - جداول پایه + همگام‌سازی v44: ${SCHEMA_SYNC_BUNDLE.tablesCount} جدول (InnoDB / utf8mb4_unicode_ci)
   - جداول افزایشی v45 (Migration 004): ۱۳ جدول جدید (مجموع ۷۴ جدول)
-  - تعداد کل ستون‌های Migration 001..003: ${SCHEMA_SYNC_BUNDLE.columnsCount} ستون
+  - ستون‌های افزایشی v45.1 (Migration 005): focal_x, focal_y, mobile_focal_x, mobile_focal_y روی hero_banners
   - فایل‌های PHP API بسته‌بندی‌شده: ${phpApiCount} فایل (شامل api/routes_engagement.php)
   - آداپتورهای Tikama Connect: ${connectCount} فایل
   - فونت‌های فارسی PDF (Vazirmatn): ${fontsCount} فایل
-  - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس (شامل manifest و sw.js و آیکون‌های PWA)' : 'یافت نشد (فقط نسخه جایگزین README)'}
+  - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس (شامل تغییرات صفحه اصلی و PWA)' : 'یافت نشد (فقط نسخه جایگزین README)'}
 
-نیازهای پیکربندی خارجی برای Web Push واقعی مرورگر:
-- برای تحویل اعلان واقعی مرورگر، باید سه متغیر VAPID_PUBLIC_KEY، VAPID_PRIVATE_KEY و VAPID_SUBJECT (به‌صورت mailto:...) را در فایل .env سمت سرور تنظیم کنید و HTTPS فعال باشد.
-- کلید VAPID_PRIVATE_KEY هرگز در فرانت‌اند یا پاسخ‌های API نمایش داده نمی‌شود.
-- در صورت خالی بودن کلیدهای VAPID، اعلان‌ها بدون خطا در صندوق درون‌برنامه‌ای (In-App Inbox) ذخیره و نمایش داده می‌شوند.
+نصب و ارتقا:
+- نصب تازه و ارتقای نسخه قبلی هر دو بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL پشتیبانی می‌شوند.
+- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند تا از اجرای تکراری و حذف اطلاعات قبلی جلوگیری شود.
+- Migration 005 از الگوی استاندارد information_schema.COLUMNS + PREPARE/EXECUTE استفاده می‌کند تا هم روی MariaDB 10.6+ و هم روی MySQL 8.0+ بدون خطا اجرا شود.
 
-ساختار فایل‌های داخل پکیج:
+فایل‌های کلیدی داخل بسته:
 - install/index.php و install/.htaccess
-- index.php
-- public/install/index.php و public/install/.htaccess
-- public/.htaccess
+- index.php، .htaccess و cron/sync_archive_states.php
+- public/* (بیلد کامل فرانت‌اند + manifest.webmanifest، sw.js و آیکون‌های PWA)
+- api/*.php (${phpApiCount} فایل REST API خالص PHP 8.2)
+- database/migrations/001..005_*.sql
 - storage/.htaccess و uploads/.htaccess
-- public/index.html، public/manifest.webmanifest، public/sw.js، public/icon.svg، public/pwa-*.png، public/apple-touch-icon.png و public/assets/*
-- api/*.php (${phpApiCount} فایل REST API خالص PHP 8.2 شامل routes_engagement.php)
-- src/Connect/* (${connectCount} فایل آداپتور پرداخت و پیامک)
-- database/migrations/001_tikama_schema.sql
-- database/migrations/002_tikama_parity_and_errors.sql
-- database/migrations/003_tikama_full_schema_sync.sql
-- database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql
-- server/fonts/* (${fontsCount} فایل فونت PDF)
-- .htaccess و cron/sync_archive_states.php
-- README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt و TEST-REPORT.txt و CHANGELOG.txt
-- docs/*
 `;
 }
 
@@ -3990,40 +4013,33 @@ function buildTestReportText(builtAtIso: string, distIncluded: boolean, entriesC
 گزارش واقعی تست و بررسی فنی بسته نصاب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه: 4.5.0 | اسکیما: 2026.12.25-v45
+نسخه: 4.5.1 | اسکیما: 2026.12.25-v45-1
 زمان ساخت: ${builtAtIso}
 تعداد فایل‌های داخل ZIP: ${entriesCount} فایل
 فرانت‌اند dist/ شامل شده: ${distIncluded ? 'بله' : 'خیر'}
 
 توجه صادقانه درباره محدودیت محیط ساخت:
-در این کانتینر، ابزارهای خط فرمان php، mysql و mariadb نصب نیستند و کلیدهای واقعی VAPID نیز تنظیم نشده‌اند.
-بنابراین موارد وابسته به اجرای واقعی PHP 8.2، MariaDB/cPanel یا ارسال واقعی Web Push مرورگر
+در این کانتینر، ابزارهای خط فرمان php، mysql و mariadb نصب نیستند و کلیدهای واقعی VAPID تنظیم نشده‌اند.
+بنابراین تست‌های نیازمند اجرای واقعی PHP 8.2، MariaDB/MySQL روی cPanel یا ارسال واقعی Web Push
 صریحاً در بخش «اجرانشده» فهرست شده‌اند.
 
 ۱. بررسی‌های واقعاً اجراشده (Verified in Build Environment):
-- [PASS] کامپایل TypeScript، بررسی ESLint و بیلد کامل فرانت‌اند (dist/ شامل manifest.webmanifest، sw.js و آیکون‌های PWA).
+- [PASS] کامپایل TypeScript، بررسی tsc --noEmit و بیلد کامل فرانت‌اند (dist/).
 - [PASS] تست خودکار Node.js روی کپی ایزوله SQLite (بدون دست‌زدن به دیتابیس واقعی):
-  * کسب امتیاز باشگاه مشتریان فقط پس از تسویه پرداخت، عدم ثبت در سفارش ناموفق/درانتظار/مهمان، idempotency، ارتقای سطح و بازگشت امتیاز در استرداد.
-  * دو نشان مستقل دیدگاه (سطح وفاداری + «خریدار» دقیقاً فقط برای سفارش پرداخت‌شده همان رویداد).
-  * محدودیت عمق پاسخ‌های تودرتو (حداکثر ۲ سطح) و جلوگیری از گزارش تخلف تکراری.
-  * پیشنهاد هوشمند رویدادها (حذف رویدادهای پیش‌نویس/بایگانی/تکمیل‌ظرفیت و سانس‌های شروع‌شده، بدون افشای اطلاعات شخصی).
-  * جداسازی گالری اختصاصی به ازای هر رویداد و همگام‌سازی gallery_json.
-- [PASS] بررسی نحو JavaScript داخلی ویزارد نصب و public/sw.js با node --check و نبود پاسخ HTTP 409.
-- [PASS] بررسی نبود دستورات مخرب DROP TABLE یا TRUNCATE در تمام فایل‌های Migration (001 تا 004).
-- [PASS] بررسی سلامت هر دو فایل ZIP (CRC)، هش SHA-256 و تطبیق کامل dist->public و php_api->api (شامل routes_engagement.php).
+  * پیشنهاد هوشمند: مخفی‌بودن کامل برای مهمان، اولویت‌بندی واقعی بر اساس ژانر/کارگردان/بازیگران خریدهای پرداخت‌شده، اولویت پایین‌تر برای رویداد قبلاً خریداری‌شده، حذف پیش‌نویس/بایگانی/تکمیل‌ظرفیت/شروع‌شده و عدم افشای PII.
+  * بنرها: ذخیره و بازیابی focal_x/focal_y/mobile_focal_x/mobile_focal_y با محدودسازی ایمن ۰..۱۰۰.
+- [PASS] بررسی نحو JavaScript داخلی ویزارد نصب و public/sw.js با node --check و نبود HTTP 409.
+- [PASS] بررسی نبود دستورات مخرب DROP TABLE یا TRUNCATE در تمام فایل‌های Migration (001 تا 005).
+- [PASS] ممیزی کامل هر دو فایل ZIP (CRC، عدم تکرار، هش SHA-256، تطبیق dist->public و php_api->api و نبود .env/.sqlite).
+- [PASS] بررسی زنده HTTP 200 روی سرور توسعه پورت ۳۰۰۰ (مهمان در /api/recommendations آرایه خالی دریافت می‌کند).
 
 ۲. تست‌های اجرانشده در این محیط (NOT RUN — Requires External Environment):
 - [NOT RUN] php -l (تأیید رسمی Syntax parser خود PHP 8.2).
 - [NOT RUN] اجرای واقعی ویزارد نصب روی Apache / LiteSpeed + PHP-FPM و cPanel.
-- [NOT RUN] اجرای واقعی Migration 001..004 روی MariaDB 10.6+ یا MySQL 8.0+.
+- [NOT RUN] اجرای واقعی Migration 001..005 روی MariaDB 10.6+ یا MySQL 8.0+.
 - [NOT RUN] ارسال واقعی اعلان Web Push به مرورگر نهایی (نیازمند کلیدهای VAPID_* و HTTPS واقعی).
 - [NOT RUN] تست واقعی اتصال SSL درگاه‌های پرداخت شاپرکی و وب‌سرویس‌های پیامکی.
 - [NOT RUN] تست واقعی Cron Job هر ۵ دقیقه روی cPanel.
-
-توصیه پیش از بهره‌برداری نهایی:
-روی هاست cPanel مقصد، پس از آپلود و Extract فایل TIKAMA-INSTALLER.zip در public_html،
-آدرس https://yourdomain.com/install/index.php را در مرورگر باز کنید و پس از اتمام مراحل ۱ تا ۶،
-از قفل شدن نصب (ایجاد storage/installed.lock) و بارگذاری صحیح صفحه اصلی و پنل مدیریت اطمینان حاصل کنید.
 `;
 }
 
@@ -4196,6 +4212,7 @@ export async function buildCpanelInstallerZip(): Promise<{
     { name: 'database/migrations/002_tikama_parity_and_errors.sql', data: Buffer.from(MYSQL_MIGRATION_002_SQL, 'utf8') },
     { name: 'database/migrations/003_tikama_full_schema_sync.sql', data: Buffer.from(MYSQL_MIGRATION_003_SQL, 'utf8') },
     { name: 'database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql', data: Buffer.from(MYSQL_MIGRATION_004_SQL, 'utf8') },
+    { name: 'database/migrations/005_tikama_banner_focal_point.sql', data: Buffer.from(MYSQL_MIGRATION_005_SQL, 'utf8') },
     { name: 'wordpress-bridge/tikama-bridge.php', data: Buffer.from(WP_BRIDGE_PLUGIN, 'utf8') },
     { name: '.htaccess', data: Buffer.from(CPANEL_HTACCESS, 'utf8') },
     { name: 'cron/sync_archive_states.php', data: Buffer.from(CPANEL_CRON_PHP, 'utf8') },

@@ -3961,6 +3961,12 @@ export function createExtensionsRouter(upload: multer.Multer) {
   // M. DYNAMIC HERO BANNERS SLIDER (TOP OF HOMEPAGE)
   // =========================================================================
 
+  const clampFocal = (val: unknown, fallback = 50): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(100, Math.round(n)));
+  };
+
   const serializeHeroBanner = (row: any) =>
     row
       ? {
@@ -3969,7 +3975,11 @@ export function createExtensionsRouter(upload: multer.Multer) {
           desktop_image: row.desktop_image_url || '',
           mobile_image: row.mobile_image_url || '',
           link_url: row.target_url || '',
-          cta_label: row.button_text || 'مشاهده',
+          cta_label: row.button_text || '',
+          focal_x: clampFocal(row.focal_x, 50),
+          focal_y: clampFocal(row.focal_y, 50),
+          mobile_focal_x: clampFocal(row.mobile_focal_x, clampFocal(row.focal_x, 50)),
+          mobile_focal_y: clampFocal(row.mobile_focal_y, clampFocal(row.focal_y, 50)),
         }
       : null;
 
@@ -4017,8 +4027,12 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const desktopImg = String(b.desktop_image_url ?? b.desktop_image ?? '').trim();
     const mobileImg = String(b.mobile_image_url ?? b.mobile_image ?? '').trim();
     const linkUrl = String(b.target_url ?? b.link_url ?? '').trim();
-    const ctaText = String(b.button_text ?? b.cta_label ?? 'مشاهده').trim();
+    const ctaText = String(b.button_text ?? b.cta_label ?? '').trim();
     const linkedEventId = b.event_id ? Number(b.event_id) : null;
+    const focalX = clampFocal(b.focal_x, 50);
+    const focalY = clampFocal(b.focal_y, 50);
+    const mobileFocalX = clampFocal(b.mobile_focal_x, focalX);
+    const mobileFocalY = clampFocal(b.mobile_focal_y, focalY);
 
     if (!desktopImg && !mobileImg) {
       res.status(400).json({ error: 'حداقل یک تصویر برای بنر (دسکتاپ یا موبایل) الزامی است.' });
@@ -4029,8 +4043,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
       .prepare(
         `INSERT INTO hero_banners (
           event_id, title, subtitle, button_text, target_url, desktop_image_url, mobile_image_url,
-          display_duration_ms, starts_at, ends_at, sort_order, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          display_duration_ms, focal_x, focal_y, mobile_focal_x, mobile_focal_y,
+          starts_at, ends_at, sort_order, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         linkedEventId,
@@ -4041,6 +4056,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
         desktopImg || mobileImg,
         mobileImg || desktopImg,
         Math.max(1500, Math.min(30000, Number(b.display_duration_ms || 5000))),
+        focalX,
+        focalY,
+        mobileFocalX,
+        mobileFocalY,
         b.starts_at || null,
         b.ends_at || null,
         b.sort_order != null ? Number(b.sort_order) : maxOrder + 1,
@@ -4073,6 +4092,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const mobileImg = b.mobile_image_url !== undefined ? b.mobile_image_url : b.mobile_image;
     const linkUrl = b.target_url !== undefined ? b.target_url : b.link_url;
     const ctaText = b.button_text !== undefined ? b.button_text : b.cta_label;
+    const focalX = b.focal_x !== undefined ? clampFocal(b.focal_x, 50) : null;
+    const focalY = b.focal_y !== undefined ? clampFocal(b.focal_y, 50) : null;
+    const mobileFocalX = b.mobile_focal_x !== undefined ? clampFocal(b.mobile_focal_x, 50) : null;
+    const mobileFocalY = b.mobile_focal_y !== undefined ? clampFocal(b.mobile_focal_y, 50) : null;
 
     db.prepare(
       `UPDATE hero_banners SET
@@ -4083,6 +4106,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
         desktop_image_url = COALESCE(?, desktop_image_url),
         mobile_image_url = COALESCE(?, mobile_image_url),
         display_duration_ms = COALESCE(?, display_duration_ms),
+        focal_x = COALESCE(?, focal_x),
+        focal_y = COALESCE(?, focal_y),
+        mobile_focal_x = COALESCE(?, mobile_focal_x),
+        mobile_focal_y = COALESCE(?, mobile_focal_y),
         starts_at = ?,
         ends_at = ?,
         sort_order = COALESCE(?, sort_order),
@@ -4097,6 +4124,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
       desktopImg ?? null,
       mobileImg ?? null,
       b.display_duration_ms != null ? Math.max(1500, Math.min(30000, Number(b.display_duration_ms))) : null,
+      focalX,
+      focalY,
+      mobileFocalX,
+      mobileFocalY,
       b.starts_at !== undefined ? b.starts_at || null : existing.starts_at,
       b.ends_at !== undefined ? b.ends_at || null : existing.ends_at,
       b.sort_order != null ? Number(b.sort_order) : null,

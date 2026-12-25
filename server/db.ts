@@ -2451,6 +2451,10 @@ function runNonDestructiveMigrations() {
   `);
 
   ensureColumn('hero_banners', 'event_id', 'INTEGER');
+  ensureColumn('hero_banners', 'focal_x', 'INTEGER NOT NULL DEFAULT 50');
+  ensureColumn('hero_banners', 'focal_y', 'INTEGER NOT NULL DEFAULT 50');
+  ensureColumn('hero_banners', 'mobile_focal_x', 'INTEGER NOT NULL DEFAULT 50');
+  ensureColumn('hero_banners', 'mobile_focal_y', 'INTEGER NOT NULL DEFAULT 50');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS event_slug_redirects (
@@ -2902,8 +2906,8 @@ function seedInitialDefaults() {
   ).run();
 
   // Bump stored app_version & schema_version on upgrade
-  db.prepare(`UPDATE system_config SET value = '4.5.0', updated_at = datetime('now') WHERE key = 'app_version'`).run();
-  db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('schema_version', '2026.12.25-v45', datetime('now'))`).run();
+  db.prepare(`UPDATE system_config SET value = '4.5.1', updated_at = datetime('now') WHERE key = 'app_version'`).run();
+  db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('schema_version', '2026.12.25-v45-1', datetime('now'))`).run();
 
   db.prepare(`INSERT OR IGNORE INTO brand_settings (id) VALUES (1)`).run();
   db.prepare(`INSERT OR IGNORE INTO wp_bridge_config (id) VALUES (1)`).run();

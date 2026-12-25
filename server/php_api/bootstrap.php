@@ -4,8 +4,8 @@
  */
 declare(strict_types=1);
 
-const TIKAMA_APP_VERSION = '4.5.0';
-const TIKAMA_SCHEMA_VERSION = '2026.12.25-v45';
+const TIKAMA_APP_VERSION = '4.5.1';
+const TIKAMA_SCHEMA_VERSION = '2026.12.25-v45-1';
 
 function tikama_root_dir(): string
 {
@@ -303,6 +303,10 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
                 'orders.session_discount_percent',
                 'orders.session_discount_toman',
                 'orders.promo_discount_toman',
+                'hero_banners.focal_x',
+                'hero_banners.focal_y',
+                'hero_banners.mobile_focal_x',
+                'hero_banners.mobile_focal_y',
                 'loyalty_accounts.points_balance',
                 'loyalty_tiers.min_points',
                 'review_replies.depth',
@@ -1095,6 +1099,10 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
             'desktop_image_url' => 'VARCHAR(255) DEFAULT \'\'',
             'mobile_image_url' => 'VARCHAR(255) DEFAULT \'\'',
             'display_duration_ms' => 'INT NOT NULL DEFAULT 5000',
+            'focal_x' => 'INT NOT NULL DEFAULT 50',
+            'focal_y' => 'INT NOT NULL DEFAULT 50',
+            'mobile_focal_x' => 'INT NOT NULL DEFAULT 50',
+            'mobile_focal_y' => 'INT NOT NULL DEFAULT 50',
             'desktop_image' => 'VARCHAR(255) DEFAULT \'\'',
             'mobile_image' => 'VARCHAR(255) DEFAULT \'\'',
             'link_url' => 'VARCHAR(255) DEFAULT \'\'',
@@ -2925,8 +2933,13 @@ if (!function_exists('tikama_serialize_hero_banner')) {
         $desktop = (string)($row['desktop_image_url'] ?: ($row['desktop_image'] ?? ''));
         $mobile = (string)($row['mobile_image_url'] ?: ($row['mobile_image'] ?? '') ?: $desktop);
         $target = (string)($row['target_url'] ?: ($row['link_url'] ?? ''));
-        $btn = (string)($row['button_text'] ?: ($row['cta_text'] ?? 'مشاهده'));
+        $btn = (string)($row['button_text'] ?: ($row['cta_text'] ?? ''));
         $dur = (int)($row['display_duration_ms'] ?: ($row['duration_ms'] ?? 5000));
+        $clamp = static fn($v, int $fb = 50): int => is_numeric($v) ? max(0, min(100, (int)round((float)$v))) : $fb;
+        $fx = $clamp($row['focal_x'] ?? null, 50);
+        $fy = $clamp($row['focal_y'] ?? null, 50);
+        $mfx = $clamp($row['mobile_focal_x'] ?? null, $fx);
+        $mfy = $clamp($row['mobile_focal_y'] ?? null, $fy);
         return [
             'id' => (int)$row['id'],
             'event_id' => !empty($row['event_id']) ? (int)$row['event_id'] : null,
@@ -2941,6 +2954,10 @@ if (!function_exists('tikama_serialize_hero_banner')) {
             'mobile_image_url' => $mobile,
             'mobile_image' => $mobile,
             'display_duration_ms' => max(1500, $dur),
+            'focal_x' => $fx,
+            'focal_y' => $fy,
+            'mobile_focal_x' => $mfx,
+            'mobile_focal_y' => $mfy,
             'starts_at' => $row['starts_at'] ?? null,
             'ends_at' => $row['ends_at'] ?? null,
             'sort_order' => (int)($row['sort_order'] ?? 0),

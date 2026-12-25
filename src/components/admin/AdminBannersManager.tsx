@@ -38,8 +38,12 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
     desktop_image: '',
     mobile_image: '',
     link_url: '',
-    cta_label: 'مشاهده',
+    cta_label: '',
     display_duration_ms: 5000,
+    focal_x: 50,
+    focal_y: 50,
+    mobile_focal_x: 50,
+    mobile_focal_y: 50,
     starts_date: '',
     starts_time: '00:00',
     ends_date: '',
@@ -71,8 +75,12 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
       desktop_image: '',
       mobile_image: '',
       link_url: '',
-      cta_label: 'مشاهده',
+      cta_label: '',
       display_duration_ms: 5000,
+      focal_x: 50,
+      focal_y: 50,
+      mobile_focal_x: 50,
+      mobile_focal_y: 50,
       starts_date: '',
       starts_time: '00:00',
       ends_date: '',
@@ -90,8 +98,12 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
       desktop_image: b.desktop_image || '',
       mobile_image: b.mobile_image || '',
       link_url: b.link_url || '',
-      cta_label: b.cta_label || 'مشاهده',
+      cta_label: b.cta_label || '',
       display_duration_ms: b.display_duration_ms || 5000,
+      focal_x: typeof b.focal_x === 'number' ? b.focal_x : 50,
+      focal_y: typeof b.focal_y === 'number' ? b.focal_y : 50,
+      mobile_focal_x: typeof b.mobile_focal_x === 'number' ? b.mobile_focal_x : typeof b.focal_x === 'number' ? b.focal_x : 50,
+      mobile_focal_y: typeof b.mobile_focal_y === 'number' ? b.mobile_focal_y : typeof b.focal_y === 'number' ? b.focal_y : 50,
       starts_date: b.starts_at ? b.starts_at.slice(0, 10) : '',
       starts_time: b.starts_at ? b.starts_at.slice(11, 16) : '00:00',
       ends_date: b.ends_at ? b.ends_at.slice(0, 10) : '',
@@ -128,8 +140,12 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
         desktop_image: form.desktop_image.trim(),
         mobile_image: form.mobile_image.trim() || form.desktop_image.trim(),
         link_url: form.link_url.trim(),
-        cta_label: form.cta_label.trim() || 'مشاهده',
+        cta_label: form.cta_label.trim(),
         display_duration_ms: Math.max(2000, Number(form.display_duration_ms || 5000)),
+        focal_x: Math.max(0, Math.min(100, Math.round(form.focal_x))),
+        focal_y: Math.max(0, Math.min(100, Math.round(form.focal_y))),
+        mobile_focal_x: Math.max(0, Math.min(100, Math.round(form.mobile_focal_x))),
+        mobile_focal_y: Math.max(0, Math.min(100, Math.round(form.mobile_focal_y))),
         starts_at: form.starts_date ? `${form.starts_date}T${form.starts_time || '00:00'}:00` : null,
         ends_at: form.ends_date ? `${form.ends_date}T${form.ends_time || '23:59'}:00` : null,
         is_active: form.is_active ? 1 : 0,
@@ -348,34 +364,108 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
             </div>
           </div>
 
-          {/* Live Preview */}
+          {/* Live 16:9 Preview with interactive focal point picker */}
           {(form.desktop_image || form.mobile_image) && (
-            <div className="flex justify-center bg-slate-100 dark:bg-slate-950 rounded-2xl p-4">
-              <div
-                className={`relative rounded-xl overflow-hidden bg-slate-200 dark:bg-slate-900 border border-slate-300/60 dark:border-white/10 ${
-                  previewMode === 'desktop' ? 'w-full h-56' : 'w-72 h-52'
-                }`}
-              >
-                <img
-                  src={normalizeMediaUrl(
-                    previewMode === 'desktop' ? form.desktop_image || form.mobile_image : form.mobile_image || form.desktop_image
-                  )}
-                  alt="پیش‌نمایش"
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent flex items-end p-5">
-                  <div className="flex items-end justify-between w-full gap-3">
-                    <div className="space-y-1">
-                      <div className="text-white font-extrabold text-base">{form.title}</div>
-                      <div className="text-slate-200 text-xs">{form.subtitle}</div>
-                    </div>
-                    {form.link_url && (
-                      <span className="px-3.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold text-xs shrink-0">
-                        {form.cta_label || 'مشاهده'}
-                      </span>
+            <div className="space-y-3 bg-slate-100 dark:bg-slate-950 rounded-2xl p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                <span>
+                  نسبت استاندارد <strong>16:9</strong> · ابعاد پیشنهادی آپلود: <strong>1920×1080 پیکسل</strong>
+                </span>
+                <span>
+                  برای تنظیم نقطه تمرکز تصویر ({previewMode === 'desktop' ? 'دسکتاپ' : 'موبایل'})، روی پیش‌نمایش کلیک کنید.
+                </span>
+              </div>
+              <div className="flex justify-center">
+                <div
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const x = Math.max(0, Math.min(100, Math.round(((e.clientX - rect.left) / rect.width) * 100)));
+                    const y = Math.max(0, Math.min(100, Math.round(((e.clientY - rect.top) / rect.height) * 100)));
+                    if (previewMode === 'desktop') {
+                      setForm((prev) => ({ ...prev, focal_x: x, focal_y: y }));
+                    } else {
+                      setForm((prev) => ({ ...prev, mobile_focal_x: x, mobile_focal_y: y }));
+                    }
+                  }}
+                  title="کلیک برای تنظیم نقطه تمرکز"
+                  className={`relative aspect-[16/9] rounded-xl overflow-hidden bg-slate-200 dark:bg-slate-900 border border-slate-300/60 dark:border-white/10 cursor-crosshair ${
+                    previewMode === 'desktop' ? 'w-full max-w-2xl' : 'w-80'
+                  }`}
+                >
+                  <img
+                    src={normalizeMediaUrl(
+                      previewMode === 'desktop' ? form.desktop_image || form.mobile_image : form.mobile_image || form.desktop_image
                     )}
-                  </div>
+                    alt="پیش‌نمایش"
+                    style={{
+                      objectPosition: `${previewMode === 'desktop' ? form.focal_x : form.mobile_focal_x}% ${
+                        previewMode === 'desktop' ? form.focal_y : form.mobile_focal_y
+                      }%`,
+                    }}
+                    className="w-full h-full object-cover select-none"
+                  />
+                  {/* Focal point crosshair */}
+                  <span
+                    style={{
+                      left: `${previewMode === 'desktop' ? form.focal_x : form.mobile_focal_x}%`,
+                      top: `${previewMode === 'desktop' ? form.focal_y : form.mobile_focal_y}%`,
+                    }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-amber-400 bg-black/35 shadow pointer-events-none"
+                  />
+                  {(form.title || form.subtitle) && (
+                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/35 to-transparent px-12 pb-5 pt-10 pointer-events-none text-right">
+                      <div className="text-white font-extrabold text-sm sm:text-base line-clamp-1">{form.title}</div>
+                      <div className="text-slate-200 text-[11px] line-clamp-1">{form.subtitle}</div>
+                    </div>
+                  )}
                 </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-4 text-[11px]">
+                <label className="flex items-center gap-2">
+                  <span>افقی (X):</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={previewMode === 'desktop' ? form.focal_x : form.mobile_focal_x}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setForm((prev) => (previewMode === 'desktop' ? { ...prev, focal_x: v } : { ...prev, mobile_focal_x: v }));
+                    }}
+                  />
+                  <span className="tabular-nums w-9 text-center">
+                    {formatNumberFa(previewMode === 'desktop' ? form.focal_x : form.mobile_focal_x)}%
+                  </span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <span>عمودی (Y):</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={previewMode === 'desktop' ? form.focal_y : form.mobile_focal_y}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setForm((prev) => (previewMode === 'desktop' ? { ...prev, focal_y: v } : { ...prev, mobile_focal_y: v }));
+                    }}
+                  />
+                  <span className="tabular-nums w-9 text-center">
+                    {formatNumberFa(previewMode === 'desktop' ? form.focal_y : form.mobile_focal_y)}%
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setForm((prev) =>
+                      previewMode === 'desktop'
+                        ? { ...prev, focal_x: 50, focal_y: 50 }
+                        : { ...prev, mobile_focal_x: 50, mobile_focal_y: 50 }
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-[10px] font-bold"
+                >
+                  بازنشانی به مرکز
+                </button>
               </div>
             </div>
           )}
@@ -399,7 +489,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
             </div>
 
             <div>
-              <label className="block text-[11px] font-bold text-slate-500 mb-1">تصویر دسکتاپ *</label>
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">تصویر دسکتاپ * (16:9 — 1920×1080)</label>
               <div className="flex gap-2">
                 <input
                   value={form.desktop_image}
@@ -415,7 +505,7 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
             </div>
 
             <div>
-              <label className="block text-[11px] font-bold text-slate-500 mb-1">تصویر موبایل (اختیاری)</label>
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">تصویر موبایل (اختیاری — 16:9)</label>
               <div className="flex gap-2">
                 <input
                   value={form.mobile_image}
@@ -442,8 +532,8 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
               />
             </div>
 
-            <div className="md:col-span-2">
-              <label className="block text-[11px] font-bold text-slate-500 mb-1">لینک مقصد (یا انتخاب سریع رویداد)</label>
+            <div className="md:col-span-3">
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">لینک مقصد (تمام سطح بنر قابل کلیک است و به این صفحه هدایت می‌شود)</label>
               <div className="flex gap-2">
                 <input
                   value={form.link_url}
@@ -455,9 +545,9 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
                 <select
                   value=""
                   onChange={(e) => e.target.value && setForm({ ...form, link_url: `/shows/${e.target.value}` })}
-                  className="px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 max-w-[180px]"
+                  className="px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 max-w-[220px]"
                 >
-                  <option value="">لینک به رویداد...</option>
+                  <option value="">لینک سریع به رویداد...</option>
                   {events.map((ev) => (
                     <option key={ev.id} value={ev.slug}>
                       {ev.title}
@@ -465,15 +555,6 @@ export const AdminBannersManager: React.FC<Props> = ({ events, onChanged }) => {
                   ))}
                 </select>
               </div>
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-bold text-slate-500 mb-1">متن دکمه</label>
-              <input
-                value={form.cta_label}
-                onChange={(e) => setForm({ ...form, cta_label: e.target.value })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-              />
             </div>
           </div>
 
