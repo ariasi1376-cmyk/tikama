@@ -572,9 +572,13 @@ function tikama_handle_admin_events_routes(
             $hallSeatsTpl = $hallMap ? tikama_extract_hall_seats($hallMap) : [];
             $sType = $hasSeatMap ? 'seated' : 'capacity';
             $cap = $hasSeatMap ? (!empty($hallSeatsTpl) ? count($hallSeatsTpl) : 60) : max(1, (int)($b['total_capacity'] ?? 100));
+            $sSaleStart = tikama_normalize_sale_datetime_tehran($b['sale_starts_at'] ?? null);
+            $sSaleEnd = tikama_normalize_sale_datetime_tehran($b['sale_ends_at'] ?? null);
+            $sOnlineStatus = in_array(($b['online_sale_status'] ?? ''), ['disabled', 'scheduled', 'active', 'paused', 'sold_out'], true) ? (string)$b['online_sale_status'] : ($sSaleStart !== null ? 'scheduled' : 'active');
+            $sTimerEnabled = (!empty($b['timer_enabled']) || ($sOnlineStatus === 'scheduled' && $sSaleStart !== null)) ? 1 : 0;
             $pdo->prepare(
-                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, access_status, rep_access_enabled, online_sale_status, timer_enabled, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, sale_starts_at, sale_ends_at, access_status, rep_access_enabled, online_sale_status, timer_enabled, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
             )->execute([
                 $eventId,
                 (string)($b['first_session_title'] ?? 'سانس افتتاحیه'),
@@ -586,10 +590,12 @@ function tikama_handle_admin_events_routes(
                 $sType,
                 $hallMapId,
                 $hallMap ? json_encode($hallMap, JSON_UNESCAPED_UNICODE) : null,
+                $sSaleStart,
+                $sSaleEnd,
                 in_array(($b['access_status'] ?? ''), ['draft', 'reps_only', 'public'], true) ? $b['access_status'] : 'public',
                 isset($b['rep_access_enabled']) ? ((int)!empty($b['rep_access_enabled'])) : 1,
-                in_array(($b['online_sale_status'] ?? ''), ['disabled', 'scheduled', 'active', 'paused', 'sold_out'], true) ? $b['online_sale_status'] : 'active',
-                !empty($b['timer_enabled']) ? 1 : 0,
+                $sOnlineStatus,
+                $sTimerEnabled,
                 'on_sale',
             ]);
             $sid = (int)$pdo->lastInsertId();
@@ -714,8 +720,8 @@ function tikama_handle_admin_events_routes(
             $sessions = is_array($b['sessions'] ?? null) ? $b['sessions'] : [];
             $hallSeatsTemplate = $hallMap ? tikama_extract_hall_seats($hallMap) : [];
             $insSess = $pdo->prepare(
-                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, discount_enabled, discount_percent, access_status, online_sale_status, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
+                'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, sale_starts_at, sale_ends_at, discount_enabled, discount_percent, access_status, online_sale_status, timer_enabled, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
             );
             $insSeat = $pdo->prepare(
                 'INSERT INTO hall_seats (session_id, section_name, row_label, seat_number, seat_code, price_toman, status, pos_x, pos_y, section_color, is_guest_zone, row_id, section_id, seat_size, rotation)
@@ -735,6 +741,10 @@ function tikama_handle_admin_events_routes(
                 }
                 $sDiscPct = min(100, max(0, (float)($s['discount_percent'] ?? 0)));
                 $sDiscEn = (!empty($s['discount_enabled']) && $sDiscPct > 0) ? 1 : 0;
+                $sSaleStart = tikama_normalize_sale_datetime_tehran($s['sale_starts_at'] ?? null);
+                $sSaleEnd = tikama_normalize_sale_datetime_tehran($s['sale_ends_at'] ?? null);
+                $sOnlineStatus = in_array(($s['online_sale_status'] ?? ''), ['disabled', 'scheduled', 'active', 'paused', 'sold_out'], true) ? (string)$s['online_sale_status'] : ($sSaleStart !== null ? 'scheduled' : 'active');
+                $sTimerEnabled = (!empty($s['timer_enabled']) || ($sOnlineStatus === 'scheduled' && $sSaleStart !== null)) ? 1 : 0;
                 $insSess->execute([
                     $eventId,
                     $sTitle,
@@ -747,10 +757,13 @@ function tikama_handle_admin_events_routes(
                     $sType,
                     $hallMapId,
                     $mapSnapshot,
+                    $sSaleStart,
+                    $sSaleEnd,
                     $sDiscEn,
                     $sDiscEn ? $sDiscPct : 0,
                     (string)($s['access_status'] ?? 'public'),
-                    (string)($s['online_sale_status'] ?? 'active'),
+                    $sOnlineStatus,
+                    $sTimerEnabled,
                 ]);
                 $sid = (int)$pdo->lastInsertId();
                 if (is_array($s['tags'] ?? null)) {
@@ -971,11 +984,20 @@ function tikama_handle_admin_events_routes(
             array_push($params, $lk, $lk, $lk, $lk);
         }
         $stmt = $pdo->prepare(
-            'SELECT s.*, e.title AS event_title FROM event_sessions s JOIN events e ON e.id = s.event_id
+            'SELECT s.*, e.title AS event_title, e.city AS city, e.sale_status AS event_sale_status
+             FROM event_sessions s JOIN events e ON e.id = s.event_id
              WHERE ' . implode(' AND ', $where) . ' ORDER BY s.session_date DESC, s.start_time ASC'
         );
         $stmt->execute($params);
+        $cfg = tikama_get_system_config($pdo);
+        $cutoff = (int)($cfg['online_sale_cutoff_minutes'] ?? 0);
         $sessRows = tikama_attach_session_tags($pdo, $stmt->fetchAll(PDO::FETCH_ASSOC));
+        foreach ($sessRows as &$sr) {
+            $sr = tikama_serialize_session_row($sr);
+            $evObj = ['id' => (int)($sr['event_id'] ?? 0), 'sale_status' => (string)($sr['event_sale_status'] ?? 'on_sale')];
+            $sr['availability'] = tikama_evaluate_session_availability($evObj, $sr, 'online', $cutoff);
+        }
+        unset($sr);
         tikama_json_response(200, ['sessions' => $sessRows]);
     }
 
@@ -1003,9 +1025,27 @@ function tikama_handle_admin_events_routes(
         $discPct = min(100, max(0, (float)($b['discount_percent'] ?? 0)));
         $discEn = (!empty($b['discount_enabled']) && $discPct > 0) ? 1 : 0;
 
+        $rawSaleStart = $b['sale_starts_at'] ?? null;
+        $rawSaleEnd = $b['sale_ends_at'] ?? null;
+        $normSaleStart = tikama_normalize_sale_datetime_tehran($rawSaleStart);
+        $normSaleEnd = tikama_normalize_sale_datetime_tehran($rawSaleEnd);
+        if ($rawSaleStart !== null && trim((string)$rawSaleStart) !== '' && !str_starts_with(trim((string)$rawSaleStart), '0000-00-00') && $normSaleStart === null) {
+            tikama_json_response(400, ['error' => 'فرمت زمان شروع فروش اینترنتی معتبر نیست.']);
+        }
+        if ($rawSaleEnd !== null && trim((string)$rawSaleEnd) !== '' && !str_starts_with(trim((string)$rawSaleEnd), '0000-00-00') && $normSaleEnd === null) {
+            tikama_json_response(400, ['error' => 'فرمت زمان پایان فروش اینترنتی معتبر نیست.']);
+        }
+        $onlineSaleStatus = in_array(($b['online_sale_status'] ?? ''), ['disabled', 'scheduled', 'active', 'paused', 'sold_out'], true)
+            ? (string)$b['online_sale_status']
+            : ($normSaleStart !== null ? 'scheduled' : 'active');
+        $timerEnabled = (!empty($b['timer_enabled']) || ($onlineSaleStatus === 'scheduled' && $normSaleStart !== null)) ? 1 : 0;
+        $repAccess = isset($b['rep_access_enabled']) ? ((int)!empty($b['rep_access_enabled'])) : 1;
+        $allowLateRep = !empty($b['allow_late_rep_sale']) ? 1 : 0;
+        $commPct = isset($b['site_commission_percent']) ? (float)$b['site_commission_percent'] : 5.0;
+
         $pdo->prepare(
-            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, discount_enabled, discount_percent, access_status, online_sale_status, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
+            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent, sale_starts_at, sale_ends_at, allow_late_rep_sale, discount_enabled, discount_percent, access_status, rep_access_enabled, online_sale_status, timer_enabled, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
         )->execute([
             $evId,
             $sTitle,
@@ -1018,10 +1058,16 @@ function tikama_handle_admin_events_routes(
             $saleType,
             $mapId,
             $hallMap ? json_encode($hallMap, JSON_UNESCAPED_UNICODE) : null,
+            $commPct,
+            $normSaleStart,
+            $normSaleEnd,
+            $allowLateRep,
             $discEn,
             $discEn ? $discPct : 0,
             (string)($b['access_status'] ?? 'public'),
-            (string)($b['online_sale_status'] ?? 'active'),
+            $repAccess,
+            $onlineSaleStatus,
+            $timerEnabled,
         ]);
         $sid = (int)$pdo->lastInsertId();
         if (is_array($b['tags'] ?? null)) {
@@ -1035,7 +1081,9 @@ function tikama_handle_admin_events_routes(
         }
         $createdSess = $pdo->query("SELECT * FROM event_sessions WHERE id = {$sid} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
         if ($createdSess) {
-            $createdSess = tikama_attach_session_tags($pdo, [$createdSess])[0];
+            $createdSess = tikama_serialize_session_row(tikama_attach_session_tags($pdo, [$createdSess])[0]);
+            $cfg = tikama_get_system_config($pdo);
+            $createdSess['availability'] = tikama_evaluate_session_availability($ev, $createdSess, 'online', (int)($cfg['online_sale_cutoff_minutes'] ?? 0));
         }
         tikama_json_response(201, ['ok' => true, 'id' => $sid, 'session' => $createdSess ?: null]);
     }
@@ -1043,6 +1091,10 @@ function tikama_handle_admin_events_routes(
     if ($method === 'PUT' && preg_match('#^/api/admin/sessions/(\d+)$#', $path, $m)) {
         tikama_require_super_admin($authUser);
         $sid = (int)$m[1];
+        $existing = $pdo->query("SELECT * FROM event_sessions WHERE id = {$sid} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+        if (!$existing) {
+            tikama_json_response(404, ['error' => 'سانس مورد نظر یافت نشد.']);
+        }
         $b = tikama_json_body();
         $sets = [];
         $vals = [];
@@ -1058,10 +1110,56 @@ function tikama_handle_admin_events_routes(
                 $vals[] = (int)$b[$ic];
             }
         }
+        if (array_key_exists('site_commission_percent', $b) && $b['site_commission_percent'] !== null && $b['site_commission_percent'] !== '') {
+            $sets[] = '`site_commission_percent` = ?';
+            $vals[] = (float)$b['site_commission_percent'];
+        }
+
+        // Preserve existing sale_starts_at / sale_ends_at when omitted; validate & normalize to Asia/Tehran when provided
+        $effectiveSaleStart = tikama_normalize_sale_datetime_tehran($existing['sale_starts_at'] ?? null);
+        if (array_key_exists('sale_starts_at', $b)) {
+            $rawS = $b['sale_starts_at'];
+            $trimS = ($rawS === null || $rawS === false) ? '' : trim((string)$rawS);
+            if ($trimS === '' || str_starts_with($trimS, '0000-00-00')) {
+                $effectiveSaleStart = null;
+            } else {
+                $normS = tikama_normalize_sale_datetime_tehran($rawS);
+                if ($normS === null) {
+                    tikama_json_response(400, ['error' => 'فرمت زمان شروع فروش اینترنتی معتبر نیست.']);
+                }
+                $effectiveSaleStart = $normS;
+            }
+            $sets[] = '`sale_starts_at` = ?';
+            $vals[] = $effectiveSaleStart;
+        }
+        if (array_key_exists('sale_ends_at', $b)) {
+            $rawE = $b['sale_ends_at'];
+            $trimE = ($rawE === null || $rawE === false) ? '' : trim((string)$rawE);
+            if ($trimE === '' || str_starts_with($trimE, '0000-00-00')) {
+                $normE = null;
+            } else {
+                $normE = tikama_normalize_sale_datetime_tehran($rawE);
+                if ($normE === null) {
+                    tikama_json_response(400, ['error' => 'فرمت زمان پایان فروش اینترنتی معتبر نیست.']);
+                }
+            }
+            $sets[] = '`sale_ends_at` = ?';
+            $vals[] = $normE;
+        }
+        $effectiveOnlineStatus = array_key_exists('online_sale_status', $b) ? (string)$b['online_sale_status'] : (string)($existing['online_sale_status'] ?? 'active');
+        if ($effectiveOnlineStatus === 'scheduled' && $effectiveSaleStart !== null && !in_array('`timer_enabled` = ?', $sets, true)) {
+            $sets[] = '`timer_enabled` = ?';
+            $vals[] = 1;
+        } elseif ($effectiveOnlineStatus === 'scheduled' && $effectiveSaleStart !== null) {
+            $tIdx = array_search('`timer_enabled` = ?', $sets, true);
+            if ($tIdx !== false) {
+                $vals[$tIdx] = 1;
+            }
+        }
+
         if (array_key_exists('discount_enabled', $b) || array_key_exists('discount_percent', $b)) {
-            $curS = $pdo->query("SELECT discount_enabled, discount_percent FROM event_sessions WHERE id = {$sid}")->fetch(PDO::FETCH_ASSOC) ?: [];
-            $nextPct = array_key_exists('discount_percent', $b) ? min(100, max(0, (float)$b['discount_percent'])) : min(100, max(0, (float)($curS['discount_percent'] ?? 0)));
-            $nextEn = array_key_exists('discount_enabled', $b) ? (!empty($b['discount_enabled']) && $nextPct > 0 ? 1 : 0) : (!empty($curS['discount_enabled']) && $nextPct > 0 ? 1 : 0);
+            $nextPct = array_key_exists('discount_percent', $b) ? min(100, max(0, (float)$b['discount_percent'])) : min(100, max(0, (float)($existing['discount_percent'] ?? 0)));
+            $nextEn = array_key_exists('discount_enabled', $b) ? (!empty($b['discount_enabled']) && $nextPct > 0 ? 1 : 0) : (!empty($existing['discount_enabled']) && $nextPct > 0 ? 1 : 0);
             $sets[] = '`discount_enabled` = ?';
             $vals[] = $nextEn;
             $sets[] = '`discount_percent` = ?';
@@ -1076,7 +1174,10 @@ function tikama_handle_admin_events_routes(
         }
         $updSess = $pdo->query("SELECT * FROM event_sessions WHERE id = {$sid} LIMIT 1")->fetch(PDO::FETCH_ASSOC);
         if ($updSess) {
-            $updSess = tikama_attach_session_tags($pdo, [$updSess])[0];
+            $updSess = tikama_serialize_session_row(tikama_attach_session_tags($pdo, [$updSess])[0]);
+            $evRow = $pdo->query('SELECT id, sale_status FROM events WHERE id = ' . (int)$updSess['event_id'] . ' LIMIT 1')->fetch(PDO::FETCH_ASSOC) ?: ['id' => (int)$updSess['event_id'], 'sale_status' => 'on_sale'];
+            $cfg = tikama_get_system_config($pdo);
+            $updSess['availability'] = tikama_evaluate_session_availability($evRow, $updSess, 'online', (int)($cfg['online_sale_cutoff_minutes'] ?? 0));
         }
         tikama_json_response(200, ['ok' => true, 'session' => $updSess ?: null]);
     }
@@ -1100,15 +1201,17 @@ function tikama_handle_admin_events_routes(
             tikama_json_response(404, ['error' => 'سانس یافت نشد.']);
         }
         $pdo->prepare(
-            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent, discount_enabled, discount_percent, access_status, rep_access_enabled, online_sale_status, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
+            'INSERT INTO event_sessions (event_id, title, session_date, jalali_date, start_time, end_time, capacity, price_toman, sale_type, hall_map_id, hall_map_snapshot_json, site_commission_percent, sale_starts_at, sale_ends_at, discount_enabled, discount_percent, access_status, rep_access_enabled, online_sale_status, timer_enabled, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \'on_sale\')'
         )->execute([
             $orig['event_id'], $orig['title'] . ' (کپی)', $orig['session_date'], $orig['jalali_date'],
             $orig['start_time'], $orig['end_time'], $orig['capacity'], $orig['price_toman'], $orig['sale_type'],
             $orig['hall_map_id'], $orig['hall_map_snapshot_json'], $orig['site_commission_percent'],
+            tikama_normalize_sale_datetime_tehran($orig['sale_starts_at'] ?? null),
+            tikama_normalize_sale_datetime_tehran($orig['sale_ends_at'] ?? null),
             (!empty($orig['discount_enabled']) && (float)($orig['discount_percent'] ?? 0) > 0) ? 1 : 0,
             !empty($orig['discount_enabled']) ? (float)($orig['discount_percent'] ?? 0) : 0,
-            $orig['access_status'], $orig['rep_access_enabled'], $orig['online_sale_status'],
+            $orig['access_status'], $orig['rep_access_enabled'], $orig['online_sale_status'], (int)($orig['timer_enabled'] ?? 0),
         ]);
         $newSid = (int)$pdo->lastInsertId();
         $origTagsStmt = $pdo->prepare("SELECT label, color, sort_order FROM session_tags WHERE session_id = ? AND TRIM(COALESCE(label, '')) != '' ORDER BY sort_order ASC, id ASC");

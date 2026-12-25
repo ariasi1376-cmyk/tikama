@@ -159,14 +159,28 @@ function isSessionStartedAt(s: EventSession | null | undefined, serverNowMs: num
 
 function parseSaleStartsAtClientMs(raw?: string | null): number | null {
   if (!raw || !String(raw).trim()) return null;
-  const s = String(raw).trim();
+  const s = String(raw)
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .trim();
+  if (!s || s.startsWith('0000-00-00')) return null;
   if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
     const ms = Date.parse(s);
     return Number.isFinite(ms) ? ms : null;
   }
-  const isoLike = s.replace(' ', 'T');
-  const withSec = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(isoLike) ? `${isoLike}:00` : isoLike;
-  const ms = Date.parse(`${withSec}+03:30`);
+  const isoLike = s.replace(/\//g, '-').replace(' ', 'T');
+  const m = isoLike.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (!m) {
+    const ms = Date.parse(isoLike);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const yyyy = m[1];
+  const mm = m[2].padStart(2, '0');
+  const dd = m[3].padStart(2, '0');
+  const hh = (m[4] || '00').padStart(2, '0');
+  const mi = (m[5] || '00').padStart(2, '0');
+  const ss = (m[6] || '00').padStart(2, '0');
+  const ms = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+03:30`);
   return Number.isFinite(ms) ? ms : null;
 }
 

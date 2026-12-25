@@ -4,8 +4,8 @@
  */
 declare(strict_types=1);
 
-const TIKAMA_APP_VERSION = '4.5.1';
-const TIKAMA_SCHEMA_VERSION = '2026.12.25-v45-1';
+const TIKAMA_APP_VERSION = '4.5.2';
+const TIKAMA_SCHEMA_VERSION = '2026.12.25-v45-2';
 
 function tikama_root_dir(): string
 {
@@ -2498,21 +2498,75 @@ function tikama_parse_tehran_ms(string $dateYmd, string $timeHHmm): ?int
     }
 }
 
-function tikama_parse_sale_ts_ms(?string $raw): ?int
+function tikama_normalize_sale_datetime_tehran(mixed $raw): ?string
 {
-    $s = trim((string)($raw ?? ''));
-    if ($s === '') {
+    if ($raw === null || $raw === false) {
+        return null;
+    }
+    $s = trim(tikama_digits_ascii((string)$raw));
+    if ($s === '' || str_starts_with($s, '0000-00-00')) {
         return null;
     }
     try {
+        $tzTehran = new DateTimeZone('Asia/Tehran');
         if (preg_match('/(?:Z|[+-]\d{2}:?\d{2})$/i', $s)) {
-            $dt = new DateTimeImmutable($s);
+            $dt = (new DateTimeImmutable($s))->setTimezone($tzTehran);
         } else {
-            $dt = new DateTimeImmutable(str_replace('T', ' ', $s), new DateTimeZone('Asia/Tehran'));
+            $clean = str_replace(['/', 'T'], ['-', ' '], $s);
+            if (!preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/', $clean, $m)) {
+                return null;
+            }
+            $y = (int)$m[1];
+            $mo = (int)$m[2];
+            $d = (int)$m[3];
+            $h = isset($m[4]) ? (int)$m[4] : 0;
+            $mi = isset($m[5]) ? (int)$m[5] : 0;
+            $sec = isset($m[6]) ? (int)$m[6] : 0;
+            if (!checkdate($mo, $d, $y) || $h < 0 || $h > 23 || $mi < 0 || $mi > 59 || $sec < 0 || $sec > 59) {
+                return null;
+            }
+            $formatted = sprintf('%04d-%02d-%02d %02d:%02d:%02d', $y, $mo, $d, $h, $mi, $sec);
+            $dt = new DateTimeImmutable($formatted, $tzTehran);
         }
-        $sec = (int)$dt->getTimestamp();
-        $us = (int)$dt->format('u');
-        return $sec * 1000 + (int)floor($us / 1000);
+        // Strict MariaDB/MySQL DATETIME format in Asia/Tehran wall-clock (zero T/Z SQL errors, zero 3.5h drift)
+        return $dt->format('Y-m-d H:i:s');
+    } catch (Throwable) {
+        return null;
+    }
+}
+
+function tikama_format_sale_datetime_iso(mixed $raw): ?string
+{
+    $norm = tikama_normalize_sale_datetime_tehran($raw);
+    if ($norm === null) {
+        return null;
+    }
+    return str_replace(' ', 'T', $norm) . '+03:30';
+}
+
+function tikama_serialize_session_row(array $session): array
+{
+    if (array_key_exists('sale_starts_at', $session)) {
+        $session['sale_starts_at'] = tikama_format_sale_datetime_iso($session['sale_starts_at']);
+    }
+    if (array_key_exists('sale_ends_at', $session)) {
+        $session['sale_ends_at'] = tikama_format_sale_datetime_iso($session['sale_ends_at']);
+    }
+    if (array_key_exists('timer_enabled', $session)) {
+        $session['timer_enabled'] = (int)$session['timer_enabled'];
+    }
+    return $session;
+}
+
+function tikama_parse_sale_ts_ms(?string $raw): ?int
+{
+    $norm = tikama_normalize_sale_datetime_tehran($raw);
+    if ($norm === null) {
+        return null;
+    }
+    try {
+        $dt = new DateTimeImmutable($norm, new DateTimeZone('Asia/Tehran'));
+        return (int)$dt->getTimestamp() * 1000;
     } catch (Throwable) {
         return null;
     }

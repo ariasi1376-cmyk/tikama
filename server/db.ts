@@ -220,6 +220,39 @@ export function buildVenueSnapshot(input: Record<string, unknown>, fallback?: Re
 export type SessionAccessStatus = 'draft' | 'reps_only' | 'public';
 export type SessionOnlineSaleStatus = 'disabled' | 'scheduled' | 'active' | 'paused' | 'sold_out';
 
+export function normalizeSaleTimestampTehran(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  const s0 = String(raw)
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .trim();
+  if (!s0 || s0.startsWith('0000-00-00')) return null;
+
+  let ms = NaN;
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s0)) {
+    ms = Date.parse(s0);
+  } else {
+    const isoLike = s0.replace(/\//g, '-').replace(' ', 'T');
+    const m = isoLike.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+    if (m) {
+      const yyyy = m[1];
+      const mm = m[2].padStart(2, '0');
+      const dd = m[3].padStart(2, '0');
+      const hh = (m[4] || '00').padStart(2, '0');
+      const mi = (m[5] || '00').padStart(2, '0');
+      const ss = (m[6] || '00').padStart(2, '0');
+      ms = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+03:30`);
+    } else {
+      ms = Date.parse(isoLike);
+    }
+  }
+  if (!Number.isFinite(ms)) return null;
+  // Format exact instant as Asia/Tehran (+03:30) wall-clock ISO-8601 (zero double-conversion)
+  const tehran = new Date(ms + 3.5 * 60 * 60 * 1000);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${tehran.getUTCFullYear()}-${pad2(tehran.getUTCMonth() + 1)}-${pad2(tehran.getUTCDate())}T${pad2(tehran.getUTCHours())}:${pad2(tehran.getUTCMinutes())}:${pad2(tehran.getUTCSeconds())}+03:30`;
+}
+
 export function normalizeSessionControls(
   input: Record<string, unknown>,
   existing?: Record<string, unknown>
@@ -254,11 +287,9 @@ export function normalizeSessionControls(
 
   const saleStartsRaw =
     input.sale_starts_at !== undefined
-      ? input.sale_starts_at
-        ? String(input.sale_starts_at).trim()
-        : null
+      ? normalizeSaleTimestampTehran(input.sale_starts_at)
       : existing?.sale_starts_at
-        ? String(existing.sale_starts_at)
+        ? normalizeSaleTimestampTehran(existing.sale_starts_at)
         : null;
 
   let online_sale_status: SessionOnlineSaleStatus = validOnline.has(input.online_sale_status as SessionOnlineSaleStatus)

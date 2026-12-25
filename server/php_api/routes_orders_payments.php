@@ -80,10 +80,14 @@ function tikama_handle_orders_payments_routes(
         );
         $buyerEmail = trim((string)($body['buyer_email'] ?? $body['buyerEmail'] ?? ($authUser['email'] ?? '')));
         $discountCode = strtoupper(trim((string)($body['discount_code'] ?? $body['discountCode'] ?? '')));
-        $channel = in_array(($body['channel'] ?? 'online'), ['online', 'representative', 'box_office', 'guest'], true)
+        $requestedChannel = in_array(($body['channel'] ?? 'online'), ['online', 'representative', 'box_office', 'guest'], true)
             ? (string)$body['channel'] : 'online';
-        $paymentMethod = in_array(($body['payment_method'] ?? $body['paymentMethod'] ?? 'online_gateway'), ['online_gateway', 'cash', 'pos_terminal', 'rep_credit', 'complimentary'], true)
+        $callerRole = (string)($authUser['role'] ?? '');
+        $isPrivilegedSeller = in_array($callerRole, ['sales_rep', 'super_admin'], true);
+        $channel = $isPrivilegedSeller ? $requestedChannel : 'online';
+        $requestedPayMethod = in_array(($body['payment_method'] ?? $body['paymentMethod'] ?? 'online_gateway'), ['online_gateway', 'cash', 'pos_terminal', 'rep_credit', 'complimentary'], true)
             ? (string)($body['payment_method'] ?? $body['paymentMethod']) : 'online_gateway';
+        $paymentMethod = $isPrivilegedSeller ? $requestedPayMethod : 'online_gateway';
 
         if ($sessionId <= 0 || $names['full_name'] === '' || $buyerMobile === '') {
             tikama_json_response(400, ['error' => 'مشخصات سانس، نام خریدار و شماره موبایل معتبر الزامی است.']);

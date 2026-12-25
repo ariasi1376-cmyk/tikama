@@ -26,7 +26,7 @@ import {
   toPersianDigits,
   validateCustomSlugClient,
 } from '../../lib/api';
-import { formatJalaliString, getTodayJalali, jalaliToGregorianIsoDate, tehranLocalToUtcIso } from '../../lib/jalali';
+import { formatJalaliString, getTodayJalali, jalaliToGregorianIsoDate, tehranLocalToIso } from '../../lib/jalali';
 import { extractPosterPalette } from '../../lib/posterColors';
 import type { Category, EventPricingRules, HallMapRecord, IssuedTicket, RichTextStyle, SessionTag } from '../../types/tikama';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
@@ -573,7 +573,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
           const saleStartsIso = s.sale_starts_utc
             ? s.sale_starts_utc
             : s.sale_starts_date
-              ? tehranLocalToUtcIso(s.sale_starts_date, s.sale_starts_time || '00:00')
+              ? tehranLocalToIso(s.sale_starts_date, s.sale_starts_time || '00:00')
               : null;
           return {
             title: `سانس ${s.jalali_date} ساعت ${s.start_time}`,
@@ -586,7 +586,7 @@ export const AdminEventWizard: React.FC<Props> = ({ categories, onDone, onCancel
             price_toman: s.sale_type === 'capacity' ? s.price_toman : pricingRules.base_price_toman || eventForm.base_price_toman,
             site_commission_percent: s.site_commission_percent,
             sale_starts_at: saleStartsIso,
-            sale_ends_at: s.sale_ends_date ? tehranLocalToUtcIso(s.sale_ends_date, s.sale_ends_time || '23:59') : null,
+            sale_ends_at: s.sale_ends_date ? tehranLocalToIso(s.sale_ends_date, s.sale_ends_time || '23:59') : null,
             access_status: s.access_status,
             rep_access_enabled: s.rep_access_enabled,
             online_sale_status: s.online_sale_status,

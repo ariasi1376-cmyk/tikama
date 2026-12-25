@@ -35,6 +35,7 @@ import {
   type HallMapSectionSpec,
   instantiateSessionSeatsFromSnapshot,
   normalizeCoordinate,
+  normalizeSaleTimestampTehran,
   normalizeSessionControls,
   normalizeStageGeometry,
   normalizeTagColor,
@@ -98,14 +99,24 @@ export function isSessionStartedTehran(
 
 export function parseSaleTimestampMs(raw?: string | null): number {
   if (!raw || !String(raw).trim()) return NaN;
-  const s = String(raw).trim();
+  const s = normalizeDigitsToAscii(String(raw)).trim();
+  if (!s || s.startsWith('0000-00-00')) return NaN;
   // If timezone offset or trailing Z exists, parse directly; otherwise interpret as Asia/Tehran (+03:30)
   if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
     return new Date(s).getTime();
   }
-  const isoLike = s.replace(' ', 'T');
-  const withSec = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(isoLike) ? `${isoLike}:00` : isoLike;
-  return new Date(`${withSec}+03:30`).getTime();
+  const isoLike = s.replace(/\//g, '-').replace(' ', 'T');
+  const m = isoLike.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (m) {
+    const yyyy = m[1];
+    const mm = m[2].padStart(2, '0');
+    const dd = m[3].padStart(2, '0');
+    const hh = (m[4] || '00').padStart(2, '0');
+    const mi = (m[5] || '00').padStart(2, '0');
+    const ss = (m[6] || '00').padStart(2, '0');
+    return new Date(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+03:30`).getTime();
+  }
+  return new Date(`${isoLike}+03:30`).getTime();
 }
 
 export function computeSessionEndMs(
@@ -1877,7 +1888,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
             isSeated ? eventSnapshotJson : '',
             Number(s.site_commission_percent ?? 5),
             ctrl.sale_starts_at,
-            s.sale_ends_at || null,
+            normalizeSaleTimestampTehran(s.sale_ends_at),
             String(s.badge_text || ''),
             String(s.badge_color || 'violet'),
             0,
@@ -2052,7 +2063,7 @@ export function createExtensionsRouter(upload: multer.Multer) {
         b.price_toman != null ? Number(b.price_toman) : null,
         b.site_commission_percent != null ? Number(b.site_commission_percent) : null,
         ctrl.sale_starts_at,
-        b.sale_ends_at === undefined ? existing.sale_ends_at : b.sale_ends_at || null,
+        b.sale_ends_at === undefined ? normalizeSaleTimestampTehran(existing.sale_ends_at) : normalizeSaleTimestampTehran(b.sale_ends_at),
         b.badge_text ?? null,
         b.badge_color ?? null,
         b.badge_active !== undefined ? (b.badge_active ? 1 : 0) : null,
@@ -4574,6 +4585,21 @@ export function createExtensionsRouter(upload: multer.Multer) {
       res.sendFile(INSTALLER_ZIP_PATH);
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'خطا در دانلود بسته نصاب.' });
+    }
+  });
+
+  router.get('/api/admin/system/download-update-zip', requireSuperAdmin, async (req, res) => {
+    try {
+      const updateZipPath = path.resolve(process.cwd(), 'release', 'TIKAMA-UPDATE.zip');
+      if (!fs.existsSync(updateZipPath)) {
+        res.status(404).json({ error: 'بسته به‌روزرسانی TIKAMA-UPDATE.zip هنوز ساخته نشده است.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="TIKAMA-UPDATE.zip"');
+      res.sendFile(updateZipPath);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'خطا در دانلود بسته به‌روزرسانی.' });
     }
   });
 

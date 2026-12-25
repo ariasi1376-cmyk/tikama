@@ -169,7 +169,16 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
         }),
       });
       setCreating(false);
-      setNewSess((prev) => ({ ...prev, discount_enabled: false, discount_percent: 0, tags: [] }));
+      setNewSess((prev) => ({
+        ...prev,
+        sale_starts_at: '',
+        sale_ends_at: '',
+        online_sale_status: 'active',
+        timer_enabled: false,
+        discount_enabled: false,
+        discount_percent: 0,
+        tags: [],
+      }));
       setFeedback('سانس جدید با موفقیت ایجاد شد (همراه با اتصال کامل به نقشه سالن، قیمت‌گذاری و قفل‌های دائمی رویداد).');
       await load(eventFilter);
       onChanged?.();
@@ -956,12 +965,12 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                     >
                       {s.status === 'cancelled' ? 'لغوشده' : onlineLbl}
                     </div>
-                    {s.sale_starts_at && s.online_sale_status === 'scheduled' && (
+                    {s.sale_starts_at && !String(s.sale_starts_at).startsWith('0000-00-00') && (
                       <div className="text-[10px] text-slate-400 font-data">
                         شروع: {formatJalaliFromIso(s.sale_starts_at)}
                       </div>
                     )}
-                    {s.sale_ends_at && (
+                    {s.sale_ends_at && !String(s.sale_ends_at).startsWith('0000-00-00') && (
                       <div className="text-[10px] text-slate-400 font-data">
                         پایان: {formatJalaliFromIso(s.sale_ends_at)}
                       </div>
@@ -973,7 +982,15 @@ export const AdminSessionsManager: React.FC<{ onChanged?: () => void; initialEve
                         type="button"
                         onClick={() => {
                           setCreating(false);
-                          setEditing(s);
+                          const cleanStart =
+                            s.sale_starts_at && !String(s.sale_starts_at).startsWith('0000-00-00')
+                              ? String(s.sale_starts_at)
+                              : '';
+                          const cleanEnd =
+                            s.sale_ends_at && !String(s.sale_ends_at).startsWith('0000-00-00')
+                              ? String(s.sale_ends_at)
+                              : '';
+                          setEditing({ ...s, sale_starts_at: cleanStart, sale_ends_at: cleanEnd });
                           setScheduleConfirm(null);
                           setErrorMsg('');
                         }}

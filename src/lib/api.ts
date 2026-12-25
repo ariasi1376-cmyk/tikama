@@ -166,13 +166,16 @@ export function toPersianDigits(val: string | number | null | undefined): string
 export function formatJalaliFromIso(iso: string | null | undefined, includeTime = true): string {
   if (!iso) return '—';
   const raw = String(iso).trim();
+  if (!raw || raw.startsWith('0000-00-00')) return '—';
   const normalized = raw.includes('T')
-    ? raw.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(raw)
+    ? /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)
       ? raw
-      : `${raw}Z`
+      : `${raw}+03:30`
     : /^\d{4}-\d{2}-\d{2}$/.test(raw)
-      ? `${raw}T12:00:00Z`
-      : `${raw.replace(' ', 'T')}Z`;
+      ? `${raw}T12:00:00+03:30`
+      : /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)
+        ? raw.replace(' ', 'T')
+        : `${raw.replace(' ', 'T')}+03:30`;
   const ms = Date.parse(normalized);
   if (Number.isNaN(ms)) return raw;
   const tehran = new Date(ms + 3.5 * 60 * 60 * 1000);

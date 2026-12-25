@@ -131,19 +131,67 @@ export function jalaliToGregorianIsoDate(jy: number, jm: number, jd: number): st
   return `${gy}-${pad2(gm)}-${pad2(gd)}`;
 }
 
+function normalizeTimestampDigits(input: string): string {
+  return String(input || '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+// Parse ISO-8601 (Z / ±HH:mm) OR naive SQL DATETIME (YYYY-MM-DD HH:mm:ss) strictly using Asia/Tehran (+03:30) for naive strings
+export function parseTimestampToTehranMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const raw = normalizeTimestampDigits(String(iso)).trim();
+  if (!raw || raw.startsWith('0000-00-00')) return null;
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const isoLike = raw.replace(/\//g, '-').replace(' ', 'T');
+  const m = isoLike.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (!m) {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const yyyy = m[1];
+  const mm = m[2].padStart(2, '0');
+  const dd = m[3].padStart(2, '0');
+  const hh = (m[4] || '00').padStart(2, '0');
+  const mi = (m[5] || '00').padStart(2, '0');
+  const ss = (m[6] || '00').padStart(2, '0');
+  const ms = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+03:30`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+// Convert YYYY-MM-DD + HH:mm (Asia/Tehran +03:30) to explicit Tehran ISO-8601 string (zero UTC double conversion)
+export function tehranLocalToIso(gregorianDate: string, timeHHmm: string): string {
+  const gClean = normalizeTimestampDigits(gregorianDate || '').trim().replace(/\//g, '-');
+  const tClean = normalizeTimestampDigits(timeHHmm || '').trim();
+  if (!gClean || !tClean) return '';
+  const gm = gClean.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  const tm = tClean.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/);
+  if (!gm || !tm) return '';
+  const yyyy = gm[1];
+  const mm = gm[2].padStart(2, '0');
+  const dd = gm[3].padStart(2, '0');
+  const hh = pad2(Math.min(23, Math.max(0, Number(tm[1]))));
+  const mi = pad2(Math.min(59, Math.max(0, Number(tm[2]))));
+  const ss = pad2(Math.min(59, Math.max(0, Number(tm[3] ?? 0))));
+  const out = `${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+03:30`;
+  return Number.isNaN(Date.parse(out)) ? '' : out;
+}
+
 // Convert YYYY-MM-DD + HH:mm (Asia/Tehran +03:30) to standard UTC ISO string for accurate server comparisons
 export function tehranLocalToUtcIso(gregorianDate: string, timeHHmm: string): string {
-  if (!gregorianDate || !timeHHmm) return '';
-  const cleanTime = timeHHmm.length === 5 ? `${timeHHmm}:00` : timeHHmm;
-  const d = new Date(`${gregorianDate}T${cleanTime}+03:30`);
+  const tehranIso = tehranLocalToIso(gregorianDate, timeHHmm);
+  if (!tehranIso) return '';
+  const d = new Date(tehranIso);
   if (Number.isNaN(d.getTime())) return '';
   return d.toISOString();
 }
 
 export function utcIsoToTehranParts(iso: string | null | undefined): { gregorianDate: string; jalaliDate: string; time: string } {
-  if (!iso) return { gregorianDate: '', jalaliDate: '', time: '10:00' };
-  const ms = Date.parse(String(iso));
-  if (Number.isNaN(ms)) return { gregorianDate: '', jalaliDate: '', time: '10:00' };
+  const ms = parseTimestampToTehranMs(iso);
+  if (ms === null) return { gregorianDate: '', jalaliDate: '', time: '10:00' };
   const tehran = new Date(ms + 3.5 * 60 * 60 * 1000);
   const gy = tehran.getUTCFullYear();
   const gm = tehran.getUTCMonth() + 1;

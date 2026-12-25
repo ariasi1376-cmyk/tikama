@@ -11,7 +11,7 @@ import {
   jalaliMonthLength,
   jalaliToGregorianIsoDate,
   pad2,
-  tehranLocalToUtcIso,
+  tehranLocalToIso,
 } from '../lib/jalali';
 
 export interface JalaliDateTimeValue {
@@ -107,7 +107,7 @@ export const JalaliDateTimePicker: React.FC<Props> = ({
     const gDate = jalaliToGregorianIsoDate(jy, jm, clampedDay);
     const jDate = formatJalaliString(jy, jm, clampedDay);
     const tStr = `${h}:${m}`;
-    const utcIso = tehranLocalToUtcIso(gDate, tStr);
+    const utcIso = tehranLocalToIso(gDate, tStr);
     onChange({ gregorianDate: gDate, jalaliDate: jDate, time: tStr, utcIso });
   };
 

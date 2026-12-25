@@ -482,6 +482,7 @@ function tikama_handle_public_routes(
         $sessions = tikama_compute_session_fill_stats($pdo, $ev, $sessions);
         $sessions = tikama_attach_session_tags($pdo, $sessions);
         foreach ($sessions as &$s) {
+            $s = tikama_serialize_session_row($s);
             $avail = tikama_evaluate_session_availability($ev, $s, 'online', $cutoff);
             $s['remaining_seats'] = $avail['remaining'];
             $s['can_buy_online'] = $avail['allowed'];
@@ -776,7 +777,7 @@ function tikama_handle_public_routes(
         ];
         $sessListWithStats = tikama_compute_session_fill_stats($pdo, $evObj, [$sess]);
         $sessListWithStats = tikama_attach_session_tags($pdo, $sessListWithStats);
-        $sess = $sessListWithStats[0] ?? $sess;
+        $sess = tikama_serialize_session_row($sessListWithStats[0] ?? $sess);
 
         $cfg = tikama_get_system_config($pdo);
         $cutoff = (int)($cfg['online_sale_cutoff_minutes'] ?? 0);
