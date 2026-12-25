@@ -2020,6 +2020,9 @@ function tikama_handle_admin_events_routes(
             if ($order['status'] === 'paid' || $order['status'] === 'completed') {
                 $pdo->prepare("UPDATE event_sessions SET sold_count = GREATEST(0, CAST(sold_count AS SIGNED) - ?), status = 'on_sale' WHERE id = ?")
                     ->execute([(int)$order['ticket_count'], (int)$order['session_id']]);
+                if (function_exists('tikama_reverse_loyalty_points')) {
+                    tikama_reverse_loyalty_points($pdo, $oId, $note !== '' ? $note : 'بازگشت امتیاز به‌دلیل استرداد یا لغو سفارش', (int)$authUser['id']);
+                }
             }
             $pdo->commit();
             tikama_send_sms_event($pdo, $env, 'order_refunded', (string)$order['buyer_mobile'], ['order_number' => (string)$order['order_number']]);

@@ -70,6 +70,15 @@ import {
   syncEventArchiveStates,
 } from './server/extensions.ts';
 import {
+  awardLoyaltyPointsForOrder,
+  computeEventVerifiedBuyerMap,
+  enrichReviewsForPublic,
+  getEventGalleryImages,
+  getSmartRecommendations,
+  reverseLoyaltyPointsForOrder,
+} from './server/engagementService.ts';
+import { createEngagementRouter } from './server/engagementRoutes.ts';
+import {
   attachSessionFillStats,
   isEventSlugTaken,
   normalizeCustomSlug,
@@ -218,6 +227,7 @@ function removeBrandUploadIfUnused(oldUrl: string | null | undefined) {
 }
 
 app.use(createExtensionsRouter(upload));
+app.use(createEngagementRouter(UPLOADS_DIR));
 
 // Helper: schedule real SMS dispatch after synchronous SQLite transactions commit
 function logSmsDispatch(eventKey: string, recipientMobile: string, vars: Record<string, string | number>) {
@@ -983,14 +993,17 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     )
   );
 
-  const reviews = db
+  const rawReviews = db
     .prepare(
       `SELECT r.*, u.full_name as author_name
        FROM event_reviews r JOIN users u ON u.id = r.user_id
        WHERE r.event_id = ? AND r.status = 'approved'
        ORDER BY r.created_at DESC`
     )
-    .all(event.id);
+    .all(event.id) as any[];
+  const reviews = enrichReviewsForPublic(Number(event.id), rawReviews);
+
+  const galleryImages = getEventGalleryImages(Number(event.id));
 
   const announcements = db
     .prepare(
@@ -1008,17 +1021,13 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     )
     .all(event.id);
 
-  const similarEvents = db
-    .prepare(
-      `SELECT e.id, e.title, e.slug, e.cover_image, e.poster_image, e.venue_name, e.city, e.sale_status,
-              c.name as category_name, c.slug as category_slug
-       FROM events e
-       JOIN categories c ON c.id = e.category_id
-       WHERE e.id != ? AND e.sale_status != 'draft' AND COALESCE(e.is_archived, 0) = 0
-       ORDER BY CASE WHEN e.category_id = ? THEN 0 ELSE 1 END, e.is_featured DESC, e.id DESC
-       LIMIT 4`
-    )
-    .all(event.id, event.category_id);
+  const smartSimilar = getSmartRecommendations({
+    userId: req.authUser?.id || null,
+    excludeEventId: Number(event.id),
+    context: 'similar',
+    limit: 4,
+  });
+  const similarEvents = smartSimilar.items;
 
   let hallMapLayout: Record<string, unknown> | null = null;
   if (typeof event.hall_map_snapshot_json === 'string' && event.hall_map_snapshot_json) {
@@ -1046,6 +1055,7 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     event,
     sessions,
     reviews,
+    galleryImages,
     announcements,
     contentBlocks,
     similarEvents,
@@ -1062,17 +1072,9 @@ app.post('/api/events/:id/reviews', requireAuth, (req, res) => {
     return;
   }
 
-  // Server-authoritative verified buyer check (unforgeable — checks real paid non-guest orders)
-  const paidOrder = db
-    .prepare(
-      `SELECT id FROM orders
-       WHERE event_id = ? AND (user_id = ? OR buyer_mobile = ?)
-         AND status IN ('paid', 'completed') AND COALESCE(is_guest, 0) = 0
-       LIMIT 1`
-    )
-    .get(eventId, req.authUser!.id, req.authUser!.mobile);
-
-  const isVerifiedBuyer = paidOrder ? 1 : 0;
+  // Server-authoritative verified buyer check (unforgeable — checks real paid non-guest non-deleted orders/tickets for exact event_id)
+  const vbMap = computeEventVerifiedBuyerMap(eventId, [req.authUser!.id]);
+  const isVerifiedBuyer = vbMap.get(req.authUser!.id)?.verified ? 1 : 0;
 
   db.prepare(
     `INSERT INTO event_reviews (event_id, user_id, rating, comment, status, is_verified_buyer)
@@ -2103,6 +2105,13 @@ function finalizeOrderSettlementTx(
     restoreIfDeleted: true,
   });
 
+  // Award Loyalty Club points idempotently ONLY on definitive paid settlement
+  try {
+    awardLoyaltyPointsForOrder(orderId, actorUser?.id || null);
+  } catch {
+    // never block ticket issuance if loyalty hook encounters a secondary error
+  }
+
   return { failed: false, verified: true, refId, order: db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId), tickets: issuedTickets };
 }
 
@@ -2453,6 +2462,7 @@ app.post('/api/admin/payments/transactions/:id/reverse', requireSuperAdmin, asyn
         Number(txRow.ticket_count || 0),
         txRow.session_id
       );
+      reverseLoyaltyPointsForOrder(txRow.order_id, 'بازگشت امتیاز به‌دلیل برگشت تراکنش بانکی', req.authUser!.id);
     } else if (txRow.order_status === 'pending_payment') {
       db.prepare(`UPDATE orders SET status = 'cancelled' WHERE id = ?`).run(txRow.order_id);
     }
@@ -3980,11 +3990,16 @@ app.post('/api/admin/orders/:id/refund', requireSuperAdmin, (req, res) => {
       // Release seats back to available
       db.prepare(`UPDATE hall_seats SET status = 'available', order_id = NULL WHERE order_id = ?`).run(orderId);
 
-      // Decrement sold_count if order was paid
+      // Decrement sold_count if order was paid & reverse awarded loyalty points
       if (order.status === 'paid' || order.status === 'completed') {
         db.prepare(`UPDATE event_sessions SET sold_count = MAX(0, sold_count - ?), status = 'on_sale' WHERE id = ?`).run(
           order.ticket_count,
           order.session_id
+        );
+        reverseLoyaltyPointsForOrder(
+          orderId,
+          actionType === 'refunded' ? 'بازگشت امتیاز به‌دلیل استرداد سفارش' : 'بازگشت امتیاز به‌دلیل لغو سفارش',
+          req.authUser!.id
         );
       }
 

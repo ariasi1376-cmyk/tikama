@@ -1094,8 +1094,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
-  ('app_version', '4.4.2'),
-  ('schema_version', '2026.12.24-v44'),
+  ('app_version', '4.5.0'),
+  ('schema_version', '2026.12.25-v45'),
   ('timezone', 'Asia/Tehran'),
   ('default_site_fee_percent', '5');
 
@@ -1311,7 +1311,7 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
   ]);
 
   const lines: string[] = [
-    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.24-v44)',
+    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.25-v45)',
     '-- Idempotent upgrade across all tables, columns, and indexes (MySQL 8.0+ / MariaDB 10.6+)',
     'SET NAMES utf8mb4;',
     'SET FOREIGN_KEY_CHECKS = 0;',
@@ -1403,10 +1403,8 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
   lines.push(...idxBlocks);
   lines.push('');
   lines.push(
-    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.24-v44') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
-  );
-  lines.push(
-    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.4.2') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
+    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.25-v45') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);",
+    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.5.0') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
   );
   lines.push('SET FOREIGN_KEY_CHECKS = 1;');
 
@@ -1420,6 +1418,217 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
 
 const SCHEMA_SYNC_BUNDLE = buildFullSchemaSyncSql();
 const MYSQL_MIGRATION_003_SQL = SCHEMA_SYNC_BUNDLE.sql;
+
+const MYSQL_MIGRATION_004_SQL = `-- ============================================================================
+-- TIKAMA v4.5.0 — Additive Engagement Schema (2026.12.25-v45)
+-- Loyalty Club, Smart Recommendations, Nested Review Replies & Reports,
+-- Dedicated Per-Event Gallery, and Web Push / In-App Notification Preferences.
+-- Strictly non-destructive (CREATE TABLE IF NOT EXISTS + INSERT IGNORE only).
+-- ============================================================================
+SET NAMES utf8mb4;
+SET FOREIGN_KEY_CHECKS = 0;
+
+CREATE TABLE IF NOT EXISTS loyalty_tiers (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  slug VARCHAR(64) NOT NULL UNIQUE,
+  name_fa VARCHAR(120) NOT NULL,
+  min_points INT NOT NULL DEFAULT 0,
+  discount_percent DECIMAL(5,2) NOT NULL DEFAULT 0,
+  badge_color VARCHAR(32) NOT NULL DEFAULT '#B87333',
+  description TEXT,
+  perks_json LONGTEXT,
+  sort_order INT NOT NULL DEFAULT 0,
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS loyalty_accounts (
+  user_id BIGINT UNSIGNED PRIMARY KEY,
+  points_balance INT NOT NULL DEFAULT 0,
+  lifetime_points_earned INT NOT NULL DEFAULT 0,
+  lifetime_points_spent INT NOT NULL DEFAULT 0,
+  current_tier_id BIGINT UNSIGNED NULL,
+  tier_updated_at DATETIME NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_loyalty_acct_tier (current_tier_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS loyalty_transactions (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT UNSIGNED NOT NULL,
+  order_id BIGINT UNSIGNED NULL,
+  tx_type VARCHAR(32) NOT NULL,
+  points_delta INT NOT NULL,
+  balance_after INT NOT NULL DEFAULT 0,
+  amount_toman_basis BIGINT NOT NULL DEFAULT 0,
+  description TEXT,
+  idempotency_key VARCHAR(160) NULL UNIQUE,
+  actor_user_id BIGINT UNSIGNED NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_loyalty_tx_user (user_id, created_at),
+  INDEX idx_loyalty_tx_order (order_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS loyalty_tier_history (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT UNSIGNED NOT NULL,
+  from_tier_id BIGINT UNSIGNED NULL,
+  to_tier_id BIGINT UNSIGNED NULL,
+  points_at_change INT NOT NULL DEFAULT 0,
+  reason TEXT,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_loyalty_hist_user (user_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS event_views (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  event_id BIGINT UNSIGNED NOT NULL,
+  user_id BIGINT UNSIGNED NULL,
+  visitor_key VARCHAR(96) NOT NULL DEFAULT '',
+  source VARCHAR(32) NOT NULL DEFAULT 'direct',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_event_views_ev (event_id, created_at),
+  INDEX idx_event_views_user (user_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS recommendation_events (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT UNSIGNED NULL,
+  visitor_key VARCHAR(96) NOT NULL DEFAULT '',
+  event_id BIGINT UNSIGNED NOT NULL,
+  context VARCHAR(24) NOT NULL DEFAULT 'home',
+  action VARCHAR(24) NOT NULL DEFAULT 'impression',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_rec_events_ev (event_id, action, created_at),
+  INDEX idx_rec_events_ctx (context, action, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS review_replies (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  review_id BIGINT UNSIGNED NOT NULL,
+  parent_reply_id BIGINT UNSIGNED NULL,
+  depth TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  user_id BIGINT UNSIGNED NULL,
+  author_name VARCHAR(120) NOT NULL,
+  body TEXT NOT NULL,
+  is_admin_reply TINYINT(1) NOT NULL DEFAULT 0,
+  status VARCHAR(24) NOT NULL DEFAULT 'pending',
+  moderated_by_user_id BIGINT UNSIGNED NULL,
+  moderated_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_review_replies_rev (review_id, status),
+  INDEX idx_review_replies_parent (parent_reply_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS review_reports (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  target_type VARCHAR(16) NOT NULL,
+  target_id BIGINT UNSIGNED NOT NULL,
+  reporter_user_id BIGINT UNSIGNED NOT NULL,
+  reason VARCHAR(160) NOT NULL,
+  details TEXT,
+  status VARCHAR(24) NOT NULL DEFAULT 'pending',
+  resolved_by_user_id BIGINT UNSIGNED NULL,
+  resolution_note TEXT,
+  resolved_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_review_report_dedup (target_type, target_id, reporter_user_id),
+  INDEX idx_review_reports_status (status, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS event_gallery_images (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  event_id BIGINT UNSIGNED NOT NULL,
+  image_url VARCHAR(500) NOT NULL,
+  caption VARCHAR(300) NOT NULL DEFAULT '',
+  alt_text VARCHAR(300) NOT NULL DEFAULT '',
+  sort_order INT NOT NULL DEFAULT 0,
+  file_size_bytes INT UNSIGNED NOT NULL DEFAULT 0,
+  mime_type VARCHAR(64) NOT NULL DEFAULT '',
+  uploaded_by_user_id BIGINT UNSIGNED NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_gallery_event (event_id, sort_order)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT UNSIGNED NULL,
+  visitor_key VARCHAR(96) NOT NULL DEFAULT '',
+  endpoint VARCHAR(500) NOT NULL UNIQUE,
+  p256dh VARCHAR(255) NOT NULL,
+  auth_key VARCHAR(255) NOT NULL,
+  user_agent VARCHAR(300) NOT NULL DEFAULT '',
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_push_sub_user (user_id, is_active)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS user_notification_preferences (
+  user_id BIGINT UNSIGNED PRIMARY KEY,
+  push_enabled TINYINT(1) NOT NULL DEFAULT 0,
+  new_events TINYINT(1) NOT NULL DEFAULT 1,
+  order_updates TINYINT(1) NOT NULL DEFAULT 1,
+  session_reminders TINYINT(1) NOT NULL DEFAULT 1,
+  promotions TINYINT(1) NOT NULL DEFAULT 0,
+  loyalty_updates TINYINT(1) NOT NULL DEFAULT 1,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS push_notifications (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  body TEXT NOT NULL,
+  url VARCHAR(500) NOT NULL DEFAULT '/',
+  category VARCHAR(32) NOT NULL DEFAULT 'general',
+  audience VARCHAR(32) NOT NULL DEFAULT 'all',
+  target_tier_slug VARCHAR(64) NOT NULL DEFAULT '',
+  target_event_id BIGINT UNSIGNED NULL,
+  target_user_id BIGINT UNSIGNED NULL,
+  status VARCHAR(24) NOT NULL DEFAULT 'sent',
+  recipients_count INT UNSIGNED NOT NULL DEFAULT 0,
+  web_push_sent_count INT UNSIGNED NOT NULL DEFAULT 0,
+  created_by_user_id BIGINT UNSIGNED NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_push_notif_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS user_notifications (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id BIGINT UNSIGNED NOT NULL,
+  push_notification_id BIGINT UNSIGNED NULL,
+  category VARCHAR(32) NOT NULL DEFAULT 'general',
+  title VARCHAR(200) NOT NULL,
+  body TEXT NOT NULL,
+  url VARCHAR(500) NOT NULL DEFAULT '/',
+  dedup_key VARCHAR(160) NULL,
+  is_read TINYINT(1) NOT NULL DEFAULT 0,
+  read_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_user_notif_dedup (user_id, dedup_key),
+  INDEX idx_user_notif_inbox (user_id, is_read, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT IGNORE INTO loyalty_tiers (slug, name_fa, min_points, discount_percent, badge_color, description, perks_json, sort_order, is_active) VALUES
+  ('bronze', 'برنزی', 0, 0, '#B87333', 'سطح پایه باشگاه مشتریان تیکاما', '["کسب امتیاز با هر خرید موفق","نمایش نشان سطح کاربری در دیدگاه‌ها"]', 1, 1),
+  ('silver', 'نقره‌ای', 500, 3, '#94A3B8', 'عضویت نقره‌ای با مزایای ویژه', '["۳٪ تخفیف ویژه اعضای نقره‌ای","اطلاع‌رسانی زودهنگام رویدادهای جدید","اولویت در پشتیبانی آنلاین"]', 2, 1),
+  ('gold', 'طلایی', 1500, 6, '#EAB308', 'عضویت طلایی با امتیازات برتر', '["۶٪ تخفیف ویژه اعضای طلایی","دسترسی اولویت‌دار به سانس‌های ویژه","پیشنهادهای اختصاصی رویدادها"]', 3, 1),
+  ('vip', 'VIP', 4000, 10, '#3B6BFF', 'بالاترین سطح باشگاه مشتریان تیکاما', '["۱۰٪ تخفیف دائمی VIP","پشتیبانی اختصاصی و سریع","اطلاع‌رسانی اختصاصی رویدادهای ویژه و جشنواره‌ها"]', 4, 1);
+
+INSERT IGNORE INTO system_config (config_key, config_value) VALUES
+  ('loyalty_enabled', '1'),
+  ('loyalty_toman_per_point', '10000'),
+  ('loyalty_points_per_unit', '1'),
+  ('loyalty_min_order_toman', '0'),
+  ('loyalty_allow_tier_discount', '1'),
+  ('recs_enabled', '1'),
+  ('reviews_auto_approve_replies', '0'),
+  ('app_version', '4.5.0'),
+  ('schema_version', '2026.12.25-v45');
+
+SET FOREIGN_KEY_CHECKS = 1;
+`;
 
 const PHP_INSTALLER_INDEX = `<?php
 /**
@@ -2049,7 +2258,8 @@ function checkServerRequirements(string $rootDir): array
 
     $schemaPresent = is_file($rootDir . '/database/migrations/001_tikama_schema.sql')
         && is_file($rootDir . '/database/migrations/002_tikama_parity_and_errors.sql')
-        && is_file($rootDir . '/database/migrations/003_tikama_full_schema_sync.sql');
+        && is_file($rootDir . '/database/migrations/003_tikama_full_schema_sync.sql')
+        && is_file($rootDir . '/database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql');
     $frontendPresent = is_file($rootDir . '/public/index.html');
     $apiPresent = is_file($rootDir . '/api/index.php');
     $envExists = is_file($rootDir . '/.env');
@@ -2068,7 +2278,7 @@ function checkServerRequirements(string $rootDir): array
         ['label' => 'فضای آزاد دیسک (حداقل ۵۰ مگابایت)', 'ok' => $freeMb >= 50 || $freeBytes === false, 'value' => $freeBytes === false ? 'نامشخص' : "{$freeMb} MB", 'required' => true],
         ['label' => 'گواهی امنیتی SSL (HTTPS)', 'ok' => $isHttps, 'value' => $isHttps ? 'HTTPS فعال' : 'HTTP (توصیه به فعال‌سازی SSL)', 'required' => false],
         ['label' => 'وضعیت فایل پیکربندی قبلی (.env)', 'ok' => !$envExists, 'value' => $envExists ? 'فایل .env موجود است (نصب مجدد نیازمند تأیید است)' : 'نصب تازه', 'required' => false],
-        ['label' => 'فایل‌های هسته بسته (Schema 001..003 / Public / API)', 'ok' => $schemaPresent && $frontendPresent && $apiPresent, 'value' => ($schemaPresent && $frontendPresent && $apiPresent) ? 'کامل (' . h(basename($rootDir)) . ')' : 'ناقص', 'required' => true],
+        ['label' => 'فایل‌های هسته بسته (Schema 001..004 / Public / API)', 'ok' => $schemaPresent && $frontendPresent && $apiPresent, 'value' => ($schemaPresent && $frontendPresent && $apiPresent) ? 'کامل (' . h(basename($rootDir)) . ')' : 'ناقص', 'required' => true],
     ];
 
     $allRequiredOk = true;
@@ -2666,8 +2876,8 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             @mkdir($storageDir, 0755, true);
             $lockData = json_encode([
                 'installed_at' => date('c'),
-                'version' => '4.4.2',
-                'schema_version' => '2026.12.24-v44',
+                'version' => '4.5.0',
+                'schema_version' => '2026.12.25-v45',
                 'php_version' => PHP_VERSION,
                 'tables_count' => $tablesCount,
             ], JSON_UNESCAPED_UNICODE);
@@ -3698,41 +3908,38 @@ function buildChangelogText(builtAtIso: string): string {
 ====================================================================
 
 تاریخ انتشار این نسخه: ${builtAtIso}
-نسخه فعلی: 4.4.2
-نسخه اسکیمای دیتابیس: 2026.12.24-v44
+نسخه فعلی: 4.5.0
+نسخه اسکیمای دیتابیس: 2026.12.25-v45
+
+--------------------------------------------------------------------
+نسخه 4.5.0 — باشگاه مشتریان، پیشنهاد هوشمند، PWA، دیدگاه پیشرفته و گالری اختصاصی
+--------------------------------------------------------------------
+- باشگاه مشتریان (Loyalty Club):
+  * اختصاص امتیاز خودکار پس از تسویه قطعی سفارش پرداخت‌شده (Node.js و PHP 8.2)، جلوگیری از ثبت تکراری (UNIQUE idempotency_key) و بازگشت خودکار امتیاز در استرداد یا لغو.
+  * سطوح قابل مدیریت (برنزی، نقره‌ای، طلایی، VIP)، درصد تخفیف/مزایا، نرخ تبدیل مبلغ به امتیاز، تنظیم دستی امتیاز توسط مدیر و تاریخچه ارتقا/تراکنش‌ها.
+  * تب اختصاصی «باشگاه مشتریان» در حساب کاربری با نوار پیشرفت سطح و پنل کامل مدیریت در Super Admin.
+- پیشنهاد هوشمند رویدادها (بدون وابستگی به سرویس AI خارجی):
+  * موتور رتبه‌بندی مبتنی بر دیتابیس (بازدیدها، خریدها، علاقه‌مندی‌ها و دسته‌بندی‌ها) با حذف رویدادهای پیش‌نویس، بایگانی، تمام‌شده و سانس‌های شروع‌شده/تکمیل‌ظرفیت.
+  * نمایش در صفحه اصلی («پیشنهاد تیکاما برای شما») و صفحه رویداد («رویدادهای مشابه») + ثبت آمار نمایش/کلیک/CTR در پنل ادمین.
+- PWA و اعلان‌ها (Push Notifications):
+  * افزودن manifest.webmanifest راست‌به‌چپ، آیکون‌های PNG واقعی (192، 512، maskable 512، apple-touch-icon 180) و icon.svg، Service Worker با بای‌پس کامل مسیرهای حساس (/api/*, /install/*, /uploads/*, /payment*, /checkout*, /salers, /scanner) و صفحه آفلاین فارسی.
+  * دکمه نصب PWA (شامل راهنمای iOS Safari)، نشانگر آفلاین، میانبرهای حساب کاربری، صندوق اعلان‌ها و ترجیحات opt-in کاربر، و ارسال هدفمند اعلان از پنل ادمین.
+  * پیکربندی اختیاری کلیدهای Web Push (VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT) فقط در .env سمت سرور؛ در نبود کلیدها سیستم به‌صورت ایمن در حالت اعلان درون‌برنامه‌ای فعال می‌ماند.
+- ارتقای سیستم دیدگاه‌ها و گالری اختصاصی رویدادها:
+  * دو نشان مستقل و تأییدشده توسط Backend برای هر دیدگاه/پاسخ: سطح وفاداری + نشان «خریدار» فقط برای سفارش پرداخت‌شده غیردرجه‌مهمان و مستردنشده همان رویداد.
+  * پاسخ‌های تودرتو (حداکثر ۲ سطح)، پاسخ رسمی مدیر، گزارش تخلف با جلوگیری از ثبت تکراری و تب‌های مدیریت در Super Admin.
+  * گالری اختصاصی هر رویداد با جدول event_gallery_images، آپلود چندتایی با بررسی نوع واقعی فایل (magic-bytes)، ویرایش کپشن/Alt، مرتب‌سازی، حذف، Lightbox تمام‌صفحه با کلیدهای جهت/ESC و سوایپ موبایل (مخفی هنگام نبود تصویر).
+- افزودن Migration افزایشی database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql (۱۳ جدول جدید، بدون DROP/TRUNCATE).
 
 --------------------------------------------------------------------
 نسخه 4.4.2 — حذف دقیق سانس‌های شروع‌شده و همگام‌سازی شمارش معکوس با ساعت سرور (Asia/Tehran)
 --------------------------------------------------------------------
-- حذف خودکار و دقیق تمام سانس‌هایی که زمان شروع آن‌ها (session_date + start_time در منطقه زمانی Asia/Tehran) فرا رسیده است از تمام صفحات عمومی (Node.js و PHP 8.2):
-  * GET /api/events/:idOrSlug (نمایش فقط سانس‌های آینده؛ پارامتر include_started=1 صرفاً برای کارکنان احراز هویت‌شده از جمله اسکنر ورودی)
-  * GET /api/catalog و GET /api/events/search (محاسبه ظرفیت باقی‌مانده، تعداد سانس فعال و تاریخ آخرین سانس بر اساس سانس‌های آینده)
-  * GET /api/bestsellers (حذف سانس‌های شروع‌شده در حالت sessions و انتخاب نزدیک‌ترین سانس آینده در حالت events)
-  * GET /api/sessions/:id/seats (رد دسترسی عمومی به سانس شروع‌شده با خطای 403 و کد SESSION_STARTED)
-- مسدودسازی قطعی خرید آنلاین پس از شروع سانس در Backend (Node.js و PHP 8.2) حتی زمانی که cutoff_minutes برابر 0 باشد.
-- بازطراحی شمارش معکوس و فعال‌سازی فروش زمان‌بندی‌شده (sale_starts_at):
-  * دقت میلی‌ثانیه‌ای در Backend (server_now_ms، remaining_ms، sale_starts_at_ms، session_start_ms، has_started) و استفاده از Asia/Tehran در PHP (DateTimeImmutable + microtime).
-  * همگام‌سازی Frontend با لنگر یکنواخت performance.now() متصل به ساعت سرور؛ تغییر ساعت گوشی/کامپیوتر کاربر حین باز بودن صفحه هیچ اثری روی شمارش معکوس یا فعال‌سازی سانس ندارد.
-  * تیک پیوسته 250ms و محاسبه Math.ceil(remainingMs / 1000) تا سانس حتی یک ثانیه یا یک میلی‌ثانیه زودتر فعال نشود.
-  * غیرفعال بودن کامل دکمه سانس‌های زمان‌بندی‌شده تا زمان رسیدن دقیق به ساعت شروع و تأیید مجدد سرور.
-  * حذف آنی سانس از لیست نمایش و خروج امن از صفحه انتخاب صندلی دقیقاً در لحظه رسیدن به زمان شروع سانس (بدون نیاز به Refresh).
-  * بازهمگام‌سازی خودکار ساعت سرور هنگام بازگشت به تب (visibilitychange).
-- حفظ کامل تمام اصلاحات نسخه 4.4.1 (رفع HTTP 409 و لاگ storage/installer.log) و 4.4.0 (اسکیمای 61 جدول و 879 ستون).
+- حذف خودکار و دقیق تمام سانس‌های شروع‌شده از APIهای عمومی، مسدودسازی خرید پس از شروع و شمارش معکوس یکنواخت با لنگر performance.now().
 
 --------------------------------------------------------------------
 نسخه 4.4.1 — رفع ریشه‌ای خطای HTTP 409 و عدم ایجاد storage/installer.log
 --------------------------------------------------------------------
-- حذف کامل پاسخ HTTP 409 از مراحل save_db و create_admin و جایگزینی با HTTP 200 دارای ok=false و code=CONFIRM_EXISTING_DB / CONFIRM_EXISTING_ADMIN.
-- افزودن JSON_INVALID_UTF8_SUBSTITUTE، بررسی خروجی json_encode، و ارسال هدرهای Content-Length و X-Tikama-Request-Id در tikama_json.
-- بازطراحی لاگ‌گیری storage/installer.log با آزمون واقعی ایجاد در مرحله ۱، Fallback به sys_get_temp_dir و error_log، شناسه REQ-XXXXXXXX و سانسور کامل رمز عبور.
-- اصلاح تشخیص env_exists در test_db، استفاده از مسیر کامل index.php برای POST، و نمایش جزئیات فنی ایمن خطای PDO.
-
---------------------------------------------------------------------
-نسخه 4.4.0 — همگام‌سازی کامل نصاب cPanel با تغییرات هسته (v44)
---------------------------------------------------------------------
-- همگام‌سازی کامل 61 جدول، 879 ستون و 26 ایندکس صریح MariaDB / MySQL بدون دستورات مخرب DROP TABLE یا TRUNCATE.
-- گسترش بررسی ستون‌های Sentinel به 20 ستون حیاتی نسخه v44 در هر دو سمت PHP API و ویزارد نصب.
-- افزودن uploads/.htaccess برای مسدودسازی اجرای PHP در پوشه آپلودها و پشتیبان‌گیری خودکار از .env قبلی.
+- حذف کامل پاسخ HTTP 409 از مراحل save_db و create_admin و بازطراحی لاگ‌گیری storage/installer.log با سانسور رمز عبور.
 `;
 }
 
@@ -3741,24 +3948,22 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.4.2
-نسخه اسکیمای دیتابیس: 2026.12.24-v44
+نسخه برنامه: 4.5.0
+نسخه اسکیمای دیتابیس: 2026.12.25-v45
 زمان ساخت بسته: ${builtAtIso}
-آمار دقیق اسکیمای MariaDB / MySQL:
-  - تعداد جداول: ${SCHEMA_SYNC_BUNDLE.tablesCount} جدول (InnoDB / utf8mb4_unicode_ci)
-  - تعداد کل ستون‌ها در Migrationها: ${SCHEMA_SYNC_BUNDLE.columnsCount} ستون
-  - تعداد Indexهای صریح همگام‌سازی‌شده: ${SCHEMA_SYNC_BUNDLE.indexesCount} ایندکس
-  - فایل‌های PHP API بسته‌بندی‌شده: ${phpApiCount} فایل
+آمار اسکیمای MariaDB / MySQL:
+  - جداول پایه + همگام‌سازی v44: ${SCHEMA_SYNC_BUNDLE.tablesCount} جدول (InnoDB / utf8mb4_unicode_ci)
+  - جداول افزایشی v45 (Migration 004): ۱۳ جدول جدید (مجموع ۷۴ جدول)
+  - تعداد کل ستون‌های Migration 001..003: ${SCHEMA_SYNC_BUNDLE.columnsCount} ستون
+  - فایل‌های PHP API بسته‌بندی‌شده: ${phpApiCount} فایل (شامل api/routes_engagement.php)
   - آداپتورهای Tikama Connect: ${connectCount} فایل
   - فونت‌های فارسی PDF (Vazirmatn): ${fontsCount} فایل
-  - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس' : 'یافت نشد (فقط نسخه جایگزین README)'}
+  - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس (شامل manifest و sw.js و آیکون‌های PWA)' : 'یافت نشد (فقط نسخه جایگزین README)'}
 
-تغییرات کلیدی نسخه 4.4.2 (حذف سانس‌های شروع‌شده + شمارش معکوس دقیق با ساعت سرور Asia/Tehran):
-- حذف دقیق سانس‌های شروع‌شده از تمام APIهای عمومی (Node.js و PHP 8.2) و حذف آنی در رابط کاربری دقیقاً در لحظه شروع اجرا (Asia/Tehran).
-- مسدودسازی قطعی خرید آنلاین برای سانس‌های شروع‌شده حتی با cutoff_minutes = 0 و مسدودسازی سانس‌های زمان‌بندی‌شده تا آخرین میلی‌ثانیه قبل از شروع فروش.
-- بازطراحی شمارش معکوس Frontend با لنگر یکنواخت performance.now() متصل به server_now_ms (کاملاً مصون از تغییر ساعت سیستم کاربر) و تأیید مجدد سرور هنگام صفر شدن.
-- حفظ کامل اصلاحات نسخه 4.4.1 (حذف HTTP 409 و بازطراحی لاگ storage/installer.log با سانسور رمز عبور).
-- نصب کامل تحت مرورگر بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL، با محافظت از نصب مجدد ناخواسته و جلوگیری از حذف اطلاعات قبلی.
+نیازهای پیکربندی خارجی برای Web Push واقعی مرورگر:
+- برای تحویل اعلان واقعی مرورگر، باید سه متغیر VAPID_PUBLIC_KEY، VAPID_PRIVATE_KEY و VAPID_SUBJECT (به‌صورت mailto:...) را در فایل .env سمت سرور تنظیم کنید و HTTPS فعال باشد.
+- کلید VAPID_PRIVATE_KEY هرگز در فرانت‌اند یا پاسخ‌های API نمایش داده نمی‌شود.
+- در صورت خالی بودن کلیدهای VAPID، اعلان‌ها بدون خطا در صندوق درون‌برنامه‌ای (In-App Inbox) ذخیره و نمایش داده می‌شوند.
 
 ساختار فایل‌های داخل پکیج:
 - install/index.php و install/.htaccess
@@ -3766,12 +3971,13 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 - public/install/index.php و public/install/.htaccess
 - public/.htaccess
 - storage/.htaccess و uploads/.htaccess
-- public/index.html و public/assets/* (شامل قالب رسمی بلیت T)
-- api/*.php (${phpApiCount} فایل REST API خالص PHP 8.2)
+- public/index.html، public/manifest.webmanifest، public/sw.js، public/icon.svg، public/pwa-*.png، public/apple-touch-icon.png و public/assets/*
+- api/*.php (${phpApiCount} فایل REST API خالص PHP 8.2 شامل routes_engagement.php)
 - src/Connect/* (${connectCount} فایل آداپتور پرداخت و پیامک)
 - database/migrations/001_tikama_schema.sql
 - database/migrations/002_tikama_parity_and_errors.sql
 - database/migrations/003_tikama_full_schema_sync.sql
+- database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql
 - server/fonts/* (${fontsCount} فایل فونت PDF)
 - .htaccess و cron/sync_archive_states.php
 - README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt و TEST-REPORT.txt و CHANGELOG.txt
@@ -3784,30 +3990,33 @@ function buildTestReportText(builtAtIso: string, distIncluded: boolean, entriesC
 گزارش واقعی تست و بررسی فنی بسته نصاب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه: 4.4.2 | اسکیما: 2026.12.24-v44
+نسخه: 4.5.0 | اسکیما: 2026.12.25-v45
 زمان ساخت: ${builtAtIso}
 تعداد فایل‌های داخل ZIP: ${entriesCount} فایل
 فرانت‌اند dist/ شامل شده: ${distIncluded ? 'بله' : 'خیر'}
 
 توجه صادقانه درباره محدودیت محیط ساخت:
-در این کانتینر (Google AI Studio)، ابزارهای خط فرمان php، mysql و mariadb نصب نیستند.
-بنابراین تست‌های نیازمند اجرای واقعی PHP 8.2 یا MariaDB 10.6+ در این محیط قابل اجرا نبوده
-و صریحاً در بخش «اجرانشده» فهرست شده‌اند. هیچ تست اجرانشده‌ای به‌عنوان موفق گزارش نمی‌شود.
+در این کانتینر، ابزارهای خط فرمان php، mysql و mariadb نصب نیستند و کلیدهای واقعی VAPID نیز تنظیم نشده‌اند.
+بنابراین موارد وابسته به اجرای واقعی PHP 8.2، MariaDB/cPanel یا ارسال واقعی Web Push مرورگر
+صریحاً در بخش «اجرانشده» فهرست شده‌اند.
 
 ۱. بررسی‌های واقعاً اجراشده (Verified in Build Environment):
-- [PASS] کامپایل TypeScript (tsc --noEmit) و بیلد فرانت‌اند (dist/index.html و دارایی‌های hashed).
-- [PASS] تست خودکار منطق زمان‌بندی در Node.js (حذف سانس شروع‌شده، نمایش سانس آینده، غیرفعال بودن ۱ ثانیه و ۱ میلی‌ثانیه قبل از شروع، فعال‌سازی دقیق در زمان شروع، و مقاومت لنگر performance.now در برابر تغییر ساعت سیستم).
-- [PASS] بررسی تراز ساختاری (brace/paren/bracket/quote/heredoc) روی تمام فایل‌های PHP هسته و ویزارد نصب.
-- [PASS] بررسی نحو JavaScript داخلی ویزارد نصب با node --check و نبود پاسخ HTTP 409 در install/index.php.
-- [PASS] بررسی نبود دستورات مخرب DROP TABLE یا TRUNCATE در تمام فایل‌های Migration.
-- [PASS] بررسی سلامت هر دو فایل ZIP (testzip)، هش SHA-256 و تطبیق بایت‌به‌بایت dist->public و php_api->api.
-- [PASS] حفظ کامل دیتابیس واقعی SQLite محیط توسعه و نسخه پشتیبان.
+- [PASS] کامپایل TypeScript، بررسی ESLint و بیلد کامل فرانت‌اند (dist/ شامل manifest.webmanifest، sw.js و آیکون‌های PWA).
+- [PASS] تست خودکار Node.js روی کپی ایزوله SQLite (بدون دست‌زدن به دیتابیس واقعی):
+  * کسب امتیاز باشگاه مشتریان فقط پس از تسویه پرداخت، عدم ثبت در سفارش ناموفق/درانتظار/مهمان، idempotency، ارتقای سطح و بازگشت امتیاز در استرداد.
+  * دو نشان مستقل دیدگاه (سطح وفاداری + «خریدار» دقیقاً فقط برای سفارش پرداخت‌شده همان رویداد).
+  * محدودیت عمق پاسخ‌های تودرتو (حداکثر ۲ سطح) و جلوگیری از گزارش تخلف تکراری.
+  * پیشنهاد هوشمند رویدادها (حذف رویدادهای پیش‌نویس/بایگانی/تکمیل‌ظرفیت و سانس‌های شروع‌شده، بدون افشای اطلاعات شخصی).
+  * جداسازی گالری اختصاصی به ازای هر رویداد و همگام‌سازی gallery_json.
+- [PASS] بررسی نحو JavaScript داخلی ویزارد نصب و public/sw.js با node --check و نبود پاسخ HTTP 409.
+- [PASS] بررسی نبود دستورات مخرب DROP TABLE یا TRUNCATE در تمام فایل‌های Migration (001 تا 004).
+- [PASS] بررسی سلامت هر دو فایل ZIP (CRC)، هش SHA-256 و تطبیق کامل dist->public و php_api->api (شامل routes_engagement.php).
 
-۲. تست‌های اجرانشده در این محیط (NOT RUN — Requires Real cPanel / PHP 8.2 / MariaDB):
+۲. تست‌های اجرانشده در این محیط (NOT RUN — Requires External Environment):
 - [NOT RUN] php -l (تأیید رسمی Syntax parser خود PHP 8.2).
-- [NOT RUN] اجرای واقعی ویزارد ۶ مرحله‌ای install/index.php روی Apache / LiteSpeed + PHP-FPM.
-- [NOT RUN] اجرای واقعی 001/002/003 SQL روی موتور واقعی MariaDB 10.6+ یا MySQL 8.0+.
-- [NOT RUN] تست واقعی قوانین mod_rewrite و .htaccess روی هاست cPanel مقصد.
+- [NOT RUN] اجرای واقعی ویزارد نصب روی Apache / LiteSpeed + PHP-FPM و cPanel.
+- [NOT RUN] اجرای واقعی Migration 001..004 روی MariaDB 10.6+ یا MySQL 8.0+.
+- [NOT RUN] ارسال واقعی اعلان Web Push به مرورگر نهایی (نیازمند کلیدهای VAPID_* و HTTPS واقعی).
 - [NOT RUN] تست واقعی اتصال SSL درگاه‌های پرداخت شاپرکی و وب‌سرویس‌های پیامکی.
 - [NOT RUN] تست واقعی Cron Job هر ۵ دقیقه روی cPanel.
 
@@ -3986,6 +4195,7 @@ export async function buildCpanelInstallerZip(): Promise<{
     { name: 'database/migrations/001_tikama_schema.sql', data: Buffer.from(MYSQL_MIGRATION_SQL, 'utf8') },
     { name: 'database/migrations/002_tikama_parity_and_errors.sql', data: Buffer.from(MYSQL_MIGRATION_002_SQL, 'utf8') },
     { name: 'database/migrations/003_tikama_full_schema_sync.sql', data: Buffer.from(MYSQL_MIGRATION_003_SQL, 'utf8') },
+    { name: 'database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql', data: Buffer.from(MYSQL_MIGRATION_004_SQL, 'utf8') },
     { name: 'wordpress-bridge/tikama-bridge.php', data: Buffer.from(WP_BRIDGE_PLUGIN, 'utf8') },
     { name: '.htaccess', data: Buffer.from(CPANEL_HTACCESS, 'utf8') },
     { name: 'cron/sync_archive_states.php', data: Buffer.from(CPANEL_CRON_PHP, 'utf8') },

@@ -43,6 +43,10 @@ import {
   statusLabelFa,
   toPersianDigits,
 } from '../lib/api';
+import { getOrCreateVisitorKey } from '../hooks/usePWAInstall';
+import { EventGalleryLightbox, type EventGalleryImage } from './EventGalleryLightbox';
+import { EventReviewsSection, type UpgradedReviewItem } from './EventReviewsSection';
+import { RecommendedEventsSection } from './RecommendedEventsSection';
 import { formatJalaliWeekdayDate } from '../lib/jalali';
 import type {
   AuthUser,
@@ -209,7 +213,8 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   );
   const [event, setEvent] = useState<EventItem | null>(null);
   const [sessions, setSessions] = useState<EventSession[]>([]);
-  const [reviews, setReviews] = useState<ReviewItem[]>([]);
+  const [reviews, setReviews] = useState<UpgradedReviewItem[]>([]);
+  const [galleryImages, setGalleryImages] = useState<EventGalleryImage[]>([]);
   const [announcements, setAnnouncements] = useState<EventAnnouncement[]>([]);
   const [contentBlocks, setContentBlocks] = useState<EventContentBlock[]>([]);
   const [similarEvents, setSimilarEvents] = useState<EventItem[]>([]);
@@ -335,7 +340,8 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
         redirect_to?: string;
         event: EventItem;
         sessions: EventSession[];
-        reviews: ReviewItem[];
+        reviews: UpgradedReviewItem[];
+        galleryImages?: EventGalleryImage[];
         announcements?: EventAnnouncement[];
         contentBlocks?: EventContentBlock[];
         similarEvents?: EventItem[];
@@ -379,9 +385,19 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     setEvent(evData.event);
     setSessions(publicOnlySessions);
     setReviews(evData.reviews || []);
+    setGalleryImages(Array.isArray(evData.galleryImages) ? evData.galleryImages : []);
     setAnnouncements(evData.announcements || []);
     setContentBlocks(evData.contentBlocks || []);
     setSimilarEvents(evData.similarEvents || []);
+    // Record real view signal for smart recommendations (lightweight, rate-limited)
+    if (evData.event?.id) {
+      const visitorKey = getOrCreateVisitorKey();
+      apiRequest(`/api/events/${evData.event.id}/view`, {
+        method: 'POST',
+        body: JSON.stringify({ source: 'direct' }),
+        headers: visitorKey ? { 'X-Tikama-Visitor': visitorKey } : undefined,
+      }).catch(() => {});
+    }
     if (evData.hallMapLayout) {
       setAisles(evData.hallMapLayout.aisles || []);
       setHallLayoutMeta({
@@ -2343,29 +2359,19 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
             </div>
           )}
 
-          {(galleryUrls.length > 0 || event.promo_video_url) && (
-            <div className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
-              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Film className="w-4 h-4 text-amber-500" />
-                گالری تصاویر و رسانه رویداد
-              </h2>
-              {galleryUrls.length > 0 && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                  {galleryUrls.map((url, idx) => (
-                    <div
-                      key={`${url}_${idx}`}
-                      className="h-44 rounded-xl overflow-hidden bg-slate-100 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 flex items-center justify-center"
-                    >
-                      <img
-                        src={normalizeMediaUrl(url)}
-                        alt={`${event.title} — تصویر ${formatNumberFa(idx + 1)}`}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-contain"
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
+          {(galleryImages.length > 0 || galleryUrls.length > 0 || event.promo_video_url) && (
+            <div className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-4">
+              <EventGalleryLightbox
+                eventTitle={event.title}
+                images={
+                  galleryImages.length > 0
+                    ? galleryImages
+                    : galleryUrls.map((url, idx) => ({
+                        image_url: url,
+                        alt_text: `${event.title} — تصویر ${formatNumberFa(idx + 1)}`,
+                      }))
+                }
+              />
               {event.promo_video_url && (
                 <a
                   href={event.promo_video_url}
@@ -2382,139 +2388,24 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
         </section>
       )}
 
-      {/* 6. Reviews Section */}
-      <div className="p-6 rounded-2xl bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 space-y-5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-bold text-slate-900 dark:text-white">دیدگاه مخاطبان ({formatNumberFa(reviews.length)})</h2>
-          <span className="text-[11px] text-slate-400">دیدگاه‌ها پس از تأیید مدیر سایت منتشر می‌شوند</span>
-        </div>
+      {/* 6. Upgraded Reviews Section (Dual Badges + Nested Replies + Reports) */}
+      <EventReviewsSection
+        eventId={event.id}
+        user={user}
+        reviews={reviews}
+        onRequireAuth={onRequireAuth}
+        onRefreshReviews={() => {
+          loadEventAndSessions(selectedSession?.id || null).catch(() => {});
+        }}
+      />
 
-        {user ? (
-          <form onSubmit={handleAddReview} className="space-y-3">
-            <div className="flex items-center gap-2 text-xs text-slate-500">
-              <span>امتیاز شما:</span>
-              {[1, 2, 3, 4, 5].map((n) => (
-                <button type="button" key={n} onClick={() => setReviewRating(n)} className="cursor-pointer">
-                  <Star className={`w-4 h-4 ${n <= reviewRating ? 'fill-amber-400 text-amber-400' : 'text-slate-400'}`} />
-                </button>
-              ))}
-            </div>
-            <div className="flex gap-2">
-              <input
-                required
-                value={reviewText}
-                onChange={(e) => setReviewText(e.target.value)}
-                placeholder="تجربه خود را از این رویداد بنویسید..."
-                className="flex-1 px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none"
-              />
-              <button
-                type="submit"
-                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-white cursor-pointer shrink-0"
-                style={{ backgroundColor: 'var(--tikama-primary)' }}
-              >
-                ثبت دیدگاه
-              </button>
-            </div>
-          </form>
-        ) : (
-          <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <span className="text-slate-600 dark:text-slate-300">برای ثبت دیدگاه درباره این رویداد ابتدا وارد حساب کاربری خود شوید.</span>
-            <button
-              type="button"
-              onClick={() => onRequireAuth(true)}
-              className="px-4 py-2 rounded-xl text-white font-bold cursor-pointer"
-              style={{ backgroundColor: 'var(--tikama-primary)' }}
-            >
-              ورود
-            </button>
-          </div>
-        )}
-
-        {reviewFeedback && (
-          <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-            {reviewFeedback}
-          </div>
-        )}
-
-        {reviews.length > 0 ? (
-          <div className="space-y-3 pt-2">
-            {reviews.map((r) => (
-              <div key={r.id} className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#090B14] border border-slate-200 dark:border-white/10 space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-slate-900 dark:text-white">{r.author_name}</span>
-                    {Boolean(r.is_verified_buyer) && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold">
-                        <BadgeCheck className="w-3 h-3" />
-                        خریدار بلیت
-                      </span>
-                    )}
-                  </div>
-                  <span className="text-amber-400 font-data">{formatNumberFa(r.rating)} / ۵</span>
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-6">{r.comment}</p>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="text-xs text-slate-400">هنوز دیدگاه تأییدشده‌ای برای این رویداد ثبت نشده است.</p>
-        )}
-      </div>
-
-      {/* Similar Events Section */}
-      {similarEvents.length > 0 && (
-        <section className="pt-8 border-t border-slate-200 dark:border-white/10 space-y-5">
-          <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">رویدادهای مشابه پیشنهادی</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            {similarEvents.map((sim) => {
-              const simImg = sim.poster_image || sim.cover_image;
-              return (
-                <article
-                  key={sim.id}
-                  onClick={() => onOpenEventSlug?.(sim.slug)}
-                  className="group rounded-2xl overflow-hidden bg-white dark:bg-[#121524] border border-slate-200 dark:border-white/10 hover:border-[var(--tikama-primary)] transition cursor-pointer flex flex-col"
-                >
-                  <div className="relative aspect-[3/4] bg-[#121620] overflow-hidden flex items-center justify-center">
-                    {simImg ? (
-                      <>
-                        <img
-                          src={normalizeMediaUrl(simImg)}
-                          alt=""
-                          aria-hidden="true"
-                          referrerPolicy="no-referrer"
-                          className="absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-35 pointer-events-none"
-                        />
-                        <img
-                          src={normalizeMediaUrl(simImg)}
-                          alt={sim.title}
-                          referrerPolicy="no-referrer"
-                          className="relative z-[1] w-full h-full object-contain group-hover:scale-[1.02] transition-transform duration-300"
-                        />
-                      </>
-                    ) : (
-                      <Ticket className="w-10 h-10 text-slate-400" />
-                    )}
-                  </div>
-                  <div className="p-4 flex-1 flex flex-col justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-slate-500">{sim.category_name}</div>
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white line-clamp-2">{sim.title}</h3>
-                      <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                        <MapPin className="w-3 h-3 shrink-0" />
-                        <span className="truncate">{sim.venue_name} · {sim.city}</span>
-                      </div>
-                    </div>
-                    <span className="inline-flex items-center justify-center gap-1 py-2 rounded-lg text-xs font-bold text-white" style={{ backgroundColor: 'var(--tikama-button)' }}>
-                      مشاهده جزئیات
-                      <ArrowUpLeft className="w-3.5 h-3.5" />
-                    </span>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        </section>
-      )}
+      {/* Smart Similar Events */}
+      <RecommendedEventsSection
+        context="similar"
+        excludeEventId={event.id}
+        limit={4}
+        onOpenEventSlug={(slug) => onOpenEventSlug?.(slug)}
+      />
     </div>
   );
 };

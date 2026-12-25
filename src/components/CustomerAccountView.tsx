@@ -1,8 +1,9 @@
-import { ChevronDown, ChevronUp, Download, Heart, LifeBuoy, Receipt, Ticket, User, X } from 'lucide-react';
+import { Award, Bell, ChevronDown, ChevronUp, Download, Heart, LifeBuoy, Receipt, Ticket, User, X } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { apiRequest, downloadAuthPdf, formatJalaliFromIso, formatNumberFa, formatToman, statusLabelFa, toPersianDigits } from '../lib/api';
 import { formatJalaliWeekdayDate } from '../lib/jalali';
 import type { AuthUser, BrandSettings, EventItem, IssuedTicket, OrderRecord } from '../types/tikama';
+import { CustomerLoyaltyTab, CustomerNotificationsTab } from './CustomerEngagementTabs';
 import { OfficialTicketCard } from './OfficialTicketCard';
 import { SupportTicketsPanel } from './SupportTicketsPanel';
 
@@ -24,7 +25,17 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   onOpenEvent,
   onUserUpdated,
 }) => {
-  const [tab, setTab] = useState<'tickets' | 'orders' | 'favorites' | 'profile' | 'support'>('tickets');
+  const [tab, setTab] = useState<'tickets' | 'orders' | 'loyalty' | 'notifications' | 'favorites' | 'profile' | 'support'>(() => {
+    try {
+      const p = new URLSearchParams(window.location.search).get('tab');
+      if (p && ['tickets', 'orders', 'loyalty', 'notifications', 'favorites', 'profile', 'support'].includes(p)) {
+        return p as any;
+      }
+    } catch {
+      // ignore
+    }
+    return 'tickets';
+  });
   const [data, setData] = useState<{
     orders: OrderRecord[];
     tickets: IssuedTicket[];
@@ -38,17 +49,20 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   const [fullName, setFullName] = useState(resolveUserFullName(user));
   const [email, setEmail] = useState(user.email || '');
   const [unreadSupport, setUnreadSupport] = useState(0);
+  const [unreadNotifs, setUnreadNotifs] = useState(0);
   const [msg, setMsg] = useState('');
 
   async function loadDashboard() {
     setLoading(true);
     try {
-      const [res, unreadRes] = await Promise.all([
+      const [res, unreadRes, notifRes] = await Promise.all([
         apiRequest<any>('/api/customer/dashboard'),
         apiRequest<{ unreadCount: number }>('/api/support/unread-count').catch(() => ({ unreadCount: 0 })),
+        apiRequest<{ unreadCount: number }>('/api/customer/notifications').catch(() => ({ unreadCount: 0 })),
       ]);
       setData(res);
       setUnreadSupport(Number(unreadRes.unreadCount || 0));
+      setUnreadNotifs(Number(notifRes.unreadCount || 0));
     } finally {
       setLoading(false);
     }
@@ -87,6 +101,8 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
           {[
             { id: 'tickets', label: 'بلیت‌های من', icon: Ticket },
             { id: 'orders', label: 'سفارش‌ها', icon: Receipt },
+            { id: 'loyalty', label: 'باشگاه مشتریان', icon: Award },
+            { id: 'notifications', label: 'اعلان‌ها', icon: Bell },
             { id: 'favorites', label: 'علاقه‌مندی‌ها', icon: Heart },
             { id: 'profile', label: 'پروفایل', icon: User },
             { id: 'support', label: 'پشتیبانی', icon: LifeBuoy },
@@ -107,6 +123,11 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
               {item.id === 'support' && unreadSupport > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-black font-data">
                   {formatNumberFa(unreadSupport)}
+                </span>
+              )}
+              {item.id === 'notifications' && unreadNotifs > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-[#3B6BFF] text-white text-[10px] font-black font-data">
+                  {formatNumberFa(unreadNotifs)}
                 </span>
               )}
             </button>
@@ -428,6 +449,10 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
               </button>
             </form>
           )}
+
+          {tab === 'loyalty' && <CustomerLoyaltyTab />}
+
+          {tab === 'notifications' && <CustomerNotificationsTab onUnreadChanged={setUnreadNotifs} />}
 
           {tab === 'support' && (
             <SupportTicketsPanel mode="customer" onUnreadChanged={setUnreadSupport} />

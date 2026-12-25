@@ -53,6 +53,7 @@ import { buildTicketsPdfBuffer, getEffectiveTicketTemplate, type PdfTicketPayloa
 import { buildCpanelInstallerZip, INSTALLER_ZIP_PATH } from './cpanelBuilder.ts';
 import { sanitizeRichHtml, sanitizeTextAppearanceStyle, stripHtmlToPlainText } from './htmlSanitizer.ts';
 import { dispatchRealSmsEvent } from './connect/service.ts';
+import { computeEventVerifiedBuyerMap, getUsersLoyaltyMap } from './engagementService.ts';
 import {
   attachSessionFillStats,
   isEventSlugTaken,
@@ -2561,8 +2562,33 @@ export function createExtensionsRouter(upload: multer.Multer) {
       statusCounts.all += c;
     }
 
+    const loyaltyMap = getUsersLoyaltyMap(reviews.map((r: any) => Number(r.user_id)));
+    const enrichedReviews = reviews.map((r: any) => {
+      const evMap = computeEventVerifiedBuyerMap(Number(r.event_id), [Number(r.user_id)]);
+      const vb = evMap.get(Number(r.user_id));
+      const repliesCnt = (
+        db.prepare(`SELECT COUNT(*) as c FROM review_replies WHERE review_id = ? AND status != 'deleted'`).get(r.id) as { c: number }
+      ).c;
+      const pendingRepliesCnt = (
+        db.prepare(`SELECT COUNT(*) as c FROM review_replies WHERE review_id = ? AND status = 'pending'`).get(r.id) as { c: number }
+      ).c;
+      const pendingReportsCnt = (
+        db.prepare(`SELECT COUNT(*) as c FROM review_reports WHERE target_type = 'review' AND target_id = ? AND status = 'pending'`).get(r.id) as { c: number }
+      ).c;
+      return {
+        ...r,
+        is_verified_buyer: vb?.verified ? 1 : 0,
+        related_order_number: vb?.orderNumber || '',
+        related_order_id: vb?.orderId || null,
+        loyalty_tier: loyaltyMap.get(Number(r.user_id)) || null,
+        replies_count: Number(repliesCnt || 0),
+        pending_replies_count: Number(pendingRepliesCnt || 0),
+        pending_reports_count: Number(pendingReportsCnt || 0),
+      };
+    });
+
     res.json({
-      reviews,
+      reviews: enrichedReviews,
       totalCount,
       page: safePage,
       limit,

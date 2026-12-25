@@ -2538,6 +2538,211 @@ function runNonDestructiveMigrations() {
   ensureColumn('hall_maps', 'stage_height', 'REAL');
 
   ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
+
+  // Phase 8 (v4.5.0): Loyalty Club, Smart Recommendations, Upgraded Reviews/Replies/Reports,
+  // Dedicated Per-Event Gallery, and PWA Push Notifications (strictly additive & idempotent)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS loyalty_tiers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      name_fa TEXT NOT NULL,
+      min_points INTEGER NOT NULL DEFAULT 0,
+      discount_percent REAL NOT NULL DEFAULT 0,
+      badge_color TEXT NOT NULL DEFAULT '#94A3B8',
+      perks_json TEXT NOT NULL DEFAULT '[]',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS loyalty_accounts (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      points_balance INTEGER NOT NULL DEFAULT 0,
+      lifetime_points_earned INTEGER NOT NULL DEFAULT 0,
+      lifetime_points_spent INTEGER NOT NULL DEFAULT 0,
+      current_tier_id INTEGER REFERENCES loyalty_tiers(id) ON DELETE SET NULL,
+      tier_updated_at TEXT,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS loyalty_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+      tx_type TEXT NOT NULL CHECK (tx_type IN ('earn', 'refund_reversal', 'redeem', 'admin_adjust')),
+      points_delta INTEGER NOT NULL,
+      balance_after INTEGER NOT NULL DEFAULT 0,
+      amount_toman_basis INTEGER NOT NULL DEFAULT 0,
+      description TEXT NOT NULL DEFAULT '',
+      idempotency_key TEXT UNIQUE NOT NULL,
+      actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS loyalty_tier_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      from_tier_id INTEGER REFERENCES loyalty_tiers(id) ON DELETE SET NULL,
+      to_tier_id INTEGER REFERENCES loyalty_tiers(id) ON DELETE SET NULL,
+      points_at_change INTEGER NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS event_views (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      visitor_key TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'direct',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS recommendation_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      visitor_key TEXT NOT NULL DEFAULT '',
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      context TEXT NOT NULL DEFAULT 'home' CHECK (context IN ('home', 'similar')),
+      action TEXT NOT NULL CHECK (action IN ('impression', 'click')),
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS review_replies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      review_id INTEGER NOT NULL REFERENCES event_reviews(id) ON DELETE CASCADE,
+      parent_reply_id INTEGER REFERENCES review_replies(id) ON DELETE CASCADE,
+      depth INTEGER NOT NULL DEFAULT 1,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      author_name TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      is_admin_reply INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'deleted')),
+      rejection_reason TEXT DEFAULT '',
+      moderated_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      moderated_at TEXT,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS review_reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      target_type TEXT NOT NULL CHECK (target_type IN ('review', 'reply')),
+      target_id INTEGER NOT NULL,
+      reporter_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reason TEXT NOT NULL DEFAULT 'inappropriate',
+      details TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'resolved', 'dismissed')),
+      resolved_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      resolved_at TEXT,
+      created_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(target_type, target_id, reporter_user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS event_gallery_images (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+      image_url TEXT NOT NULL,
+      caption TEXT NOT NULL DEFAULT '',
+      alt_text TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      file_size_bytes INTEGER NOT NULL DEFAULT 0,
+      mime_type TEXT NOT NULL DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      endpoint TEXT UNIQUE NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT DEFAULT '',
+      platform TEXT DEFAULT 'web',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS user_notification_preferences (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      notify_new_events INTEGER NOT NULL DEFAULT 1,
+      notify_session_changes INTEGER NOT NULL DEFAULT 1,
+      notify_show_reminders INTEGER NOT NULL DEFAULT 1,
+      notify_discounts INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS push_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      target_url TEXT NOT NULL DEFAULT '/',
+      category TEXT NOT NULL DEFAULT 'new_events' CHECK (category IN ('new_events', 'session_changes', 'show_reminders', 'discounts', 'loyalty', 'system')),
+      audience TEXT NOT NULL DEFAULT 'all' CHECK (audience IN ('all', 'event_buyers', 'tier', 'single_user')),
+      event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+      target_tier_slug TEXT DEFAULT '',
+      target_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      delivery_mode TEXT NOT NULL DEFAULT 'in_app' CHECK (delivery_mode IN ('in_app', 'web_push', 'queued')),
+      created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS user_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      notification_id INTEGER REFERENCES push_notifications(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      target_url TEXT NOT NULL DEFAULT '/',
+      category TEXT NOT NULL DEFAULT 'system',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_loyalty_tx_user ON loyalty_transactions(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_tx_order ON loyalty_transactions(order_id);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_hist_user ON loyalty_tier_history(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_event_views_event ON event_views(event_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_event_views_user ON event_views(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_rec_events_ctx ON recommendation_events(context, action, created_at);
+    CREATE INDEX IF NOT EXISTS idx_rec_events_event ON recommendation_events(event_id, action);
+    CREATE INDEX IF NOT EXISTS idx_review_replies_review ON review_replies(review_id, status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_review_replies_parent ON review_replies(parent_reply_id);
+    CREATE INDEX IF NOT EXISTS idx_review_reports_status ON review_reports(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_event_gallery_event ON event_gallery_images(event_id, sort_order, id);
+    CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_id, is_active);
+    CREATE INDEX IF NOT EXISTS idx_user_notif_user ON user_notifications(user_id, is_read, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_notif_dedup ON user_notifications(user_id, notification_id) WHERE notification_id IS NOT NULL;
+  `);
+
+  // Idempotently backfill existing events.gallery_json URLs into event_gallery_images
+  const eventsWithGallery = db
+    .prepare(`SELECT id, title, gallery_json FROM events WHERE COALESCE(gallery_json, '') NOT IN ('', '[]')`)
+    .all() as { id: number; title: string; gallery_json: string }[];
+  const hasGalleryStmt = db.prepare(`SELECT COUNT(*) as c FROM event_gallery_images WHERE event_id = ?`);
+  const insGalleryStmt = db.prepare(
+    `INSERT INTO event_gallery_images (event_id, image_url, caption, alt_text, sort_order) VALUES (?, ?, '', ?, ?)`
+  );
+  for (const ev of eventsWithGallery) {
+    const existingCount = Number((hasGalleryStmt.get(ev.id) as { c: number } | undefined)?.c || 0);
+    if (existingCount > 0) continue;
+    try {
+      const parsed = JSON.parse(ev.gallery_json);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((rawUrl, idx) => {
+          const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+          if (url) {
+            insGalleryStmt.run(ev.id, url, `${ev.title} — تصویر ${idx + 1}`, idx);
+          }
+        });
+      }
+    } catch {
+      // ignore invalid legacy JSON
+    }
+  }
 }
 
 export type StageShapeType = 'ellipse' | 'rectangle' | 'square' | 'circle';
@@ -2668,6 +2873,26 @@ function seedInitialDefaults() {
   setCfg.run('showcase_tab_special', '1');
   setCfg.run('enamad_enabled', '0');
   setCfg.run('enamad_code', '');
+  setCfg.run('loyalty_enabled', '1');
+  setCfg.run('loyalty_toman_per_point', '10000');
+  setCfg.run('loyalty_points_per_unit', '1');
+  setCfg.run('loyalty_min_order_toman', '0');
+  setCfg.run('loyalty_allow_tier_discount', '1');
+  setCfg.run('recs_enabled', '1');
+  setCfg.run('reviews_auto_approve_replies', '0');
+
+  // Seed default Loyalty Club tiers (additive, never overwrites customized tiers)
+  const tierCount = (db.prepare('SELECT COUNT(*) as c FROM loyalty_tiers').get() as { c: number }).c;
+  if (tierCount === 0) {
+    const insTier = db.prepare(`
+      INSERT OR IGNORE INTO loyalty_tiers (slug, name_fa, min_points, discount_percent, badge_color, perks_json, sort_order, is_active)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+    insTier.run('bronze', 'برنزی', 0, 0, '#B87333', JSON.stringify(['کسب امتیاز با هر خرید موفق', 'نمایش نشان سطح کاربری در دیدگاه‌ها']), 1);
+    insTier.run('silver', 'نقره‌ای', 500, 3, '#94A3B8', JSON.stringify(['۳٪ تخفیف ویژه اعضای نقره‌ای', 'اطلاع‌رسانی زودهنگام رویدادهای جدید', 'اولویت در پشتیبانی آنلاین']), 2);
+    insTier.run('gold', 'طلایی', 1500, 6, '#EAB308', JSON.stringify(['۶٪ تخفیف ویژه اعضای طلایی', 'دسترسی اولویت‌دار به سانس‌های ویژه', 'پیشنهادهای اختصاصی رویدادها']), 3);
+    insTier.run('vip', 'VIP', 4000, 10, '#3B6BFF', JSON.stringify(['۱۰٪ تخفیف دائمی VIP', 'پشتیبانی اختصاصی و سریع', 'اطلاع‌رسانی اختصاصی رویدادهای ویژه و جشنواره‌ها']), 4);
+  }
 
   // Update rep notification SMS template if still mentioning commission
   db.prepare(
@@ -2676,8 +2901,9 @@ function seedInitialDefaults() {
      WHERE event_key = 'rep_notification' AND body LIKE '%پورسانت%'`
   ).run();
 
-  // Bump stored app_version on upgrade
-  db.prepare(`UPDATE system_config SET value = '4.0.0', updated_at = datetime('now') WHERE key = 'app_version'`).run();
+  // Bump stored app_version & schema_version on upgrade
+  db.prepare(`UPDATE system_config SET value = '4.5.0', updated_at = datetime('now') WHERE key = 'app_version'`).run();
+  db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('schema_version', '2026.12.25-v45', datetime('now'))`).run();
 
   db.prepare(`INSERT OR IGNORE INTO brand_settings (id) VALUES (1)`).run();
   db.prepare(`INSERT OR IGNORE INTO wp_bridge_config (id) VALUES (1)`).run();

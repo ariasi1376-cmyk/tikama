@@ -498,9 +498,42 @@ function tikama_handle_public_routes(
         $blkStmt->execute([(int)$ev['id']]);
         $contentBlocks = $blkStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $revStmt = $pdo->prepare('SELECT id, author_name, rating, comment, is_verified_buyer, created_at FROM event_reviews WHERE event_id = ? AND status = \'approved\' ORDER BY id DESC');
+        $revStmt = $pdo->prepare('SELECT id, user_id, author_name, rating, comment, is_verified_buyer, created_at FROM event_reviews WHERE event_id = ? AND status = \'approved\' ORDER BY id DESC');
         $revStmt->execute([(int)$ev['id']]);
-        $reviews = $revStmt->fetchAll(PDO::FETCH_ASSOC);
+        $reviews = $revStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $revUserIds = array_values(array_unique(array_filter(array_map(static fn($r) => (int)($r['user_id'] ?? 0), $reviews))));
+        $buyerMap = function_exists('tikama_compute_verified_buyer_map') ? tikama_compute_verified_buyer_map($pdo, (int)$ev['id'], $revUserIds) : [];
+        $loyaltyMap = function_exists('tikama_get_users_loyalty_map') ? tikama_get_users_loyalty_map($pdo, $revUserIds) : [];
+        $repliesByReview = [];
+        if (!empty($reviews)) {
+            $rIds = array_map(static fn($r) => (int)$r['id'], $reviews);
+            $rPh = implode(',', array_fill(0, count($rIds), '?'));
+            try {
+                $rpSt = $pdo->prepare("SELECT id, review_id, parent_reply_id, depth, user_id, author_name, body, is_admin_reply, created_at FROM review_replies WHERE review_id IN ({$rPh}) AND status = 'approved' ORDER BY depth ASC, id ASC");
+                $rpSt->execute($rIds);
+                $rpRows = $rpSt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+                $rpUids = array_values(array_unique(array_filter(array_map(static fn($rp) => (int)($rp['user_id'] ?? 0), $rpRows))));
+                $rpBuyerMap = function_exists('tikama_compute_verified_buyer_map') ? tikama_compute_verified_buyer_map($pdo, (int)$ev['id'], $rpUids) : [];
+                $rpLoyaltyMap = function_exists('tikama_get_users_loyalty_map') ? tikama_get_users_loyalty_map($pdo, $rpUids) : [];
+                foreach ($rpRows as $rp) {
+                    $ru = (int)($rp['user_id'] ?? 0);
+                    $rp['is_verified_buyer'] = isset($rpBuyerMap[$ru]);
+                    $rp['loyalty_tier'] = $rpLoyaltyMap[$ru] ?? null;
+                    $repliesByReview[(int)$rp['review_id']][] = $rp;
+                }
+            } catch (Throwable) {
+                // Table may not exist yet on older installs
+            }
+        }
+        foreach ($reviews as &$rv) {
+            $ru = (int)($rv['user_id'] ?? 0);
+            $rv['is_verified_buyer'] = isset($buyerMap[$ru]);
+            $rv['loyalty_tier'] = $loyaltyMap[$ru] ?? null;
+            $rv['replies'] = $repliesByReview[(int)$rv['id']] ?? [];
+            unset($rv['user_id']);
+        }
+        unset($rv);
+        $galleryImages = function_exists('tikama_eng_get_event_gallery') ? tikama_eng_get_event_gallery($pdo, (int)$ev['id']) : [];
 
         $isFav = false;
         if ($authUser) {
@@ -556,6 +589,7 @@ function tikama_handle_public_routes(
             'announcements' => $announcements,
             'contentBlocks' => $contentBlocks,
             'reviews' => $reviews,
+            'galleryImages' => $galleryImages,
             'isFavorited' => $isFav,
             'relatedEvents' => $related,
             'similarEvents' => $related,

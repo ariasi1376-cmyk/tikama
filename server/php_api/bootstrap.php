@@ -4,8 +4,8 @@
  */
 declare(strict_types=1);
 
-const TIKAMA_APP_VERSION = '4.4.2';
-const TIKAMA_SCHEMA_VERSION = '2026.12.24-v44';
+const TIKAMA_APP_VERSION = '4.5.0';
+const TIKAMA_SCHEMA_VERSION = '2026.12.25-v45';
 
 function tikama_root_dir(): string
 {
@@ -303,6 +303,13 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
                 'orders.session_discount_percent',
                 'orders.session_discount_toman',
                 'orders.promo_discount_toman',
+                'loyalty_accounts.points_balance',
+                'loyalty_tiers.min_points',
+                'review_replies.depth',
+                'review_reports.status',
+                'event_gallery_images.image_url',
+                'push_subscriptions.endpoint',
+                'user_notifications.title',
             ];
             $ph = implode(',', array_fill(0, count($sentinels), '?'));
             $sentinelStmt = $pdo->prepare(
@@ -1474,6 +1481,203 @@ function tikama_ensure_mysql_schema(PDO $pdo, array $env): void
         }
     } catch (Throwable $e) {
         tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'Session tags legacy migration failed: ' . $e->getMessage()]);
+    }
+
+    // v4.5.0 Engagement Tables (Loyalty Club, Recommendations, Replies/Reports, Event Gallery, Push)
+    $v45Statements = [
+        "CREATE TABLE IF NOT EXISTS loyalty_tiers (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            slug VARCHAR(64) NOT NULL UNIQUE,
+            name_fa VARCHAR(120) NOT NULL,
+            min_points INT NOT NULL DEFAULT 0,
+            discount_percent DECIMAL(5,2) NOT NULL DEFAULT 0,
+            badge_color VARCHAR(32) NOT NULL DEFAULT '#B87333',
+            description TEXT,
+            perks_json LONGTEXT,
+            sort_order INT NOT NULL DEFAULT 0,
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS loyalty_accounts (
+            user_id BIGINT UNSIGNED PRIMARY KEY,
+            points_balance INT NOT NULL DEFAULT 0,
+            lifetime_points_earned INT NOT NULL DEFAULT 0,
+            lifetime_points_spent INT NOT NULL DEFAULT 0,
+            current_tier_id BIGINT UNSIGNED NULL,
+            tier_updated_at DATETIME NULL,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_loyalty_acct_tier (current_tier_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS loyalty_transactions (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NOT NULL,
+            order_id BIGINT UNSIGNED NULL,
+            tx_type VARCHAR(32) NOT NULL,
+            points_delta INT NOT NULL,
+            balance_after INT NOT NULL DEFAULT 0,
+            amount_toman_basis BIGINT NOT NULL DEFAULT 0,
+            description TEXT,
+            idempotency_key VARCHAR(160) NULL UNIQUE,
+            actor_user_id BIGINT UNSIGNED NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_loyalty_tx_user (user_id, created_at),
+            INDEX idx_loyalty_tx_order (order_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS loyalty_tier_history (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NOT NULL,
+            from_tier_id BIGINT UNSIGNED NULL,
+            to_tier_id BIGINT UNSIGNED NULL,
+            points_at_change INT NOT NULL DEFAULT 0,
+            reason TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_loyalty_hist_user (user_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS event_views (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            event_id BIGINT UNSIGNED NOT NULL,
+            user_id BIGINT UNSIGNED NULL,
+            visitor_key VARCHAR(96) NOT NULL DEFAULT '',
+            source VARCHAR(32) NOT NULL DEFAULT 'direct',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_event_views_ev (event_id, created_at),
+            INDEX idx_event_views_user (user_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS recommendation_events (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NULL,
+            visitor_key VARCHAR(96) NOT NULL DEFAULT '',
+            event_id BIGINT UNSIGNED NOT NULL,
+            context VARCHAR(24) NOT NULL DEFAULT 'home',
+            action VARCHAR(24) NOT NULL DEFAULT 'impression',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_rec_events_ev (event_id, action, created_at),
+            INDEX idx_rec_events_ctx (context, action, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS review_replies (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            review_id BIGINT UNSIGNED NOT NULL,
+            parent_reply_id BIGINT UNSIGNED NULL,
+            depth TINYINT UNSIGNED NOT NULL DEFAULT 1,
+            user_id BIGINT UNSIGNED NULL,
+            author_name VARCHAR(120) NOT NULL,
+            body TEXT NOT NULL,
+            is_admin_reply TINYINT(1) NOT NULL DEFAULT 0,
+            status VARCHAR(24) NOT NULL DEFAULT 'pending',
+            moderated_by_user_id BIGINT UNSIGNED NULL,
+            moderated_at DATETIME NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_review_replies_rev (review_id, status),
+            INDEX idx_review_replies_parent (parent_reply_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS review_reports (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            target_type VARCHAR(16) NOT NULL,
+            target_id BIGINT UNSIGNED NOT NULL,
+            reporter_user_id BIGINT UNSIGNED NOT NULL,
+            reason VARCHAR(160) NOT NULL,
+            details TEXT,
+            status VARCHAR(24) NOT NULL DEFAULT 'pending',
+            resolved_by_user_id BIGINT UNSIGNED NULL,
+            resolution_note TEXT,
+            resolved_at DATETIME NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_review_report_dedup (target_type, target_id, reporter_user_id),
+            INDEX idx_review_reports_status (status, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS event_gallery_images (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            event_id BIGINT UNSIGNED NOT NULL,
+            image_url VARCHAR(500) NOT NULL,
+            caption VARCHAR(300) NOT NULL DEFAULT '',
+            alt_text VARCHAR(300) NOT NULL DEFAULT '',
+            sort_order INT NOT NULL DEFAULT 0,
+            file_size_bytes INT UNSIGNED NOT NULL DEFAULT 0,
+            mime_type VARCHAR(64) NOT NULL DEFAULT '',
+            uploaded_by_user_id BIGINT UNSIGNED NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_gallery_event (event_id, sort_order)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS push_subscriptions (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NULL,
+            visitor_key VARCHAR(96) NOT NULL DEFAULT '',
+            endpoint VARCHAR(500) NOT NULL UNIQUE,
+            p256dh VARCHAR(255) NOT NULL,
+            auth_key VARCHAR(255) NOT NULL,
+            user_agent VARCHAR(300) NOT NULL DEFAULT '',
+            is_active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_push_sub_user (user_id, is_active)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS user_notification_preferences (
+            user_id BIGINT UNSIGNED PRIMARY KEY,
+            push_enabled TINYINT(1) NOT NULL DEFAULT 0,
+            new_events TINYINT(1) NOT NULL DEFAULT 1,
+            order_updates TINYINT(1) NOT NULL DEFAULT 1,
+            session_reminders TINYINT(1) NOT NULL DEFAULT 1,
+            promotions TINYINT(1) NOT NULL DEFAULT 0,
+            loyalty_updates TINYINT(1) NOT NULL DEFAULT 1,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS push_notifications (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            title VARCHAR(200) NOT NULL,
+            body TEXT NOT NULL,
+            url VARCHAR(500) NOT NULL DEFAULT '/',
+            category VARCHAR(32) NOT NULL DEFAULT 'general',
+            audience VARCHAR(32) NOT NULL DEFAULT 'all',
+            target_tier_slug VARCHAR(64) NOT NULL DEFAULT '',
+            target_event_id BIGINT UNSIGNED NULL,
+            target_user_id BIGINT UNSIGNED NULL,
+            status VARCHAR(24) NOT NULL DEFAULT 'sent',
+            recipients_count INT UNSIGNED NOT NULL DEFAULT 0,
+            web_push_sent_count INT UNSIGNED NOT NULL DEFAULT 0,
+            created_by_user_id BIGINT UNSIGNED NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_push_notif_created (created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS user_notifications (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            user_id BIGINT UNSIGNED NOT NULL,
+            push_notification_id BIGINT UNSIGNED NULL,
+            category VARCHAR(32) NOT NULL DEFAULT 'general',
+            title VARCHAR(200) NOT NULL,
+            body TEXT NOT NULL,
+            url VARCHAR(500) NOT NULL DEFAULT '/',
+            dedup_key VARCHAR(160) NULL,
+            is_read TINYINT(1) NOT NULL DEFAULT 0,
+            read_at DATETIME NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_user_notif_dedup (user_id, dedup_key),
+            INDEX idx_user_notif_inbox (user_id, is_read, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    ];
+    foreach ($v45Statements as $v45Sql) {
+        try {
+            $pdo->exec($v45Sql);
+        } catch (Throwable $e) {
+            tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'v4.5 table ensure failed: ' . $e->getMessage()]);
+        }
+    }
+    try {
+        $pdo->exec("INSERT IGNORE INTO loyalty_tiers (slug, name_fa, min_points, discount_percent, badge_color, description, perks_json, sort_order, is_active) VALUES
+            ('bronze', 'برنزی', 0, 0, '#B87333', 'سطح پایه باشگاه مشتریان تیکاما', '[\"کسب امتیاز با هر خرید موفق\",\"نمایش نشان سطح کاربری در دیدگاه‌ها\"]', 1, 1),
+            ('silver', 'نقره‌ای', 500, 3, '#94A3B8', 'عضویت نقره‌ای با مزایای ویژه', '[\"۳٪ تخفیف ویژه اعضای نقره‌ای\",\"اطلاع‌رسانی زودهنگام رویدادهای جدید\",\"اولویت در پشتیبانی آنلاین\"]', 2, 1),
+            ('gold', 'طلایی', 1500, 6, '#EAB308', 'عضویت طلایی با امتیازات برتر', '[\"۶٪ تخفیف ویژه اعضای طلایی\",\"دسترسی اولویت‌دار به سانس‌های ویژه\",\"پیشنهادهای اختصاصی رویدادها\"]', 3, 1),
+            ('vip', 'VIP', 4000, 10, '#3B6BFF', 'بالاترین سطح باشگاه مشتریان تیکاما', '[\"۱۰٪ تخفیف دائمی VIP\",\"پشتیبانی اختصاصی و سریع\",\"اطلاع‌رسانی اختصاصی رویدادهای ویژه و جشنواره‌ها\"]', 4, 1)");
+        $pdo->exec("INSERT IGNORE INTO system_config (config_key, config_value) VALUES
+            ('loyalty_enabled', '1'),
+            ('loyalty_toman_per_point', '10000'),
+            ('loyalty_points_per_unit', '1'),
+            ('loyalty_min_order_toman', '0'),
+            ('loyalty_allow_tier_discount', '1'),
+            ('recs_enabled', '1'),
+            ('reviews_auto_approve_replies', '0')");
+    } catch (Throwable $e) {
+        tikama_write_error_log($pdo, ['source' => 'schema_sync', 'level' => 'warning', 'message' => 'v4.5 seed failed: ' . $e->getMessage()]);
     }
 
     try {

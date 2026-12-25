@@ -10,6 +10,7 @@ import type {
   HomepageSection,
 } from '../types/tikama';
 import { HeroBannerSlider } from './HeroBannerSlider';
+import { RecommendedEventsSection } from './RecommendedEventsSection';
 
 interface PublicStorefrontProps {
   brand: BrandSettings;
@@ -599,6 +600,21 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           </div>
         )}
       </section>
+
+      {/* 3.5. Smart Event Recommendations («پیشنهاد تیکاما برای شما» — DB-only, excludes sold-out/archived/started) */}
+      <RecommendedEventsSection
+        context="home"
+        limit={4}
+        refreshKey={bestsellersRefreshKey}
+        onOpenEventSlug={(slug) => {
+          if (onOpenEventSlug) {
+            onOpenEventSlug(slug);
+          } else {
+            const match = events.find((e) => e.slug === slug);
+            if (match) onOpenEvent(match);
+          }
+        }}
+      />
 
       {/* 4. Online Bestsellers («بیشترین استقبال» — Modern Vertical Ranked List, Max 10 Events, Real Paid Online Tickets Only) */}
       {bestsellers?.enabled && bestsellers.items.length > 0 && (

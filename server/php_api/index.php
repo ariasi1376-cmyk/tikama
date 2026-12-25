@@ -18,6 +18,7 @@ require_once __DIR__ . '/routes_auth_customer.php';
 require_once __DIR__ . '/routes_orders_payments.php';
 require_once __DIR__ . '/routes_admin_events.php';
 require_once __DIR__ . '/routes_admin_operations.php';
+require_once __DIR__ . '/routes_engagement.php';
 
 // Global uncaught exception and shutdown error handlers
 set_exception_handler(static function (Throwable $e): void {
@@ -168,6 +169,11 @@ if (tikama_handle_admin_events_routes($pdo, $env, $method, $path, $authUser)) {
 
 // 5. Dispatch Super Admin Operations, Gateways, SMS, CMS, Support & System Routes
 if (tikama_handle_admin_operations_routes($pdo, $env, $method, $path, $authUser)) {
+    exit;
+}
+
+// 6. Dispatch Engagement Routes (Loyalty, Recommendations, Reviews, Gallery, Push)
+if (tikama_handle_engagement_routes($pdo, $env, $method, $path, $authUser)) {
     exit;
 }
 

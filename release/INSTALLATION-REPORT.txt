@@ -2,24 +2,22 @@
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.4.2
-نسخه اسکیمای دیتابیس: 2026.12.24-v44
-زمان ساخت بسته: 2026-12-24T19:05:14.831Z
-آمار دقیق اسکیمای MariaDB / MySQL:
-  - تعداد جداول: 61 جدول (InnoDB / utf8mb4_unicode_ci)
-  - تعداد کل ستون‌ها در Migrationها: 879 ستون
-  - تعداد Indexهای صریح همگام‌سازی‌شده: 26 ایندکس
-  - فایل‌های PHP API بسته‌بندی‌شده: 9 فایل
+نسخه برنامه: 4.5.0
+نسخه اسکیمای دیتابیس: 2026.12.25-v45
+زمان ساخت بسته: 2026-12-25T08:28:27.434Z
+آمار اسکیمای MariaDB / MySQL:
+  - جداول پایه + همگام‌سازی v44: 61 جدول (InnoDB / utf8mb4_unicode_ci)
+  - جداول افزایشی v45 (Migration 004): ۱۳ جدول جدید (مجموع ۷۴ جدول)
+  - تعداد کل ستون‌های Migration 001..003: 879 ستون
+  - فایل‌های PHP API بسته‌بندی‌شده: 10 فایل (شامل api/routes_engagement.php)
   - آداپتورهای Tikama Connect: 12 فایل
   - فونت‌های فارسی PDF (Vazirmatn): 2 فایل
-  - فرانت‌اند Buildشده (dist -> public/): موجود و هماهنگ با آخرین سورس
+  - فرانت‌اند Buildشده (dist -> public/): موجود و هماهنگ با آخرین سورس (شامل manifest و sw.js و آیکون‌های PWA)
 
-تغییرات کلیدی نسخه 4.4.2 (حذف سانس‌های شروع‌شده + شمارش معکوس دقیق با ساعت سرور Asia/Tehran):
-- حذف دقیق سانس‌های شروع‌شده از تمام APIهای عمومی (Node.js و PHP 8.2) و حذف آنی در رابط کاربری دقیقاً در لحظه شروع اجرا (Asia/Tehran).
-- مسدودسازی قطعی خرید آنلاین برای سانس‌های شروع‌شده حتی با cutoff_minutes = 0 و مسدودسازی سانس‌های زمان‌بندی‌شده تا آخرین میلی‌ثانیه قبل از شروع فروش.
-- بازطراحی شمارش معکوس Frontend با لنگر یکنواخت performance.now() متصل به server_now_ms (کاملاً مصون از تغییر ساعت سیستم کاربر) و تأیید مجدد سرور هنگام صفر شدن.
-- حفظ کامل اصلاحات نسخه 4.4.1 (حذف HTTP 409 و بازطراحی لاگ storage/installer.log با سانسور رمز عبور).
-- نصب کامل تحت مرورگر بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL، با محافظت از نصب مجدد ناخواسته و جلوگیری از حذف اطلاعات قبلی.
+نیازهای پیکربندی خارجی برای Web Push واقعی مرورگر:
+- برای تحویل اعلان واقعی مرورگر، باید سه متغیر VAPID_PUBLIC_KEY، VAPID_PRIVATE_KEY و VAPID_SUBJECT (به‌صورت mailto:...) را در فایل .env سمت سرور تنظیم کنید و HTTPS فعال باشد.
+- کلید VAPID_PRIVATE_KEY هرگز در فرانت‌اند یا پاسخ‌های API نمایش داده نمی‌شود.
+- در صورت خالی بودن کلیدهای VAPID، اعلان‌ها بدون خطا در صندوق درون‌برنامه‌ای (In-App Inbox) ذخیره و نمایش داده می‌شوند.
 
 ساختار فایل‌های داخل پکیج:
 - install/index.php و install/.htaccess
@@ -27,12 +25,13 @@
 - public/install/index.php و public/install/.htaccess
 - public/.htaccess
 - storage/.htaccess و uploads/.htaccess
-- public/index.html و public/assets/* (شامل قالب رسمی بلیت T)
-- api/*.php (9 فایل REST API خالص PHP 8.2)
+- public/index.html، public/manifest.webmanifest، public/sw.js، public/icon.svg، public/pwa-*.png، public/apple-touch-icon.png و public/assets/*
+- api/*.php (10 فایل REST API خالص PHP 8.2 شامل routes_engagement.php)
 - src/Connect/* (12 فایل آداپتور پرداخت و پیامک)
 - database/migrations/001_tikama_schema.sql
 - database/migrations/002_tikama_parity_and_errors.sql
 - database/migrations/003_tikama_full_schema_sync.sql
+- database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql
 - server/fonts/* (2 فایل فونت PDF)
 - .htaccess و cron/sync_archive_states.php
 - README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt و TEST-REPORT.txt و CHANGELOG.txt

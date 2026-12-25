@@ -2319,6 +2319,9 @@ function tikama_handle_admin_operations_routes(
                 $pdo->prepare("UPDATE hall_seats SET status = 'available', order_id = NULL WHERE order_id = ?")->execute([(int)$txRow['order_id']]);
                 $pdo->prepare("UPDATE event_sessions SET sold_count = GREATEST(0, CAST(sold_count AS SIGNED) - ?), status = 'on_sale' WHERE id = ?")
                     ->execute([(int)($txRow['ticket_count'] ?? 0), (int)$txRow['session_id']]);
+                if (function_exists('tikama_reverse_loyalty_points')) {
+                    tikama_reverse_loyalty_points($pdo, (int)$txRow['order_id'], 'بازگشت امتیاز به‌دلیل برگشت تراکنش بانکی', (int)$admin['id']);
+                }
             } elseif ((string)$txRow['order_status'] === 'pending_payment') {
                 $pdo->prepare("UPDATE orders SET status = 'cancelled' WHERE id = ?")->execute([(int)$txRow['order_id']]);
             }

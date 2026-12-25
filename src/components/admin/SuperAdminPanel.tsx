@@ -1,6 +1,8 @@
 import {
   Activity,
+  Award,
   BarChart3,
+  Bell,
   CalendarClock,
   CalendarPlus,
   CreditCard,
@@ -23,6 +25,7 @@ import {
   Settings,
   ShieldCheck,
   Shuffle,
+  Sparkles,
   Tag,
   Ticket,
   Trash2,
@@ -54,6 +57,12 @@ import {
   AdminTicketsManager,
 } from './AdminOperationsPanels';
 import { AdminReviewsManager } from './AdminReviewsManager';
+import {
+  AdminEventGalleryManager,
+  AdminLoyaltyManager,
+  AdminPushNotificationsPanel,
+  AdminRecommendationsPanel,
+} from './AdminEngagementPanels';
 import { AdminRepresentatives } from './AdminRepresentatives';
 import { AdminTicketTemplateEditor } from './AdminTicketTemplateEditor';
 import { JalaliDateTimePicker } from '../JalaliDateTimePicker';
@@ -78,6 +87,10 @@ type AdminSection =
   | 'users'
   | 'support'
   | 'reviews'
+  | 'loyalty'
+  | 'recommendations'
+  | 'push_notifications'
+  | 'event_gallery'
   | 'reports'
   | 'discounts'
   | 'payment_gateways'
@@ -202,7 +215,9 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
       section === 'ticket_templates' ||
       section === 'discounts' ||
       section === 'contacts' ||
-      section === 'sms_campaigns'
+      section === 'sms_campaigns' ||
+      section === 'push_notifications' ||
+      section === 'event_gallery'
     ) {
       loadEvents();
     }
@@ -430,6 +445,8 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
         { id: 'contacts', label: 'بانک مخاطبان', icon: Users },
         { id: 'support', label: '۹. پشتیبانی و تیکت‌ها', icon: LifeBuoy },
         { id: 'reviews', label: '۱۰. نظرات و دیدگاه‌ها', icon: MessageSquare },
+        { id: 'loyalty', label: 'باشگاه مشتریان', icon: Award },
+        { id: 'recommendations', label: 'پیشنهاد هوشمند رویدادها', icon: Sparkles },
       ],
     },
     {
@@ -440,6 +457,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
         { id: 'payment_gateways', label: '۱۲. درگاه پرداخت', icon: CreditCard },
         { id: 'sms_gateways', label: '۱۳. تنظیمات پنل پیامک', icon: MessageSquareText },
         { id: 'sms_campaigns', label: 'ارسال پیامک', icon: Send },
+        { id: 'push_notifications', label: 'اعلان‌ها و Push', icon: Bell },
       ],
     },
     {
@@ -449,6 +467,7 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
         { id: 'banners', label: 'بنرهای صفحه اصلی', icon: ImageIcon },
         { id: 'ticket_templates', label: 'طراحی بلیت اختصاصی', icon: Ticket },
         { id: 'cms', label: '۱۴. مدیریت صفحات سایت', icon: FileText },
+        { id: 'event_gallery', label: 'گالری اختصاصی رویدادها', icon: ImageIcon },
         { id: 'media', label: '۱۵. رسانه و تصاویر', icon: ImageIcon },
         { id: 'brand', label: '۱۶. هویت بصری', icon: Palette },
         { id: 'settings', label: '۱۷. تنظیمات سایت', icon: Settings },
@@ -1112,6 +1131,10 @@ export const SuperAdminPanel: React.FC<SuperAdminPanelProps> = ({
 
           {/* 10. REVIEWS MODERATION */}
           {section === 'reviews' && <AdminReviewsManager events={eventsData.events} />}
+          {section === 'loyalty' && <AdminLoyaltyManager />}
+          {section === 'recommendations' && <AdminRecommendationsPanel />}
+          {section === 'push_notifications' && <AdminPushNotificationsPanel events={eventsData.events} />}
+          {section === 'event_gallery' && <AdminEventGalleryManager events={eventsData.events} />}
 
           {/* 10. FINANCIAL REPORTS */}
           {section === 'reports' && (

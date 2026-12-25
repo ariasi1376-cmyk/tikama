@@ -579,6 +579,10 @@ function tikama_finalize_order_settlement(
             'count' => count($createdTickets),
         ]);
 
+        if (function_exists('tikama_award_loyalty_points')) {
+            tikama_award_loyalty_points($pdo, $orderId, $actorUserId);
+        }
+
         $pdo->commit();
 
         // Dispatch confirmation SMS outside transaction

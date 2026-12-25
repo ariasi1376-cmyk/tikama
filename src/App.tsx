@@ -11,6 +11,7 @@ import { PublicFooter } from './components/PublicFooter';
 import { PublicStorefront } from './components/PublicStorefront';
 import { SalesRepPanel } from './components/SalesRepPanel';
 import { SuperAdminPanel } from './components/admin/SuperAdminPanel';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
 import { apiRequest, applyBrandIdentityToDocument, brandAssetUrl, setAuthToken, toPersianDigits } from './lib/api';
 import type { AuthUser, BrandSettings, Category, EventItem, HeaderMenu, HomepageSection, PublicSettings, SellerPanelSection, SystemStatus } from './types/tikama';
 
@@ -756,7 +757,8 @@ export default function App() {
           </nav>
 
           {/* Zone 3: Primary Action / Account Trigger */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton compact />
             <button
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
               aria-label="تغییر تم روشن و تاریک"
@@ -1287,6 +1289,7 @@ export default function App() {
           routeUserByRole(u);
         }}
       />
+      <OfflineIndicator />
     </div>
   );
 }

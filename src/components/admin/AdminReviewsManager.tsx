@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Award,
   BadgeCheck,
   Ban,
   Check,
@@ -9,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   Filter,
+  Flag,
   MessageSquare,
   Search,
   Star,
@@ -16,6 +18,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, formatJalaliFromIso, formatNumberFa, toPersianDigits } from '../../lib/api';
 import type { EventItem } from '../../types/tikama';
+import { AdminReviewRepliesPanel, AdminReviewReportsPanel } from './AdminReviewRepliesAndReports';
 
 interface ManagedReview {
   id: number;
@@ -34,6 +37,10 @@ interface ManagedReview {
   event_slug?: string;
   related_order_id?: number | null;
   related_order_number?: string | null;
+  loyalty_tier?: { tier_name_fa: string; badge_color: string } | null;
+  replies_count?: number;
+  pending_replies_count?: number;
+  pending_reports_count?: number;
 }
 
 interface ReviewsApiResponse {
@@ -92,6 +99,9 @@ export const AdminReviewsManager: React.FC<{ events: EventItem[] }> = ({ events 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmAction, setConfirmAction] = useState<PendingConfirmAction | null>(null);
   const [rejectionReason, setRejectionReason] = useState<string>('');
+  const [adminView, setAdminView] = useState<'reviews' | 'replies' | 'reports'>('reviews');
+  const [replyModalReview, setReplyModalReview] = useState<ManagedReview | null>(null);
+  const [officialReplyText, setOfficialReplyText] = useState('');
 
   const pageSize = 20;
 
@@ -281,11 +291,30 @@ export const AdminReviewsManager: React.FC<{ events: EventItem[] }> = ({ events 
             جست‌وجوی سراسری در دیتابیس، فیلتر بر اساس رویداد و وضعیت، و تأیید یا رد تکی و گروهی. دیدگاه‌های ردشده حذف نمی‌شوند.
           </p>
         </div>
-        <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-          مجموع نتایج فعلی: {formatNumberFa(totalCount)} دیدگاه
-        </span>
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-[#121620] border border-slate-200 dark:border-white/10">
+          {[
+            { id: 'reviews', label: 'دیدگاه‌ها' },
+            { id: 'replies', label: 'پاسخ‌های تودرتو' },
+            { id: 'reports', label: 'گزارش‌های تخلف' },
+          ].map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              onClick={() => setAdminView(v.id as any)}
+              className={`px-3 py-1.5 rounded-lg font-bold cursor-pointer ${
+                adminView === v.id ? 'bg-white dark:bg-white/10 text-slate-900 dark:text-white' : 'text-slate-500'
+              }`}
+            >
+              {v.label}
+            </button>
+          ))}
+        </div>
       </div>
 
+      {adminView === 'replies' && <AdminReviewRepliesPanel />}
+      {adminView === 'reports' && <AdminReviewReportsPanel />}
+
+      {adminView === 'reviews' && (<>
       {/* Feedback Banner */}
       {feedback && (
         <div
@@ -515,9 +544,26 @@ export const AdminReviewsManager: React.FC<{ events: EventItem[] }> = ({ events 
                             {toPersianDigits(r.author_mobile)}
                           </span>
                         )}
+                        {r.loyalty_tier && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border"
+                            style={{
+                              color: r.loyalty_tier.badge_color,
+                              borderColor: `${r.loyalty_tier.badge_color}55`,
+                              backgroundColor: `${r.loyalty_tier.badge_color}1A`,
+                            }}
+                          >
+                            <Award className="w-3 h-3" /> {r.loyalty_tier.tier_name_fa}
+                          </span>
+                        )}
                         {Boolean(r.is_verified_buyer) && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-600 dark:text-emerald-300 text-[10px] font-bold">
                             <BadgeCheck className="w-3 h-3" /> خریدار تأییدشده
+                          </span>
+                        )}
+                        {Number(r.pending_reports_count || 0) > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-500 text-[10px] font-bold">
+                            <Flag className="w-3 h-3" /> {formatNumberFa(r.pending_reports_count || 0)} گزارش
                           </span>
                         )}
                         <span className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${badge.cls}`}>
@@ -571,6 +617,16 @@ export const AdminReviewsManager: React.FC<{ events: EventItem[] }> = ({ events 
                         رد دیدگاه
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReplyModalReview(r);
+                        setOfficialReplyText('');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#3B6BFF]/10 border border-[#3B6BFF]/25 text-[#3B6BFF] font-bold hover:bg-[#3B6BFF]/20 transition cursor-pointer"
+                    >
+                      پاسخ رسمی
+                    </button>
                   </div>
                 </div>
 
@@ -675,6 +731,47 @@ export const AdminReviewsManager: React.FC<{ events: EventItem[] }> = ({ events 
               </button>
             </div>
           </div>
+        </div>
+      )}
+      </>)}
+
+      {replyModalReview && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setReplyModalReview(null)}>
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await apiRequest(`/api/admin/reviews/${replyModalReview.id}/reply`, {
+                method: 'POST',
+                body: JSON.stringify({ body: officialReplyText }),
+              });
+              setReplyModalReview(null);
+              setOfficialReplyText('');
+              setFeedback({ type: 'ok', text: 'پاسخ رسمی مدیریت منتشر شد.' });
+              await fetchReviews();
+            }}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-[#141720] border border-slate-200 dark:border-white/15 p-6 space-y-4 shadow-2xl"
+          >
+            <h3 className="text-sm font-black text-slate-900 dark:text-white">ثبت پاسخ رسمی مدیریت به {replyModalReview.author_name}</h3>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0f1117] text-slate-500 leading-6">{replyModalReview.comment}</div>
+            <textarea
+              required
+              minLength={2}
+              rows={4}
+              value={officialReplyText}
+              onChange={(e) => setOfficialReplyText(e.target.value)}
+              placeholder="پاسخ رسمی تیکاما..."
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0f1117] border border-slate-200 dark:border-white/10 text-xs"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setReplyModalReview(null)} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-white/15 font-bold cursor-pointer">
+                انصراف
+              </button>
+              <button type="submit" className="px-5 py-2 rounded-xl bg-[#3B6BFF] text-white font-bold cursor-pointer">
+                انتشار پاسخ رسمی
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
