@@ -117,15 +117,77 @@ function formatCountdownHms(totalSeconds: number): string {
   return toPersianDigits(days > 0 ? `${days} روز و ${hms}` : hms);
 }
 
-function getSecondsUntilSale(s: EventSession | null | undefined, refNowMs: number, offsetMs: number): number {
-  if (!s?.availability || s.availability.effective_status !== 'scheduled') return 0;
-  if (s.sale_starts_at) {
-    const targetMs = Date.parse(s.sale_starts_at);
-    if (Number.isFinite(targetMs)) {
-      return Math.max(0, Math.ceil((targetMs - (refNowMs + offsetMs)) / 1000));
-    }
+function parseTehranDateTimeClientMs(dateYmd?: string | null, timeHHmm?: string | null): number | null {
+  if (!dateYmd || !timeHHmm) return null;
+  const normalizeDigits = (s: string) =>
+    String(s)
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .trim();
+  const dRaw = normalizeDigits(dateYmd).replace(/\//g, '-');
+  const tRaw = normalizeDigits(timeHHmm);
+  const dMatch = dRaw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  const tMatch = tRaw.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/);
+  if (!dMatch || !tMatch) return null;
+  const yyyy = dMatch[1];
+  const mm = dMatch[2].padStart(2, '0');
+  const dd = dMatch[3].padStart(2, '0');
+  const hh = tMatch[1].padStart(2, '0');
+  const mi = tMatch[2].padStart(2, '0');
+  const ss = (tMatch[3] || '00').padStart(2, '0');
+  const parsed = Date.parse(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+03:30`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function getSessionStartMs(s: EventSession | null | undefined): number | null {
+  if (!s) return null;
+  const serverStartMs = Number(s.availability?.session_start_ms);
+  if (Number.isFinite(serverStartMs) && serverStartMs > 0) return serverStartMs;
+  return parseTehranDateTimeClientMs(s.session_date, s.start_time);
+}
+
+function isSessionStartedAt(s: EventSession | null | undefined, serverNowMs: number): boolean {
+  if (!s) return false;
+  if (s.availability?.has_started) return true;
+  const startMs = getSessionStartMs(s);
+  return startMs !== null && serverNowMs >= startMs;
+}
+
+function parseSaleStartsAtClientMs(raw?: string | null): number | null {
+  if (!raw || !String(raw).trim()) return null;
+  const s = String(raw).trim();
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) ? ms : null;
   }
-  return Math.max(0, Number(s.availability.seconds_until_sale || 0));
+  const isoLike = s.replace(' ', 'T');
+  const withSec = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(isoLike) ? `${isoLike}:00` : isoLike;
+  const ms = Date.parse(`${withSec}+03:30`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function getRemainingMsUntilSale(s: EventSession | null | undefined, serverNowMs: number): number {
+  if (!s) return 0;
+  const targetFromServer = Number(s.availability?.sale_starts_at_ms);
+  if (Number.isFinite(targetFromServer) && targetFromServer > 0) {
+    return Math.max(0, targetFromServer - serverNowMs);
+  }
+  const targetFromIso = parseSaleStartsAtClientMs(s.sale_starts_at);
+  if (targetFromIso !== null) {
+    return Math.max(0, targetFromIso - serverNowMs);
+  }
+  if (s.availability?.effective_status === 'scheduled') {
+    const remServer = Number(s.availability.remaining_ms);
+    if (Number.isFinite(remServer) && remServer > 0) return remServer;
+    const secs = Number(s.availability.seconds_until_sale || 0);
+    return secs > 0 ? secs * 1000 : 0;
+  }
+  return 0;
+}
+
+function getSecondsUntilSale(s: EventSession | null | undefined, serverNowMs: number): number {
+  const remMs = getRemainingMsUntilSale(s, serverNowMs);
+  return remMs > 0 ? Math.max(1, Math.ceil(remMs / 1000)) : 0;
 }
 
 export const EventBookingView: React.FC<EventBookingViewProps> = ({
@@ -214,10 +276,20 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     moved: false,
   });
   const suppressClickRef = useRef<boolean>(false);
-  const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  // Monotonic server clock anchor: immune to user changing device clock while page stays open
+  const serverClockAnchorRef = useRef<{ serverMs: number; perfMs: number }>({
+    serverMs: publicSettings?.serverNowMs
+      ? Number(publicSettings.serverNowMs)
+      : publicSettings?.serverNowIso
+        ? Date.parse(publicSettings.serverNowIso) || Date.now()
+        : Date.now(),
+    perfMs: typeof performance !== 'undefined' ? performance.now() : 0,
+  });
+  const [serverNowMs, setServerNowMs] = useState<number>(() => serverClockAnchorRef.current.serverMs);
   const [addressCopied, setAddressCopied] = useState<boolean>(false);
-  const refreshedScheduledIdsRef = useRef<Set<number>>(new Set());
+  const retryTimersRef = useRef<Map<number, number>>(new Map());
+  const refreshingEventRef = useRef<boolean>(false);
+  const loadingInFlightRef = useRef<Set<number>>(new Set());
 
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
@@ -235,18 +307,31 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     if (propSeatColors) setSeatColors(propSeatColors);
   }, [propSeatColors]);
 
-  const syncServerClock = (serverNowIso?: string | null) => {
-    if (!serverNowIso) return;
-    const ms = Date.parse(serverNowIso);
-    if (Number.isFinite(ms)) {
-      setServerClockOffsetMs(ms - Date.now());
-      setNowTick(Date.now());
+  const readMonotonicServerNowMs = (): number => {
+    const perfNow = typeof performance !== 'undefined' ? performance.now() : 0;
+    const { serverMs, perfMs } = serverClockAnchorRef.current;
+    return serverMs + Math.max(0, perfNow - perfMs);
+  };
+
+  const syncServerClock = (serverNowIso?: string | null, explicitMs?: number | null) => {
+    const ms =
+      typeof explicitMs === 'number' && Number.isFinite(explicitMs) && explicitMs > 0
+        ? explicitMs
+        : serverNowIso
+          ? Date.parse(serverNowIso)
+          : NaN;
+    if (Number.isFinite(ms) && ms > 0) {
+      const perfNow = typeof performance !== 'undefined' ? performance.now() : 0;
+      serverClockAnchorRef.current = { serverMs: ms, perfMs: perfNow };
+      setServerNowMs(ms);
     }
   };
 
   const loadEventAndSessions = async (preserveSessionId?: number | null) => {
     const [evData, gwData] = await Promise.all([
       apiRequest<{
+        server_now_iso?: string;
+        server_now_ms?: number;
         redirect_to?: string;
         event: EventItem;
         sessions: EventSession[];
@@ -272,14 +357,24 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
       onReplaceEventSlug?.(evData.redirect_to, preserveSessionId || initialSessionId || null);
       return;
     }
-    const publicOnlySessions = (evData.sessions || []).filter(
-      (s) => s.access_status !== 'draft' && s.access_status !== 'reps_only'
-    );
     const serverIso =
-      publicOnlySessions.find((s) => s.availability?.server_now_iso)?.availability?.server_now_iso ||
+      evData.server_now_iso ||
+      (evData.sessions || []).find((s) => s.availability?.server_now_iso)?.availability?.server_now_iso ||
       publicSettings?.serverNowIso;
-    syncServerClock(serverIso);
-    refreshedScheduledIdsRef.current.clear();
+    const serverMs =
+      evData.server_now_ms ||
+      (evData.sessions || []).find((s) => s.availability?.server_now_ms)?.availability?.server_now_ms ||
+      publicSettings?.serverNowMs;
+    syncServerClock(serverIso, serverMs);
+    const effectiveNowMs = readMonotonicServerNowMs();
+
+    const publicOnlySessions = (evData.sessions || []).filter(
+      (s) =>
+        s.access_status !== 'draft' &&
+        s.access_status !== 'reps_only' &&
+        !isSessionStartedAt(s, effectiveNowMs)
+    );
+    loadingInFlightRef.current.clear();
 
     setEvent(evData.event);
     setSessions(publicOnlySessions);
@@ -333,6 +428,8 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
 
   const refreshSessionSeats = async (sid: number) => {
     const res = await apiRequest<{
+      server_now_iso?: string;
+      server_now_ms?: number;
       seats: HallSeat[];
       hasSeatMap: boolean;
       aisles?: HallMapAisle[];
@@ -350,6 +447,7 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
       availability?: EventSession['availability'];
       seatColors?: SeatColors;
     }>(`/api/sessions/${sid}/seats`);
+    syncServerClock(res.server_now_iso || res.availability?.server_now_iso, res.server_now_ms ?? res.availability?.server_now_ms);
     setSeats(res.seats || []);
     setHasSeatMap(Boolean(res.hasSeatMap || (Array.isArray(res.seats) && res.seats.length > 0)));
     if (Array.isArray(res.aisles)) setAisles(res.aisles);
@@ -367,8 +465,8 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     }
     if (res.seatColors) setSeatColors(res.seatColors);
     if (res.availability) {
-      syncServerClock(res.availability.server_now_iso);
       setSelectedSession((prev) => (prev && prev.id === sid ? { ...prev, availability: res.availability } : prev));
+      setSessions((prev) => prev.map((item) => (item.id === sid ? { ...item, availability: res.availability } : item)));
     }
   };
 
@@ -379,7 +477,18 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
     setQuantity(1);
     setErrorMsg('');
     setInfoMsg('');
-    refreshSessionSeats(selectedSession.id).catch((err) => setErrorMsg(err.message));
+    refreshSessionSeats(selectedSession.id).catch((err) => {
+      const msg = String(err?.message || '');
+      if (msg.includes('آغاز شده است')) {
+        setSelectedSession(null);
+        setBookingStage('event');
+        setSessions((prev) => prev.filter((item) => item.id !== selectedSession.id));
+        if (event) {
+          window.history.replaceState({}, '', `/shows/${encodeURIComponent(event.slug)}`);
+        }
+      }
+      setErrorMsg(msg);
+    });
   }, [selectedSession?.id, bookingStage]);
 
   const clampPan = (x: number, y: number, zoom: number) => {
@@ -435,41 +544,98 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   }, [bookingStage, hasSeatMap, hasCoordinateMapEarly, hallLayoutMeta.canvas_width, hallLayoutMeta.canvas_height, seats.length]);
 
   const visibleSessions = useMemo(
-    () => (sessions || []).filter((s) => s.access_status !== 'draft' && s.access_status !== 'reps_only'),
-    [sessions]
+    () =>
+      (sessions || []).filter(
+        (s) =>
+          s.access_status !== 'draft' &&
+          s.access_status !== 'reps_only' &&
+          !isSessionStartedAt(s, serverNowMs)
+      ),
+    [sessions, serverNowMs]
   );
 
-  const hasScheduledSessions = useMemo(() => {
-    if (selectedSession?.availability?.effective_status === 'scheduled') return true;
-    return visibleSessions.some((s) => s.availability?.effective_status === 'scheduled');
-  }, [selectedSession, visibleSessions]);
-
-  // Server-clock-synced live countdown -> auto-unlocks at zero without client clock skew
+  // Sync monotonic server clock on tab focus/visibility return
   useEffect(() => {
-    if (!hasScheduledSessions) return;
-    const t = window.setInterval(() => {
-      const tickNow = Date.now();
-      setNowTick(tickNow);
-      const candidates = selectedSession ? [selectedSession, ...visibleSessions] : visibleSessions;
-      const justUnlocked = candidates.some((s) => {
-        if (s.availability?.effective_status !== 'scheduled') return false;
-        if (refreshedScheduledIdsRef.current.has(s.id)) return false;
-        const rem = getSecondsUntilSale(s, tickNow, serverClockOffsetMs);
-        if (rem <= 0) {
-          refreshedScheduledIdsRef.current.add(s.id);
-          return true;
-        }
-        return false;
-      });
-      if (justUnlocked) {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
         loadEventAndSessions(selectedSession?.id || null).catch(() => {});
         if (selectedSession?.id && bookingStage === 'seat_selection') {
           refreshSessionSeats(selectedSession.id).catch(() => {});
         }
       }
-    }, 1000);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [eventSlugOrId, selectedSession?.id, bookingStage]);
+
+  // Cleanup any retry timers on unmount
+  useEffect(() => {
+    return () => {
+      retryTimersRef.current.forEach((tid) => window.clearTimeout(tid));
+      retryTimersRef.current.clear();
+    };
+  }, []);
+
+  // Continuous server-synced monotonic tick (250ms):
+  // 1) Immediately hides any session whose Asia/Tehran start time is reached.
+  // 2) Ticks scheduled sale countdown smoothly and verifies with server at exact zero (never unlocks early).
+  useEffect(() => {
+    const hasTrackedSessions = sessions.length > 0 || Boolean(selectedSession);
+    if (!hasTrackedSessions) return;
+    const t = window.setInterval(() => {
+      const curNowMs = readMonotonicServerNowMs();
+      setServerNowMs(curNowMs);
+
+      // If currently selected session just reached its start time, exit seat selection cleanly
+      if (selectedSession && isSessionStartedAt(selectedSession, curNowMs)) {
+        setSelectedSeatIds([]);
+        setCheckoutModalOpen(false);
+        setSelectedSession(null);
+        setBookingStage('event');
+        setInfoMsg('');
+        setErrorMsg('زمان شروع این سانس فرا رسیده و از لیست سانس‌های قابل نمایش حذف شده است.');
+        if (event) {
+          window.history.replaceState({}, '', `/shows/${encodeURIComponent(event.slug)}`);
+        }
+        return;
+      }
+
+      // Trigger authoritative server re-check when a scheduled countdown hits zero
+      const candidates = selectedSession ? [selectedSession, ...visibleSessions] : visibleSessions;
+      for (const s of candidates) {
+        if (s.availability?.effective_status !== 'scheduled') continue;
+        const remMs = getRemainingMsUntilSale(s, curNowMs);
+        if (remMs <= 0 && !loadingInFlightRef.current.has(s.id) && !refreshingEventRef.current) {
+          loadingInFlightRef.current.add(s.id);
+          refreshingEventRef.current = true;
+          const sid = s.id;
+          Promise.resolve()
+            .then(async () => {
+              await loadEventAndSessions(selectedSession?.id || null);
+              if (selectedSession?.id === sid && bookingStage === 'seat_selection') {
+                await refreshSessionSeats(sid);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              refreshingEventRef.current = false;
+              const freshNow = readMonotonicServerNowMs();
+              const prevTimer = retryTimersRef.current.get(sid);
+              if (prevTimer) window.clearTimeout(prevTimer);
+              // Retry shortly if server still hasn't crossed start timestamp (e.g. slight network jitter)
+              const timerId = window.setTimeout(() => {
+                retryTimersRef.current.delete(sid);
+                loadingInFlightRef.current.delete(sid);
+              }, 350);
+              retryTimersRef.current.set(sid, timerId);
+              setServerNowMs(freshNow);
+            });
+          break;
+        }
+      }
+    }, 250);
     return () => window.clearInterval(t);
-  }, [hasScheduledSessions, serverClockOffsetMs, selectedSession?.id, visibleSessions, bookingStage]);
+  }, [sessions.length, selectedSession?.id, visibleSessions, bookingStage, event]);
 
   const seatsByRow = useMemo(() => {
     const map = new Map<string, HallSeat[]>();
@@ -548,10 +714,13 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   }, [subtotalToman, activeSessionDiscountPercent]);
 
   const sessionAvail = selectedSession?.availability;
-  const saleCountdown = getSecondsUntilSale(selectedSession, nowTick, serverClockOffsetMs);
-  const canPurchaseSession = sessionAvail
-    ? sessionAvail.can_buy && saleCountdown <= 0
-    : selectedSession?.status === 'on_sale';
+  const saleRemainingMs = getRemainingMsUntilSale(selectedSession, serverNowMs);
+  const saleCountdown = getSecondsUntilSale(selectedSession, serverNowMs);
+  const selectedSessionStarted = isSessionStartedAt(selectedSession, serverNowMs);
+  const canPurchaseSession =
+    !selectedSessionStarted &&
+    saleRemainingMs <= 0 &&
+    (sessionAvail ? Boolean(sessionAvail.can_buy) : selectedSession?.status === 'on_sale');
 
   const neshanNavUrl = useMemo(() => (event ? resolveSafeNeshanUrl(event) : ''), [event]);
   const venueGeoLine = useMemo(() => {
@@ -585,6 +754,15 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
   };
 
   function enterSessionSeatSelection(session: EventSession) {
+    const curNowMs = readMonotonicServerNowMs();
+    if (isSessionStartedAt(session, curNowMs)) {
+      setErrorMsg('زمان شروع این سانس فرا رسیده و دیگر قابل انتخاب نیست.');
+      setSessions((prev) => prev.filter((item) => item.id !== session.id));
+      return;
+    }
+    if (getRemainingMsUntilSale(session, curNowMs) > 0 || session.availability?.effective_status === 'scheduled') {
+      return;
+    }
     setSelectedSeatIds([]);
     setSelectedSession(session);
     setBookingStage('seat_selection');
@@ -1033,11 +1211,14 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                         .slice(0, 2)
                         .join(' · ')
                     : '';
+                  const optRemMs = getRemainingMsUntilSale(s, serverNowMs);
+                  const optScheduled = s.availability?.effective_status === 'scheduled' || optRemMs > 0;
                   return (
-                    <option key={s.id} value={s.id}>
+                    <option key={s.id} value={s.id} disabled={optScheduled && s.id !== selectedSession.id}>
                       {dp.weekdayFa ? `${dp.weekdayFa}، ` : ''}
                       {dp.shortDateFa} — ساعت {toPersianDigits(s.start_time)}
                       {firstTags ? ` (${toPersianDigits(firstTags)})` : ''}
+                      {optScheduled ? ' [هنوز شروع نشده]' : ''}
                     </option>
                   );
                 })}
@@ -1889,12 +2070,13 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
               {visibleSessions.map((s) => {
                 const av = s.availability;
                 const eff = av?.effective_status || s.status;
-                const cardCountdown = getSecondsUntilSale(s, nowTick, serverClockOffsetMs);
-                const isFutureSale = eff === 'scheduled' && cardCountdown > 0;
+                const cardRemainingMs = getRemainingMsUntilSale(s, serverNowMs);
+                const cardCountdown = cardRemainingMs > 0 ? Math.max(1, Math.ceil(cardRemainingMs / 1000)) : 0;
+                const isFutureSale = eff === 'scheduled' || cardRemainingMs > 0;
                 const isSoldOut = eff === 'sold_out' || (av ? av.remaining_capacity <= 0 : s.capacity - s.sold_count <= 0);
                 const isClosed = eff === 'sales_closed_cutoff' || eff === 'sales_closed';
                 const isPaused = eff === 'paused';
-                const canBuy = !isSoldOut && !isClosed && !isPaused && (av ? av.can_buy && cardCountdown <= 0 : s.status === 'on_sale');
+                const canBuy = !isSoldOut && !isClosed && !isPaused && !isFutureSale && (av ? av.can_buy && cardRemainingMs <= 0 : s.status === 'on_sale');
                 const isSelected = selectedSession?.id === s.id && canBuy;
                 const dateParts = formatJalaliWeekdayDate(s.session_date, s.jalali_date);
                 const sessionTags = Array.isArray(s.tags) ? s.tags.filter((t) => t && t.label && t.label.trim()) : [];
@@ -2065,25 +2247,27 @@ export const EventBookingView: React.FC<EventBookingViewProps> = ({
                     {/* Action Button */}
                     <button
                       type="button"
-                      disabled={isSoldOut || isClosed || isPaused}
+                      disabled={isSoldOut || isClosed || isPaused || isFutureSale || !canBuy}
                       onClick={() => enterSessionSeatSelection(s)}
                       style={canBuy ? { backgroundColor: 'var(--tikama-button)' } : undefined}
                       className={`w-full py-2.5 px-4 rounded-xl text-xs font-extrabold transition inline-flex items-center justify-center gap-2 ${
                         canBuy
                           ? 'text-white hover:opacity-95 cursor-pointer shadow-sm'
                           : isFutureSale
-                            ? 'bg-sky-600/15 hover:bg-sky-600/25 text-sky-700 dark:text-sky-200 border border-sky-500/30 cursor-pointer'
+                            ? 'bg-sky-600/15 text-sky-700 dark:text-sky-200 border border-sky-500/30 cursor-not-allowed'
                             : 'bg-slate-200 dark:bg-white/10 text-slate-600 dark:text-slate-300 cursor-not-allowed'
                       }`}
                     >
-                      <Ticket className="w-4 h-4" />
+                      {isFutureSale ? <Timer className="w-4 h-4 shrink-0" /> : <Ticket className="w-4 h-4 shrink-0" />}
                       <span>
                         {canBuy
                           ? s.sale_type === 'capacity'
                             ? 'انتخاب تعداد و خرید بلیت'
                             : 'انتخاب صندلی و خرید بلیت'
                           : isFutureSale
-                            ? 'مشاهده زمان‌شمار شروع فروش'
+                            ? cardCountdown > 0
+                              ? `غیرفعال تا شروع فروش (${formatCountdownHms(cardCountdown)})`
+                              : 'در حال فعال‌سازی فروش...'
                             : isSoldOut
                               ? 'تکمیل ظرفیت'
                               : isPaused

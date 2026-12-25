@@ -107,7 +107,12 @@ function tikama_handle_orders_payments_routes(
         $mode = ($channel === 'representative' || $channel === 'guest') ? 'rep' : 'online';
         $avail = tikama_evaluate_session_availability($ev, $sess, $mode, $cutoff);
         if (!$avail['allowed']) {
-            tikama_json_response(400, ['error' => $avail['reason']]);
+            tikama_json_response(400, [
+                'error' => $avail['reason'],
+                'server_now_iso' => $avail['server_now_iso'],
+                'server_now_ms' => $avail['server_now_ms'],
+                'availability' => $avail,
+            ]);
         }
 
         $itemsToCreate = [];

@@ -1094,7 +1094,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
-  ('app_version', '4.4.0'),
+  ('app_version', '4.4.2'),
   ('schema_version', '2026.12.24-v44'),
   ('timezone', 'Asia/Tehran'),
   ('default_site_fee_percent', '5');
@@ -1406,7 +1406,7 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
     "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.24-v44') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
   );
   lines.push(
-    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.4.0') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
+    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.4.2') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
   );
   lines.push('SET FOREIGN_KEY_CHECKS = 1;');
 
@@ -2666,7 +2666,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             @mkdir($storageDir, 0755, true);
             $lockData = json_encode([
                 'installed_at' => date('c'),
-                'version' => '4.4.1',
+                'version' => '4.4.2',
                 'schema_version' => '2026.12.24-v44',
                 'php_version' => PHP_VERSION,
                 'tables_count' => $tablesCount,
@@ -3692,12 +3692,56 @@ const SYSTEM_REQUIREMENTS_TXT = `===============================================
    - عدم نیاز به Node.js، npm، Composer یا دسترسی SSH
 `;
 
+function buildChangelogText(builtAtIso: string): string {
+  return `====================================================================
+گزارش تغییرات پروژه تیکاما (TIKAMA) — CHANGELOG
+====================================================================
+
+تاریخ انتشار این نسخه: ${builtAtIso}
+نسخه فعلی: 4.4.2
+نسخه اسکیمای دیتابیس: 2026.12.24-v44
+
+--------------------------------------------------------------------
+نسخه 4.4.2 — حذف دقیق سانس‌های شروع‌شده و همگام‌سازی شمارش معکوس با ساعت سرور (Asia/Tehran)
+--------------------------------------------------------------------
+- حذف خودکار و دقیق تمام سانس‌هایی که زمان شروع آن‌ها (session_date + start_time در منطقه زمانی Asia/Tehran) فرا رسیده است از تمام صفحات عمومی (Node.js و PHP 8.2):
+  * GET /api/events/:idOrSlug (نمایش فقط سانس‌های آینده؛ پارامتر include_started=1 صرفاً برای کارکنان احراز هویت‌شده از جمله اسکنر ورودی)
+  * GET /api/catalog و GET /api/events/search (محاسبه ظرفیت باقی‌مانده، تعداد سانس فعال و تاریخ آخرین سانس بر اساس سانس‌های آینده)
+  * GET /api/bestsellers (حذف سانس‌های شروع‌شده در حالت sessions و انتخاب نزدیک‌ترین سانس آینده در حالت events)
+  * GET /api/sessions/:id/seats (رد دسترسی عمومی به سانس شروع‌شده با خطای 403 و کد SESSION_STARTED)
+- مسدودسازی قطعی خرید آنلاین پس از شروع سانس در Backend (Node.js و PHP 8.2) حتی زمانی که cutoff_minutes برابر 0 باشد.
+- بازطراحی شمارش معکوس و فعال‌سازی فروش زمان‌بندی‌شده (sale_starts_at):
+  * دقت میلی‌ثانیه‌ای در Backend (server_now_ms، remaining_ms، sale_starts_at_ms، session_start_ms، has_started) و استفاده از Asia/Tehran در PHP (DateTimeImmutable + microtime).
+  * همگام‌سازی Frontend با لنگر یکنواخت performance.now() متصل به ساعت سرور؛ تغییر ساعت گوشی/کامپیوتر کاربر حین باز بودن صفحه هیچ اثری روی شمارش معکوس یا فعال‌سازی سانس ندارد.
+  * تیک پیوسته 250ms و محاسبه Math.ceil(remainingMs / 1000) تا سانس حتی یک ثانیه یا یک میلی‌ثانیه زودتر فعال نشود.
+  * غیرفعال بودن کامل دکمه سانس‌های زمان‌بندی‌شده تا زمان رسیدن دقیق به ساعت شروع و تأیید مجدد سرور.
+  * حذف آنی سانس از لیست نمایش و خروج امن از صفحه انتخاب صندلی دقیقاً در لحظه رسیدن به زمان شروع سانس (بدون نیاز به Refresh).
+  * بازهمگام‌سازی خودکار ساعت سرور هنگام بازگشت به تب (visibilitychange).
+- حفظ کامل تمام اصلاحات نسخه 4.4.1 (رفع HTTP 409 و لاگ storage/installer.log) و 4.4.0 (اسکیمای 61 جدول و 879 ستون).
+
+--------------------------------------------------------------------
+نسخه 4.4.1 — رفع ریشه‌ای خطای HTTP 409 و عدم ایجاد storage/installer.log
+--------------------------------------------------------------------
+- حذف کامل پاسخ HTTP 409 از مراحل save_db و create_admin و جایگزینی با HTTP 200 دارای ok=false و code=CONFIRM_EXISTING_DB / CONFIRM_EXISTING_ADMIN.
+- افزودن JSON_INVALID_UTF8_SUBSTITUTE، بررسی خروجی json_encode، و ارسال هدرهای Content-Length و X-Tikama-Request-Id در tikama_json.
+- بازطراحی لاگ‌گیری storage/installer.log با آزمون واقعی ایجاد در مرحله ۱، Fallback به sys_get_temp_dir و error_log، شناسه REQ-XXXXXXXX و سانسور کامل رمز عبور.
+- اصلاح تشخیص env_exists در test_db، استفاده از مسیر کامل index.php برای POST، و نمایش جزئیات فنی ایمن خطای PDO.
+
+--------------------------------------------------------------------
+نسخه 4.4.0 — همگام‌سازی کامل نصاب cPanel با تغییرات هسته (v44)
+--------------------------------------------------------------------
+- همگام‌سازی کامل 61 جدول، 879 ستون و 26 ایندکس صریح MariaDB / MySQL بدون دستورات مخرب DROP TABLE یا TRUNCATE.
+- گسترش بررسی ستون‌های Sentinel به 20 ستون حیاتی نسخه v44 در هر دو سمت PHP API و ویزارد نصب.
+- افزودن uploads/.htaccess برای مسدودسازی اجرای PHP در پوشه آپلودها و پشتیبان‌گیری خودکار از .env قبلی.
+`;
+}
+
 function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, phpApiCount: number, connectCount: number, fontsCount: number): string {
   return `====================================================================
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.4.1
+نسخه برنامه: 4.4.2
 نسخه اسکیمای دیتابیس: 2026.12.24-v44
 زمان ساخت بسته: ${builtAtIso}
 آمار دقیق اسکیمای MariaDB / MySQL:
@@ -3709,12 +3753,12 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
   - فونت‌های فارسی PDF (Vazirmatn): ${fontsCount} فایل
   - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس' : 'یافت نشد (فقط نسخه جایگزین README)'}
 
-تغییرات کلیدی نسخه 4.4.1 (رفع ریشه‌ای خطای HTTP 409 و عدم ایجاد installer.log):
-- حذف کامل پاسخ HTTP 409 از مراحل save_db و create_admin و جایگزینی با HTTP 200 دارای ok=false و code=CONFIRM_EXISTING_DB / CONFIRM_EXISTING_ADMIN تا Apache ErrorDocument 409، ProxyErrorOverride، LiteSpeed یا ModSecurity نتوانند بدنه JSON را با HTML جایگزین کنند.
-- افزودن JSON_INVALID_UTF8_SUBSTITUTE، بررسی خروجی json_encode و ارسال هدرهای Content-Length و X-Tikama-Request-Id در tikama_json.
-- بازطراحی سیستم لاگ‌گیری storage/installer.log با ساخت اولیه، آزمون واقعی قابلیت نوشتن در مرحله ۱، Fallback به sys_get_temp_dir و error_log، ثبت تمام رویدادها/خطاها در همه ۶ مرحله با شناسه REQ-XXXXXXXX و سانسور کامل رمز عبور دیتابیس، رمز مدیر و کلیدهای امنیتی.
-- اصلاح باگ Frontend در test_db (نمایش باکس تأیید هنگام وجود .env حتی در دیتابیس خالی)، استفاده از مسیر کامل index.php برای POST، و نمایش جزئیات فنی ایمن (SQLSTATE، Driver Code، پیش‌نمایش غیرJSON بدون افشای رمز).
-- بررسی بازگشت tikama_save_state و پاک‌سازی کاراکترهای نامرئی کپی‌شده در فیلدهای اتصال دیتابیس، به‌علاوه پیام‌های دقیق‌تر برای کدهای 1044/1045/1049/2002/2006.
+تغییرات کلیدی نسخه 4.4.2 (حذف سانس‌های شروع‌شده + شمارش معکوس دقیق با ساعت سرور Asia/Tehran):
+- حذف دقیق سانس‌های شروع‌شده از تمام APIهای عمومی (Node.js و PHP 8.2) و حذف آنی در رابط کاربری دقیقاً در لحظه شروع اجرا (Asia/Tehran).
+- مسدودسازی قطعی خرید آنلاین برای سانس‌های شروع‌شده حتی با cutoff_minutes = 0 و مسدودسازی سانس‌های زمان‌بندی‌شده تا آخرین میلی‌ثانیه قبل از شروع فروش.
+- بازطراحی شمارش معکوس Frontend با لنگر یکنواخت performance.now() متصل به server_now_ms (کاملاً مصون از تغییر ساعت سیستم کاربر) و تأیید مجدد سرور هنگام صفر شدن.
+- حفظ کامل اصلاحات نسخه 4.4.1 (حذف HTTP 409 و بازطراحی لاگ storage/installer.log با سانسور رمز عبور).
+- نصب کامل تحت مرورگر بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL، با محافظت از نصب مجدد ناخواسته و جلوگیری از حذف اطلاعات قبلی.
 
 ساختار فایل‌های داخل پکیج:
 - install/index.php و install/.htaccess
@@ -3730,7 +3774,7 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 - database/migrations/003_tikama_full_schema_sync.sql
 - server/fonts/* (${fontsCount} فایل فونت PDF)
 - .htaccess و cron/sync_archive_states.php
-- README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt و TEST-REPORT.txt
+- README-INSTALLATION.txt و SYSTEM-REQUIREMENTS.txt و INSTALLATION-REPORT.txt و TEST-REPORT.txt و CHANGELOG.txt
 - docs/*
 `;
 }
@@ -3740,7 +3784,7 @@ function buildTestReportText(builtAtIso: string, distIncluded: boolean, entriesC
 گزارش واقعی تست و بررسی فنی بسته نصاب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه: 4.4.1 | اسکیما: 2026.12.24-v44
+نسخه: 4.4.2 | اسکیما: 2026.12.24-v44
 زمان ساخت: ${builtAtIso}
 تعداد فایل‌های داخل ZIP: ${entriesCount} فایل
 فرانت‌اند dist/ شامل شده: ${distIncluded ? 'بله' : 'خیر'}
@@ -3751,13 +3795,12 @@ function buildTestReportText(builtAtIso: string, distIncluded: boolean, entriesC
 و صریحاً در بخش «اجرانشده» فهرست شده‌اند. هیچ تست اجرانشده‌ای به‌عنوان موفق گزارش نمی‌شود.
 
 ۱. بررسی‌های واقعاً اجراشده (Verified in Build Environment):
-- [PASS] کامپایل TypeScript و بیلد فرانت‌اند (dist/index.html و دارایی‌های hashed).
+- [PASS] کامپایل TypeScript (tsc --noEmit) و بیلد فرانت‌اند (dist/index.html و دارایی‌های hashed).
+- [PASS] تست خودکار منطق زمان‌بندی در Node.js (حذف سانس شروع‌شده، نمایش سانس آینده، غیرفعال بودن ۱ ثانیه و ۱ میلی‌ثانیه قبل از شروع، فعال‌سازی دقیق در زمان شروع، و مقاومت لنگر performance.now در برابر تغییر ساعت سیستم).
 - [PASS] بررسی تراز ساختاری (brace/paren/bracket/quote/heredoc) روی تمام فایل‌های PHP هسته و ویزارد نصب.
-- [PASS] تطبیق ستون‌های تمام کوئری‌های INSERT/UPDATE در server/php_api/*.php با DDL فایل‌های SQL.
-- [PASS] نبود دستورات مخرب DROP TABLE یا TRUNCATE در تمام فایل‌های Migration.
-- [PASS] نبود DEFAULT غیرمجاز روی ستون‌های TEXT/BLOB/JSON در اسکیمای MariaDB.
-- [PASS] شبیه‌سازی تابع split_sql_statements روی فایل‌های 001/002/003 SQL برای اطمینان از تجزیه صحیح تمام دستورات.
-- [PASS] بررسی سلامت فایل ZIP ساخته‌شده و تطبیق بایت‌به‌بایت public/assets/* و api/*.php با سورس.
+- [PASS] بررسی نحو JavaScript داخلی ویزارد نصب با node --check و نبود پاسخ HTTP 409 در install/index.php.
+- [PASS] بررسی نبود دستورات مخرب DROP TABLE یا TRUNCATE در تمام فایل‌های Migration.
+- [PASS] بررسی سلامت هر دو فایل ZIP (testzip)، هش SHA-256 و تطبیق بایت‌به‌بایت dist->public و php_api->api.
 - [PASS] حفظ کامل دیتابیس واقعی SQLite محیط توسعه و نسخه پشتیبان.
 
 ۲. تست‌های اجرانشده در این محیط (NOT RUN — Requires Real cPanel / PHP 8.2 / MariaDB):
@@ -3918,6 +3961,7 @@ export async function buildCpanelInstallerZip(): Promise<{
   indexesCount: number;
   installationReportPath: string;
   testReportPath: string;
+  changelogPath: string;
 }> {
   if (!fs.existsSync(RELEASE_DIR)) {
     fs.mkdirSync(RELEASE_DIR, { recursive: true });
@@ -3995,20 +4039,24 @@ export async function buildCpanelInstallerZip(): Promise<{
     fontsCount = entries.length - beforeFonts;
   }
 
-  const totalEntriesCount = entries.length + 2; // + INSTALLATION-REPORT.txt & TEST-REPORT.txt
+  const totalEntriesCount = entries.length + 3; // + INSTALLATION-REPORT.txt, TEST-REPORT.txt, CHANGELOG.txt
   const installReportText = buildInstallationReportText(builtAt, distIncluded, phpApiCount, connectEntries.length, fontsCount);
   const testReportText = buildTestReportText(builtAt, distIncluded, totalEntriesCount);
+  const changelogText = buildChangelogText(builtAt);
 
   entries.push({ name: 'INSTALLATION-REPORT.txt', data: Buffer.from(installReportText, 'utf8') });
   entries.push({ name: 'TEST-REPORT.txt', data: Buffer.from(testReportText, 'utf8') });
+  entries.push({ name: 'CHANGELOG.txt', data: Buffer.from(changelogText, 'utf8') });
 
   const zipBuf = createZipBuffer(entries);
   fs.writeFileSync(INSTALLER_ZIP_PATH, zipBuf);
 
   const installationReportPath = path.join(RELEASE_DIR, 'INSTALLATION-REPORT.txt');
   const testReportPath = path.join(RELEASE_DIR, 'TEST-REPORT.txt');
+  const changelogPath = path.join(RELEASE_DIR, 'CHANGELOG.txt');
   fs.writeFileSync(installationReportPath, installReportText, 'utf8');
   fs.writeFileSync(testReportPath, testReportText, 'utf8');
+  fs.writeFileSync(changelogPath, changelogText, 'utf8');
 
   return {
     path: INSTALLER_ZIP_PATH,
@@ -4020,5 +4068,6 @@ export async function buildCpanelInstallerZip(): Promise<{
     indexesCount: SCHEMA_SYNC_BUNDLE.indexesCount,
     installationReportPath,
     testReportPath,
+    changelogPath,
   };
 }

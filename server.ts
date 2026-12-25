@@ -65,6 +65,7 @@ import {
 import {
   createExtensionsRouter,
   evaluateSessionAvailability,
+  isSessionStartedTehran,
   sanitizeSeatsForCaller,
   syncEventArchiveStates,
 } from './server/extensions.ts';
@@ -836,7 +837,29 @@ app.get('/api/catalog', (req, res) => {
   }
   sql += ' ORDER BY e.is_featured DESC, online_tickets_sold DESC, e.id DESC';
 
-  const events = db.prepare(sql).all(...params);
+  const nowMs = Date.now();
+  const rawEvents = db.prepare(sql).all(...params) as any[];
+  const sessForCatalog = db.prepare(
+    `SELECT session_date, start_time, jalali_date, capacity, sold_count, COALESCE(guest_count, 0) as guest_count,
+            COALESCE(online_sale_status, 'active') as online_sale_status, status
+     FROM event_sessions
+     WHERE event_id = ? AND COALESCE(access_status, 'public') = 'public' AND status != 'cancelled'
+     ORDER BY session_date ASC, start_time ASC`
+  );
+  const events = rawEvents.map((ev) => {
+    const futureSess = (sessForCatalog.all(ev.id) as any[]).filter((s) => !isSessionStartedTehran(s, nowMs));
+    const activeCount = futureSess.filter((s) => s.online_sale_status !== 'disabled').length;
+    const remCap = futureSess
+      .filter((s) => s.online_sale_status !== 'disabled' && s.online_sale_status !== 'paused')
+      .reduce((acc, s) => acc + Math.max(0, Number(s.capacity || 0) - Number(s.sold_count || 0) - Number(s.guest_count || 0)), 0);
+    const lastFuture = futureSess.length > 0 ? futureSess[futureSess.length - 1] : null;
+    return {
+      ...ev,
+      active_sessions_count: activeCount,
+      remaining_capacity: remCap,
+      last_session_jalali: lastFuture?.jalali_date || '',
+    };
+  });
   const archivePreview = db
     .prepare(
       `SELECT e.*, c.name as category_name, c.slug as category_slug,
@@ -859,6 +882,8 @@ app.get('/api/catalog', (req, res) => {
   const sysCfg = getSystemSettingsMap();
 
   res.json({
+    server_now_iso: new Date(nowMs).toISOString(),
+    server_now_ms: nowMs,
     categories,
     events,
     archivePreview,
@@ -929,7 +954,12 @@ app.get('/api/events/:idOrSlug', (req, res) => {
       });
   event.neshan_resolved_url = neshanResolvedUrl;
 
-  const sessionsRaw = db
+  const nowMs = Date.now();
+  const serverNowIso = new Date(nowMs).toISOString();
+  const isStaff = Boolean(req.authUser && ['super_admin', 'sales_rep', 'scanner'].includes(req.authUser.role));
+  const includeStarted = isStaff && (req.query.include_started === '1' || req.query.scope === 'staff');
+
+  const sessionsRawAll = db
     .prepare(
       `SELECT s.*,
               (SELECT COUNT(*) FROM hall_seats hs WHERE hs.session_id = s.id AND hs.status = 'available') as available_seats
@@ -938,6 +968,10 @@ app.get('/api/events/:idOrSlug', (req, res) => {
        ORDER BY s.session_date ASC, s.start_time ASC`
     )
     .all(event.id) as any[];
+
+  const sessionsRaw = includeStarted
+    ? sessionsRawAll
+    : sessionsRawAll.filter((s) => !isSessionStartedTehran(s, nowMs));
 
   const sessions = attachTagsToSessions(
     attachSessionFillStats(
@@ -1006,7 +1040,17 @@ app.get('/api/events/:idOrSlug', (req, res) => {
     }
   }
 
-  res.json({ event, sessions, reviews, announcements, contentBlocks, similarEvents, hallMapLayout });
+  res.json({
+    server_now_iso: serverNowIso,
+    server_now_ms: nowMs,
+    event,
+    sessions,
+    reviews,
+    announcements,
+    contentBlocks,
+    similarEvents,
+    hallMapLayout,
+  });
 });
 
 app.post('/api/events/:id/reviews', requireAuth, (req, res) => {
@@ -1083,9 +1127,23 @@ app.get('/api/sessions/:id/seats', (req, res) => {
   // Enforce strict session access privacy on direct URL/API access
   const caller = req.authUser;
   const accessStatus = String(session.access_status || 'public');
+  const nowMs = Date.now();
   if (!caller || caller.role === 'customer') {
     if (accessStatus !== 'public' || session.status === 'cancelled') {
-      res.status(403).json({ error: 'دسترسی عمومی برای این سانس فعال نیست.' });
+      res.status(403).json({
+        error: 'دسترسی عمومی برای این سانس فعال نیست.',
+        server_now_iso: new Date(nowMs).toISOString(),
+        server_now_ms: nowMs,
+      });
+      return;
+    }
+    if (isSessionStartedTehran(session, nowMs)) {
+      res.status(403).json({
+        error: 'این سانس آغاز شده است و دیگر قابل مشاهده یا خرید نیست.',
+        code: 'SESSION_STARTED',
+        server_now_iso: new Date(nowMs).toISOString(),
+        server_now_ms: nowMs,
+      });
       return;
     }
   } else if (caller.role === 'sales_rep') {
@@ -1213,6 +1271,8 @@ app.get('/api/sessions/:id/seats', (req, res) => {
 
   const [sessionWithTags] = attachTagsToSessions([sessionWithStats || session]);
   res.json({
+    server_now_iso: availability.server_now_iso,
+    server_now_ms: availability.server_now_ms,
     session: sessionWithTags || sessionWithStats || session,
     hasSeatMap: isSeated,
     seats,
@@ -1444,7 +1504,10 @@ app.post('/api/orders', async (req, res) => {
         channel: finalChannel === 'online' ? 'online' : 'rep',
       });
       if (!avail.can_buy) {
-        throw new Error(avail.reason || 'فروش این سانس فعال نیست.');
+        throw Object.assign(new Error(avail.reason || 'فروش این سانس فعال نیست.'), {
+          statusCode: 400,
+          availability: avail,
+        });
       }
 
       const event = db.prepare('SELECT * FROM events WHERE id = ?').get(session.event_id) as {
@@ -1703,8 +1766,15 @@ app.post('/api/orders', async (req, res) => {
       }
     }
     res.json(result);
-  } catch (err: unknown) {
-    res.status(409).json({ error: err instanceof Error ? err.message : 'خطا در ثبت سفارش' });
+  } catch (err: any) {
+    const nowMs = Date.now();
+    const statusCode = Number(err?.statusCode || 409);
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : 'خطا در ثبت سفارش',
+      server_now_iso: err?.availability?.server_now_iso || new Date(nowMs).toISOString(),
+      server_now_ms: err?.availability?.server_now_ms || nowMs,
+      ...(err?.availability ? { availability: err.availability } : {}),
+    });
   }
 });
 

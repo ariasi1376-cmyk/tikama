@@ -4,7 +4,7 @@
  */
 declare(strict_types=1);
 
-const TIKAMA_APP_VERSION = '4.4.0';
+const TIKAMA_APP_VERSION = '4.4.2';
 const TIKAMA_SCHEMA_VERSION = '2026.12.24-v44';
 
 function tikama_root_dir(): string
@@ -2251,10 +2251,76 @@ function tikama_sync_archive_states(PDO $pdo): void
     }
 }
 
+function tikama_tehran_now_ms(): int
+{
+    return (int)floor(microtime(true) * 1000.0);
+}
+
+function tikama_parse_tehran_ms(string $dateYmd, string $timeHHmm): ?int
+{
+    $dRaw = str_replace('/', '-', trim(tikama_digits_ascii($dateYmd)));
+    $tRaw = trim(tikama_digits_ascii($timeHHmm));
+    if ($dRaw === '' || $tRaw === '') {
+        return null;
+    }
+    if (!preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})/', $dRaw, $dm)) {
+        return null;
+    }
+    if (!preg_match('/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/', $tRaw, $tm)) {
+        return null;
+    }
+    $iso = sprintf(
+        '%04d-%02d-%02d %02d:%02d:%02d',
+        (int)$dm[1],
+        (int)$dm[2],
+        (int)$dm[3],
+        (int)$tm[1],
+        (int)$tm[2],
+        isset($tm[3]) ? (int)$tm[3] : 0
+    );
+    try {
+        $dt = new DateTimeImmutable($iso, new DateTimeZone('Asia/Tehran'));
+        return (int)$dt->getTimestamp() * 1000;
+    } catch (Throwable) {
+        return null;
+    }
+}
+
+function tikama_parse_sale_ts_ms(?string $raw): ?int
+{
+    $s = trim((string)($raw ?? ''));
+    if ($s === '') {
+        return null;
+    }
+    try {
+        if (preg_match('/(?:Z|[+-]\d{2}:?\d{2})$/i', $s)) {
+            $dt = new DateTimeImmutable($s);
+        } else {
+            $dt = new DateTimeImmutable(str_replace('T', ' ', $s), new DateTimeZone('Asia/Tehran'));
+        }
+        $sec = (int)$dt->getTimestamp();
+        $us = (int)$dt->format('u');
+        return $sec * 1000 + (int)floor($us / 1000);
+    } catch (Throwable) {
+        return null;
+    }
+}
+
+function tikama_is_session_started(array $session, ?int $nowMs = null): bool
+{
+    $refMs = $nowMs ?? tikama_tehran_now_ms();
+    $startMs = tikama_parse_tehran_ms(
+        (string)($session['session_date'] ?? ''),
+        (string)($session['start_time'] ?? '')
+    );
+    return $startMs !== null && $refMs >= $startMs;
+}
+
 function tikama_evaluate_session_availability(array $event, array $session, string $mode = 'online', int $cutoffMinutes = 0): array
 {
-    $nowTs = time();
-    $serverNowIso = gmdate('c', $nowTs);
+    $nowMs = tikama_tehran_now_ms();
+    $nowTs = (int)floor($nowMs / 1000);
+    $serverNowIso = gmdate('Y-m-d\TH:i:s', $nowTs) . sprintf('.%03dZ', $nowMs % 1000);
     $cap = max(0, (int)($session['capacity'] ?? 0));
     $sold = max(0, (int)($session['sold_count'] ?? 0));
     $guest = max(0, (int)($session['guest_count'] ?? 0));
@@ -2262,18 +2328,20 @@ function tikama_evaluate_session_availability(array $event, array $session, stri
         ? max(0, (int)$session['remaining_seats'])
         : max(0, $cap - $sold - $guest);
 
+    $sessStartMs = tikama_parse_tehran_ms(
+        (string)($session['session_date'] ?? ''),
+        (string)($session['start_time'] ?? '')
+    );
+    $hasStarted = $sessStartMs !== null && $nowMs >= $sessStartMs;
     $cutoffAtIso = null;
-    $sessTs = false;
-    if (!empty($session['session_date']) && !empty($session['start_time'])) {
-        $tStr = trim((string)$session['start_time']);
-        if (strlen($tStr) === 5) {
-            $tStr .= ':00';
-        }
-        $sessTs = strtotime((string)$session['session_date'] . ' ' . $tStr . ' +03:30');
-        if ($sessTs !== false && $cutoffMinutes > 0) {
-            $cutoffAtIso = gmdate('c', $sessTs - $cutoffMinutes * 60);
-        }
+    if ($sessStartMs !== null && $cutoffMinutes > 0) {
+        $cutoffAtIso = gmdate('c', (int)floor($sessStartMs / 1000) - $cutoffMinutes * 60);
     }
+
+    $saleStartsAtMs = tikama_parse_sale_ts_ms($session['sale_starts_at'] ?? null);
+    $hasFutureSaleStart = $saleStartsAtMs !== null && $nowMs < $saleStartsAtMs;
+    $remainingMs = $hasFutureSaleStart ? max(0, $saleStartsAtMs - $nowMs) : 0;
+    $futureSeconds = $hasFutureSaleStart ? max(1, (int)ceil($remainingMs / 1000.0)) : 0;
 
     $mk = static function (
         bool $allowed,
@@ -2282,8 +2350,9 @@ function tikama_evaluate_session_availability(array $event, array $session, stri
         int $rem,
         int $secsUntil = 0,
         bool $repAllowed = false,
-        bool $onlineAllowed = false
-    ) use ($cutoffAtIso, $serverNowIso): array {
+        bool $onlineAllowed = false,
+        int $remMs = 0
+    ) use ($cutoffAtIso, $serverNowIso, $nowMs, $saleStartsAtMs, $sessStartMs, $hasStarted): array {
         return [
             // Legacy PHP keys preserved for internal callers
             'allowed' => $allowed,
@@ -2294,8 +2363,13 @@ function tikama_evaluate_session_availability(array $event, array $session, stri
             'reason' => $reason,
             'remaining_capacity' => $rem,
             'seconds_until_sale' => $secsUntil,
+            'remaining_ms' => $remMs,
+            'sale_starts_at_ms' => $saleStartsAtMs,
+            'session_start_ms' => $sessStartMs,
+            'has_started' => $hasStarted,
             'cutoff_at_iso' => $cutoffAtIso,
             'server_now_iso' => $serverNowIso,
+            'server_now_ms' => $nowMs,
             'rep_allowed' => $repAllowed,
             'online_allowed' => $onlineAllowed,
         ];
@@ -2304,66 +2378,70 @@ function tikama_evaluate_session_availability(array $event, array $session, stri
     $repEnabled = (int)($session['rep_access_enabled'] ?? 1) !== 0;
 
     if (($session['status'] ?? '') === 'cancelled') {
-        return $mk(false, 'cancelled', 'این سانس لغو شده است.', 0, 0, false, false);
+        return $mk(false, 'cancelled', 'این سانس لغو شده است.', 0, 0, false, false, 0);
     }
     if (($session['status'] ?? '') === 'closed') {
-        return $mk(false, 'sales_closed', 'فروش این سانس بسته شده است.', 0, 0, false, false);
+        return $mk(false, 'sales_closed', 'فروش این سانس بسته شده است.', 0, 0, false, false, 0);
     }
     if (($event['sale_status'] ?? '') === 'paused') {
-        return $mk(false, 'paused', 'فروش این رویداد موقتاً متوقف است.', $remaining, 0, false, false);
+        return $mk(false, 'paused', 'فروش این رویداد موقتاً متوقف است.', $remaining, 0, false, false, 0);
     }
 
     $accessStatus = (string)($session['access_status'] ?? 'public');
     if ($mode === 'rep') {
         $repPermitted = ($accessStatus === 'reps_only') || (($accessStatus === 'public' || $accessStatus === 'draft') && $repEnabled);
         if (!$repPermitted) {
-            return $mk(false, 'paused', 'دسترسی نمایندگان برای این سانس غیرفعال است.', $remaining, 0, false, false);
+            return $mk(false, 'paused', 'دسترسی نمایندگان برای این سانس غیرفعال است.', $remaining, $futureSeconds, false, false, $remainingMs);
         }
-        if ($cutoffMinutes > 0 && $sessTs !== false && $nowTs >= ($sessTs - $cutoffMinutes * 60) && empty($session['allow_late_rep_sale'])) {
-            return $mk(false, 'sales_closed_cutoff', 'مهلت صدور بلیت برای این سانس به پایان رسیده است.', $remaining, 0, false, false);
+        if ($cutoffMinutes > 0 && $sessStartMs !== null && $nowMs >= ($sessStartMs - $cutoffMinutes * 60000) && empty($session['allow_late_rep_sale'])) {
+            return $mk(false, 'sales_closed_cutoff', 'مهلت صدور بلیت برای این سانس به پایان رسیده است.', $remaining, $futureSeconds, false, false, $remainingMs);
         }
         if ($remaining <= 0) {
-            return $mk(false, 'sold_out', 'ظرفیت این سانس تکمیل شده است.', 0, 0, false, false);
+            return $mk(false, 'sold_out', 'ظرفیت این سانس تکمیل شده است.', 0, $futureSeconds, false, false, $remainingMs);
         }
-        return $mk(true, 'on_sale', '', $remaining, 0, true, $accessStatus === 'public' && ($session['online_sale_status'] ?? 'active') === 'active');
+        $onlineSt = (string)($session['online_sale_status'] ?? 'active');
+        $onlineOk = !$hasStarted && $accessStatus === 'public' && !$hasFutureSaleStart
+            && ($onlineSt === 'active' || ($onlineSt === 'scheduled' && $saleStartsAtMs !== null));
+        return $mk(true, 'on_sale', '', $remaining, $futureSeconds, true, $onlineOk, $remainingMs);
     }
 
     if ($accessStatus === 'draft') {
-        return $mk(false, 'draft', 'این سانس هنوز منتشر نشده است.', $remaining, 0, $repEnabled, false);
+        return $mk(false, 'draft', 'این سانس هنوز منتشر نشده است.', $remaining, 0, $repEnabled, false, 0);
     }
     if ($accessStatus === 'reps_only') {
-        return $mk(false, 'reps_only', 'این سانس در حال حاضر اختصاصی نمایندگان فروش است.', $remaining, 0, true, false);
+        return $mk(false, 'reps_only', 'این سانس در حال حاضر اختصاصی نمایندگان فروش است.', $remaining, 0, true, false, 0);
+    }
+    // Strict started-session cutoff for online buyers (even if cutoffMinutes === 0)
+    if ($hasStarted) {
+        return $mk(false, 'sales_closed_cutoff', 'این سانس آغاز شده است و امکان خرید بلیت وجود ندارد.', $remaining, 0, $repEnabled && !empty($session['allow_late_rep_sale']), false, 0);
     }
 
     $onlineStatus = (string)($session['online_sale_status'] ?? 'active');
     if ($onlineStatus === 'disabled') {
-        return $mk(false, 'sales_closed', 'فروش اینترنتی این سانس غیرفعال است.', $remaining, 0, $repEnabled, false);
+        return $mk(false, 'sales_closed', 'فروش اینترنتی این سانس غیرفعال است.', $remaining, 0, $repEnabled, false, 0);
     }
     if ($onlineStatus === 'paused' || (($session['status'] ?? '') === 'paused' && $onlineStatus !== 'scheduled' && $onlineStatus !== 'active')) {
-        return $mk(false, 'paused', 'فروش آنلاین این سانس موقتاً متوقف است.', $remaining, 0, $repEnabled, false);
+        return $mk(false, 'paused', 'فروش آنلاین این سانس موقتاً متوقف است.', $remaining, 0, $repEnabled, false, 0);
     }
-    if (!empty($session['sale_starts_at'])) {
-        $startTs = strtotime((string)$session['sale_starts_at']);
-        if ($startTs !== false && $startTs > $nowTs) {
-            return $mk(false, 'scheduled', 'فروش اینترنتی این سانس هنوز آغاز نشده است.', $remaining, max(1, $startTs - $nowTs), $repEnabled, false);
-        }
+    if ($hasFutureSaleStart) {
+        return $mk(false, 'scheduled', 'فروش اینترنتی این سانس هنوز آغاز نشده است.', $remaining, $futureSeconds, $repEnabled, false, $remainingMs);
     }
-    if ($onlineStatus === 'scheduled' && empty($session['sale_starts_at'])) {
-        return $mk(false, 'scheduled', 'زمان شروع فروش اینترنتی این سانس به‌زودی اعلام می‌شود.', $remaining, 0, $repEnabled, false);
+    if ($onlineStatus === 'scheduled' && $saleStartsAtMs === null) {
+        return $mk(false, 'scheduled', 'زمان شروع فروش اینترنتی این سانس به‌زودی اعلام می‌شود.', $remaining, 0, $repEnabled, false, 0);
     }
     if (!empty($session['sale_ends_at'])) {
-        $endTs = strtotime((string)$session['sale_ends_at']);
-        if ($endTs !== false && $endTs <= $nowTs) {
-            return $mk(false, 'sales_closed', 'مهلت فروش آنلاین این سانس به پایان رسیده است.', $remaining, 0, $repEnabled, false);
+        $endMs = tikama_parse_sale_ts_ms((string)$session['sale_ends_at']);
+        if ($endMs !== null && $nowMs >= $endMs) {
+            return $mk(false, 'sales_closed', 'مهلت فروش آنلاین این سانس به پایان رسیده است.', $remaining, 0, $repEnabled, false, 0);
         }
     }
-    if ($cutoffMinutes > 0 && $sessTs !== false && $nowTs >= ($sessTs - $cutoffMinutes * 60)) {
-        return $mk(false, 'sales_closed_cutoff', 'مهلت خرید آنلاین پیش از شروع سانس به پایان رسیده است.', $remaining, 0, $repEnabled, false);
+    if ($cutoffMinutes > 0 && $sessStartMs !== null && $nowMs >= ($sessStartMs - $cutoffMinutes * 60000)) {
+        return $mk(false, 'sales_closed_cutoff', 'مهلت خرید آنلاین پیش از شروع سانس به پایان رسیده است.', $remaining, 0, $repEnabled, false, 0);
     }
     if ($remaining <= 0) {
-        return $mk(false, 'sold_out', 'ظرفیت تکمیل', 0, 0, false, false);
+        return $mk(false, 'sold_out', 'ظرفیت تکمیل', 0, 0, false, false, 0);
     }
-    return $mk(true, 'on_sale', '', $remaining, 0, $repEnabled, true);
+    return $mk(true, 'on_sale', '', $remaining, 0, $repEnabled, true, 0);
 }
 
 function tikama_extract_hall_seats(array $mapRow): array

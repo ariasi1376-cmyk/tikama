@@ -64,16 +64,47 @@ import {
 } from './slugAndBanner.ts';
 
 // Helper: parse session date + HH:mm in Asia/Tehran (+03:30) to epoch ms
+// Note: Iran permanently abolished DST in 2022, so Asia/Tehran is fixed UTC+03:30.
 export function parseTehranDateTimeMs(dateYmd: string, timeHHmm: string): number | null {
   if (!dateYmd || !timeHHmm) return null;
-  // Convert Persian digits if any
   const normalizeDigits = (s: string) =>
-    s.replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).trim();
-  const dStr = normalizeDigits(dateYmd);
-  const tStr = normalizeDigits(timeHHmm);
-  const cleanTime = tStr.length === 5 ? `${tStr}:00` : tStr;
-  const parsed = new Date(`${dStr}T${cleanTime}+03:30`);
+    String(s)
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .trim();
+  const dRaw = normalizeDigits(dateYmd).replace(/\//g, '-');
+  const tRaw = normalizeDigits(timeHHmm);
+  const dMatch = dRaw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  const tMatch = tRaw.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/);
+  if (!dMatch || !tMatch) return null;
+  const yyyy = dMatch[1];
+  const mm = dMatch[2].padStart(2, '0');
+  const dd = dMatch[3].padStart(2, '0');
+  const hh = tMatch[1].padStart(2, '0');
+  const mi = tMatch[2].padStart(2, '0');
+  const ss = (tMatch[3] || '00').padStart(2, '0');
+  const parsed = new Date(`${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+03:30`);
   return Number.isNaN(parsed.getTime()) ? null : parsed.getTime();
+}
+
+export function isSessionStartedTehran(
+  session: { session_date?: string | null; start_time?: string | null },
+  nowMs: number = Date.now()
+): boolean {
+  const startMs = parseTehranDateTimeMs(String(session.session_date || ''), String(session.start_time || ''));
+  return startMs !== null && nowMs >= startMs;
+}
+
+export function parseSaleTimestampMs(raw?: string | null): number {
+  if (!raw || !String(raw).trim()) return NaN;
+  const s = String(raw).trim();
+  // If timezone offset or trailing Z exists, parse directly; otherwise interpret as Asia/Tehran (+03:30)
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    return new Date(s).getTime();
+  }
+  const isoLike = s.replace(' ', 'T');
+  const withSec = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(isoLike) ? `${isoLike}:00` : isoLike;
+  return new Date(`${withSec}+03:30`).getTime();
 }
 
 export function computeSessionEndMs(
@@ -222,8 +253,13 @@ export interface SessionAvailabilityInfo {
   reason: string;
   remaining_capacity: number;
   seconds_until_sale: number;
+  remaining_ms: number;
+  sale_starts_at_ms: number | null;
+  session_start_ms: number | null;
+  has_started: boolean;
   cutoff_at_iso: string | null;
   server_now_iso: string;
+  server_now_ms: number;
   rep_allowed?: boolean;
   online_allowed?: boolean;
 }
@@ -278,15 +314,28 @@ export function evaluateSessionAvailability(
   }
 
   const startMs = parseTehranDateTimeMs(session.session_date, session.start_time);
+  const hasStarted = startMs !== null && nowMs >= startMs;
   const cutoffMs = startMs ? startMs - cutoffMinutes * 60 * 1000 : null;
   const cutoffAtIso = cutoffMs ? new Date(cutoffMs).toISOString() : null;
 
   const accessStatus = String(session.access_status || 'public');
   const repEnabled = session.rep_access_enabled !== undefined ? Boolean(Number(session.rep_access_enabled)) : true;
   const onlineStatus = String(session.online_sale_status || 'active');
-  const saleStartMs = session.sale_starts_at ? new Date(session.sale_starts_at).getTime() : NaN;
-  const hasFutureSaleStart = !Number.isNaN(saleStartMs) && nowMs < saleStartMs;
-  const futureSeconds = hasFutureSaleStart ? Math.max(1, Math.ceil((saleStartMs - nowMs) / 1000)) : 0;
+  const saleStartMs = parseSaleTimestampMs(session.sale_starts_at);
+  const saleStartsAtMs = !Number.isNaN(saleStartMs) ? saleStartMs : null;
+  const hasFutureSaleStart = saleStartsAtMs !== null && nowMs < saleStartsAtMs;
+  const remainingMs = hasFutureSaleStart ? Math.max(0, saleStartsAtMs! - nowMs) : 0;
+  const futureSeconds = hasFutureSaleStart ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0;
+
+  const timeMeta = {
+    remaining_ms: remainingMs,
+    sale_starts_at_ms: saleStartsAtMs,
+    session_start_ms: startMs,
+    has_started: hasStarted,
+    cutoff_at_iso: cutoffAtIso,
+    server_now_iso: serverNowIso,
+    server_now_ms: nowMs,
+  };
 
   if (session.status === 'cancelled') {
     return {
@@ -295,8 +344,8 @@ export function evaluateSessionAvailability(
       reason: 'این سانس لغو شده است.',
       remaining_capacity: 0,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: false,
       online_allowed: false,
     };
@@ -327,8 +376,7 @@ export function evaluateSessionAvailability(
         reason: 'دسترسی صدور بلیت برای نمایندگان در این سانس غیرفعال است.',
         remaining_capacity: remaining,
         seconds_until_sale: futureSeconds,
-        cutoff_at_iso: cutoffAtIso,
-        server_now_iso: serverNowIso,
+        ...timeMeta,
         rep_allowed: false,
         online_allowed: false,
       };
@@ -341,8 +389,7 @@ export function evaluateSessionAvailability(
         reason: 'مهلت صدور بلیت برای این سانس به پایان رسیده است.',
         remaining_capacity: remaining,
         seconds_until_sale: futureSeconds,
-        cutoff_at_iso: cutoffAtIso,
-        server_now_iso: serverNowIso,
+        ...timeMeta,
         rep_allowed: false,
         online_allowed: false,
       };
@@ -355,8 +402,7 @@ export function evaluateSessionAvailability(
         reason: 'ظرفیت این سانس تکمیل شده است.',
         remaining_capacity: 0,
         seconds_until_sale: futureSeconds,
-        cutoff_at_iso: cutoffAtIso,
-        server_now_iso: serverNowIso,
+        ...timeMeta,
         rep_allowed: false,
         online_allowed: false,
       };
@@ -368,10 +414,9 @@ export function evaluateSessionAvailability(
       reason: '',
       remaining_capacity: remaining,
       seconds_until_sale: futureSeconds,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
       rep_allowed: true,
-      online_allowed: accessStatus === 'public' && onlineStatus === 'active' && !hasFutureSaleStart,
+      online_allowed: !hasStarted && accessStatus === 'public' && (onlineStatus === 'active' || (onlineStatus === 'scheduled' && saleStartsAtMs !== null && !hasFutureSaleStart)) && !hasFutureSaleStart,
     };
   }
 
@@ -383,8 +428,8 @@ export function evaluateSessionAvailability(
       reason: 'این سانس هنوز منتشر نشده است.',
       remaining_capacity: remaining,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: repEnabled,
       online_allowed: false,
     };
@@ -397,9 +442,24 @@ export function evaluateSessionAvailability(
       reason: 'این سانس در حال حاضر اختصاصی نمایندگان فروش است.',
       remaining_capacity: remaining,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: true,
+      online_allowed: false,
+    };
+  }
+
+  // Strict started-session cutoff for public/online buyers (even if cutoffMinutes === 0)
+  if (hasStarted && effectiveChannel !== 'admin') {
+    return {
+      effective_status: 'sales_closed_cutoff',
+      can_buy: false,
+      reason: 'این سانس آغاز شده است و امکان خرید بلیت وجود ندارد.',
+      remaining_capacity: remaining,
+      seconds_until_sale: 0,
+      ...timeMeta,
+      remaining_ms: 0,
+      rep_allowed: Boolean(repEnabled && session.allow_late_rep_sale),
       online_allowed: false,
     };
   }
@@ -411,8 +471,8 @@ export function evaluateSessionAvailability(
       reason: 'فروش اینترنتی این سانس غیرفعال است.',
       remaining_capacity: remaining,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: repEnabled,
       online_allowed: false,
     };
@@ -425,14 +485,14 @@ export function evaluateSessionAvailability(
       reason: 'فروش اینترنتی این سانس موقتاً متوقف شده است.',
       remaining_capacity: remaining,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: repEnabled,
       online_allowed: false,
     };
   }
 
-  // Scheduled future online sale start (countdown strictly enforced on server)
+  // Scheduled future online sale start (countdown strictly enforced on server to exact millisecond)
   if (hasFutureSaleStart) {
     return {
       effective_status: 'scheduled',
@@ -440,8 +500,7 @@ export function evaluateSessionAvailability(
       reason: 'فروش اینترنتی این سانس هنوز آغاز نشده است.',
       remaining_capacity: remaining,
       seconds_until_sale: futureSeconds,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
       rep_allowed: repEnabled,
       online_allowed: false,
     };
@@ -454,15 +513,15 @@ export function evaluateSessionAvailability(
       reason: 'زمان شروع فروش اینترنتی این سانس به‌زودی اعلام می‌شود.',
       remaining_capacity: remaining,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: repEnabled,
       online_allowed: false,
     };
   }
 
   if (session.sale_ends_at) {
-    const saleEndMs = new Date(session.sale_ends_at).getTime();
+    const saleEndMs = parseSaleTimestampMs(session.sale_ends_at);
     if (!Number.isNaN(saleEndMs) && nowMs >= saleEndMs) {
       return {
         effective_status: 'sales_closed',
@@ -470,8 +529,8 @@ export function evaluateSessionAvailability(
         reason: 'مهلت خرید اینترنتی این سانس به پایان رسیده است.',
         remaining_capacity: remaining,
         seconds_until_sale: 0,
-        cutoff_at_iso: cutoffAtIso,
-        server_now_iso: serverNowIso,
+        ...timeMeta,
+        remaining_ms: 0,
         rep_allowed: repEnabled,
         online_allowed: false,
       };
@@ -485,8 +544,8 @@ export function evaluateSessionAvailability(
       reason: 'مهلت خرید اینترنتی این سانس به پایان رسیده است.',
       remaining_capacity: remaining,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: repEnabled,
       online_allowed: false,
     };
@@ -499,8 +558,8 @@ export function evaluateSessionAvailability(
       reason: 'ظرفیت تکمیل',
       remaining_capacity: 0,
       seconds_until_sale: 0,
-      cutoff_at_iso: cutoffAtIso,
-      server_now_iso: serverNowIso,
+      ...timeMeta,
+      remaining_ms: 0,
       rep_allowed: false,
       online_allowed: false,
     };
@@ -512,8 +571,8 @@ export function evaluateSessionAvailability(
     reason: '',
     remaining_capacity: remaining,
     seconds_until_sale: 0,
-    cutoff_at_iso: cutoffAtIso,
-    server_now_iso: serverNowIso,
+    ...timeMeta,
+    remaining_ms: 0,
     rep_allowed: repEnabled,
     online_allowed: true,
   };
@@ -722,8 +781,10 @@ export function createExtensionsRouter(upload: multer.Multer) {
     const enamadRaw = String(cfg.enamad_code || '').trim();
     const enamadValidation = enamadRaw ? validateEnamadSnippet(enamadRaw) : { ok: true, value: '' };
     const enamadEnabled = cfg.enamad_enabled === '1' && enamadValidation.ok && Boolean(enamadValidation.value);
+    const serverNowMs = Date.now();
     res.json({
-      serverNowIso: new Date().toISOString(),
+      serverNowIso: new Date(serverNowMs).toISOString(),
+      serverNowMs,
       seatColors: {
         available: cfg.seat_color_available || '#10B981',
         sold: cfg.seat_color_sold || '#EF4444',
@@ -783,8 +844,9 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return;
     }
 
+    const nowMs = Date.now();
     if (mode === 'sessions') {
-      const items = db
+      const rawItems = db
         .prepare(
           `SELECT s.id as session_id, s.title as session_title, s.session_date, s.jalali_date, s.start_time,
                   e.id as event_id, e.title as event_title, e.slug as event_slug,
@@ -805,17 +867,22 @@ export function createExtensionsRouter(upload: multer.Multer) {
              AND e.exclude_from_bestsellers = 0
              AND e.sale_status != 'draft'
              AND COALESCE(e.is_archived, 0) = 0
+             AND COALESCE(s.access_status, 'public') = 'public'
+             AND s.status != 'cancelled'
              AND c.is_active = 1
            GROUP BY s.id
            HAVING online_tickets_sold > 0
-           ORDER BY online_tickets_sold DESC
-           LIMIT ?`
+           ORDER BY online_tickets_sold DESC`
         )
-        .all(limit);
+        .all() as any[];
+
+      const items = rawItems.filter((s) => !isSessionStartedTehran(s, nowMs)).slice(0, limit);
 
       res.json({
         enabled: true,
         mode,
+        server_now_iso: new Date(nowMs).toISOString(),
+        server_now_ms: nowMs,
         title: cfg.bestsellers_title || 'بیشترین استقبال',
         showImage: cfg.bestsellers_show_image !== '0',
         showCount: cfg.bestsellers_show_count !== '0',
@@ -824,14 +891,13 @@ export function createExtensionsRouter(upload: multer.Multer) {
       return;
     }
 
-    const items = db
+    const rawEventItems = db
       .prepare(
         `SELECT e.id as event_id, e.title as event_title, e.slug as event_slug,
                 COALESCE(NULLIF(e.poster_image, ''), e.cover_image) as cover_image,
                 e.city, e.venue_name, e.jalali_date_label,
                 c.name as category_name,
-                COUNT(t.id) as online_tickets_sold,
-                (SELECT s.jalali_date || ' · ' || s.start_time FROM event_sessions s WHERE s.event_id = e.id ORDER BY s.session_date ASC LIMIT 1) as next_session_label
+                COUNT(t.id) as online_tickets_sold
          FROM tickets t
          JOIN orders o ON o.id = t.order_id
          JOIN events e ON e.id = t.event_id
@@ -852,11 +918,27 @@ export function createExtensionsRouter(upload: multer.Multer) {
          ORDER BY online_tickets_sold DESC
          LIMIT ?`
       )
-      .all(limit);
+      .all(limit) as any[];
+
+    const sessLookup = db.prepare(
+      `SELECT session_date, jalali_date, start_time FROM event_sessions
+       WHERE event_id = ? AND COALESCE(access_status, 'public') = 'public' AND status != 'cancelled'
+       ORDER BY session_date ASC, start_time ASC`
+    );
+    const items = rawEventItems.map((it) => {
+      const evSess = sessLookup.all(it.event_id) as { session_date: string; jalali_date: string; start_time: string }[];
+      const nextUpcoming = evSess.find((s) => !isSessionStartedTehran(s, nowMs));
+      return {
+        ...it,
+        next_session_label: nextUpcoming ? `${nextUpcoming.jalali_date} · ${nextUpcoming.start_time}` : '',
+      };
+    });
 
     res.json({
       enabled: true,
       mode,
+      server_now_iso: new Date(nowMs).toISOString(),
+      server_now_ms: nowMs,
       title: cfg.bestsellers_title || 'بیشترین استقبال',
       showImage: cfg.bestsellers_show_image !== '0',
       showCount: cfg.bestsellers_show_count !== '0',
@@ -5413,10 +5495,29 @@ export function createExtensionsRouter(upload: multer.Multer) {
     sql += ' ORDER BY e.is_featured DESC, e.is_bestseller DESC, e.id DESC LIMIT ?';
     params.push(limit);
 
-    const items = db.prepare(sql).all(...params);
+    const nowMs = Date.now();
+    const rawItems = db.prepare(sql).all(...params) as any[];
+    const sessForSearch = db.prepare(
+      `SELECT session_date, start_time, jalali_date, status, COALESCE(online_sale_status, 'active') as online_sale_status
+       FROM event_sessions
+       WHERE event_id = ? AND COALESCE(access_status, 'public') = 'public' AND status != 'cancelled'
+       ORDER BY session_date ASC, start_time ASC`
+    );
+    const items = rawItems.map((it) => {
+      const futureSess = (sessForSearch.all(it.id) as any[]).filter((s) => !isSessionStartedTehran(s, nowMs));
+      const activeCount = futureSess.filter((s) => s.online_sale_status !== 'disabled').length;
+      const lastFuture = futureSess.length > 0 ? futureSess[futureSess.length - 1] : null;
+      return {
+        ...it,
+        active_sessions_count: activeCount,
+        last_session_jalali: includeArchived ? it.last_session_jalali : (lastFuture?.jalali_date || ''),
+      };
+    });
     res.json({
       query: rawQ,
       total: items.length,
+      server_now_iso: new Date(nowMs).toISOString(),
+      server_now_ms: nowMs,
       items,
     });
   });

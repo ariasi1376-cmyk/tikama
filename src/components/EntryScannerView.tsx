@@ -50,7 +50,7 @@ export const EntryScannerView: React.FC<EntryScannerViewProps> = ({ user, events
       return;
     }
     if (!ev?.slug) return;
-    apiRequest<{ sessions: EventSession[] }>(`/api/events/${encodeURIComponent(ev.slug)}`)
+    apiRequest<{ sessions: EventSession[] }>(`/api/events/${encodeURIComponent(ev.slug)}?include_started=1`)
       .then((res) => setSessions(res.sessions || []))
       .catch(() => setSessions([]));
   }, [selectedEventId, events]);

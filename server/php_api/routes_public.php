@@ -46,7 +46,10 @@ function tikama_handle_public_routes(
 
     if ($method === 'GET' && $path === '/api/settings/public') {
         $cfg = tikama_get_system_config($pdo);
+        $nowMs = tikama_tehran_now_ms();
         tikama_json_response(200, [
+            'serverNowIso' => gmdate('Y-m-d\TH:i:s', (int)floor($nowMs / 1000)) . sprintf('.%03dZ', $nowMs % 1000),
+            'serverNowMs' => $nowMs,
             'siteName' => $cfg['site_name'] ?? 'TIKAMA | تیکاما',
             'site_url' => $cfg['site_url'] ?? '',
             'currencyLabel' => $cfg['currency_label'] ?? 'تومان',
@@ -110,6 +113,8 @@ function tikama_handle_public_routes(
             tikama_json_response(200, ['enabled' => false, 'mode' => $mode, 'items' => []]);
         }
 
+        $nowMs = tikama_tehran_now_ms();
+        $serverNowIso = gmdate('Y-m-d\TH:i:s', (int)floor($nowMs / 1000)) . sprintf('.%03dZ', $nowMs % 1000);
         if ($mode === 'sessions') {
             $stmt = $pdo->prepare(
                 'SELECT s.id AS session_id, s.title AS session_title, s.session_date, s.jalali_date, s.start_time,
@@ -132,22 +137,34 @@ function tikama_handle_public_routes(
                    AND e.is_archived = 0
                    AND COALESCE(e.exclude_from_bestsellers, 0) = 0
                    AND s.access_status = \'public\'
+                   AND s.status != \'cancelled\'
                  GROUP BY s.id
                  HAVING online_tickets_sold > 0
-                 ORDER BY online_tickets_sold DESC, s.id DESC
-                 LIMIT ?'
+                 ORDER BY online_tickets_sold DESC, s.id DESC'
             );
-            $stmt->execute([$limit]);
-            tikama_json_response(200, ['enabled' => true, 'mode' => 'sessions', 'items' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+            $stmt->execute();
+            $filteredItems = array_slice(
+                array_values(array_filter(
+                    $stmt->fetchAll(PDO::FETCH_ASSOC),
+                    static fn (array $row): bool => !tikama_is_session_started($row, $nowMs)
+                )),
+                0,
+                $limit
+            );
+            tikama_json_response(200, [
+                'enabled' => true,
+                'mode' => 'sessions',
+                'server_now_iso' => $serverNowIso,
+                'server_now_ms' => $nowMs,
+                'items' => $filteredItems,
+            ]);
         }
 
         $stmt = $pdo->prepare(
             'SELECT e.id, e.title, e.slug, COALESCE(NULLIF(e.poster_image, \'\'), e.cover_image) AS cover_image,
                     e.poster_image, e.city, e.venue_name, e.jalali_date_label, e.sale_status, e.is_featured,
-                    e.is_bestseller, e.is_special_offer, c.name AS category_name, c.slug AS category_slug,
-                    COUNT(t.id) AS online_tickets_sold,
-                    COALESCE((SELECT MIN(es.price_toman) FROM event_sessions es WHERE es.event_id = e.id AND es.access_status = \'public\' AND es.status != \'cancelled\'), e.base_price_toman) AS min_price_toman,
-                    COALESCE((SELECT SUM(es.capacity - es.sold_count) FROM event_sessions es WHERE es.event_id = e.id AND es.access_status = \'public\' AND es.status != \'cancelled\'), 0) AS remaining_seats
+                    e.is_bestseller, e.is_special_offer, e.base_price_toman, c.name AS category_name, c.slug AS category_slug,
+                    COUNT(t.id) AS online_tickets_sold
              FROM tickets t
              JOIN orders o ON o.id = t.order_id
              JOIN events e ON e.id = t.event_id
@@ -168,7 +185,33 @@ function tikama_handle_public_routes(
              LIMIT ?'
         );
         $stmt->execute([$limit]);
-        tikama_json_response(200, ['enabled' => true, 'mode' => 'events', 'items' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $bsEvents = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $sLookup = $pdo->prepare('SELECT session_date, start_time, jalali_date, price_toman, capacity, sold_count, guest_count, online_sale_status FROM event_sessions WHERE event_id = ? AND access_status = \'public\' AND status != \'cancelled\' ORDER BY session_date ASC, start_time ASC');
+        foreach ($bsEvents as &$be) {
+            $sLookup->execute([(int)$be['id']]);
+            $future = array_values(array_filter(
+                $sLookup->fetchAll(PDO::FETCH_ASSOC),
+                static fn (array $sr): bool => !tikama_is_session_started($sr, $nowMs)
+            ));
+            $minP = null;
+            $rem = 0;
+            foreach ($future as $sr) {
+                $p = (int)($sr['price_toman'] ?? 0);
+                if ($minP === null || $p < $minP) $minP = $p;
+                $rem += max(0, (int)($sr['capacity'] ?? 0) - (int)($sr['sold_count'] ?? 0) - (int)($sr['guest_count'] ?? 0));
+            }
+            $be['min_price_toman'] = $minP ?? (int)($be['base_price_toman'] ?? 0);
+            $be['remaining_seats'] = $rem;
+            $be['next_session_label'] = !empty($future) ? ($future[0]['jalali_date'] . ' · ' . $future[0]['start_time']) : '';
+        }
+        unset($be);
+        tikama_json_response(200, [
+            'enabled' => true,
+            'mode' => 'events',
+            'server_now_iso' => $serverNowIso,
+            'server_now_ms' => $nowMs,
+            'items' => $bsEvents,
+        ]);
     }
 
     // 3. Catalog, Search, Archive, Single Event & Reviews
@@ -211,9 +254,9 @@ function tikama_handle_public_routes(
             array_push($params, $like, $like, $like, $like);
         }
 
-        $sql = 'SELECT e.*, c.name AS category_name, c.slug AS category_slug,
-                    COALESCE((SELECT SUM(es.capacity - es.sold_count) FROM event_sessions es WHERE es.event_id = e.id AND es.status != \'cancelled\' AND es.access_status = \'public\'), 0) AS remaining_seats,
-                    COALESCE((SELECT MIN(es.price_toman) FROM event_sessions es WHERE es.event_id = e.id AND es.status != \'cancelled\' AND es.access_status = \'public\'), e.base_price_toman) AS min_price_toman
+        $nowMs = tikama_tehran_now_ms();
+        $serverNowIso = gmdate('Y-m-d\TH:i:s', (int)floor($nowMs / 1000)) . sprintf('.%03dZ', $nowMs % 1000);
+        $sql = 'SELECT e.*, c.name AS category_name, c.slug AS category_slug
                 FROM events e
                 JOIN categories c ON c.id = e.category_id
                 WHERE ' . implode(' AND ', $where) . '
@@ -221,6 +264,32 @@ function tikama_handle_public_routes(
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
         $events = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $sLookup = $pdo->prepare('SELECT session_date, start_time, jalali_date, price_toman, capacity, sold_count, guest_count, online_sale_status FROM event_sessions WHERE event_id = ? AND access_status = \'public\' AND status != \'cancelled\' ORDER BY session_date ASC, start_time ASC');
+        foreach ($events as &$ce) {
+            $sLookup->execute([(int)$ce['id']]);
+            $future = array_values(array_filter(
+                $sLookup->fetchAll(PDO::FETCH_ASSOC),
+                static fn (array $sr): bool => !tikama_is_session_started($sr, $nowMs)
+            ));
+            $rem = 0;
+            $activeCnt = 0;
+            $minP = null;
+            foreach ($future as $sr) {
+                $ost = (string)($sr['online_sale_status'] ?? 'active');
+                if ($ost !== 'disabled') $activeCnt++;
+                if ($ost !== 'disabled' && $ost !== 'paused') {
+                    $rem += max(0, (int)($sr['capacity'] ?? 0) - (int)($sr['sold_count'] ?? 0) - (int)($sr['guest_count'] ?? 0));
+                }
+                $p = (int)($sr['price_toman'] ?? 0);
+                if ($minP === null || $p < $minP) $minP = $p;
+            }
+            $ce['active_sessions_count'] = $activeCnt;
+            $ce['remaining_seats'] = $rem;
+            $ce['remaining_capacity'] = $rem;
+            $ce['min_price_toman'] = $minP ?? (int)($ce['base_price_toman'] ?? 0);
+            $ce['last_session_jalali'] = !empty($future) ? (string)$future[count($future) - 1]['jalali_date'] : '';
+        }
+        unset($ce);
 
         $categories = $pdo->query('SELECT * FROM categories WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')->fetchAll(PDO::FETCH_ASSOC);
         $archivePreview = $pdo->query(
@@ -237,6 +306,8 @@ function tikama_handle_public_routes(
         $cmsPages = $pdo->query('SELECT slug, title, page_type FROM cms_pages WHERE is_published = 1')->fetchAll(PDO::FETCH_ASSOC);
 
         tikama_json_response(200, [
+            'server_now_iso' => $serverNowIso,
+            'server_now_ms' => $nowMs,
             'categories' => $categories,
             'events' => $events,
             'archivePreview' => $archivePreview,
@@ -273,17 +344,47 @@ function tikama_handle_public_routes(
             array_push($params, $like, $like, $like, $like, $like);
         }
 
+        $nowMs = tikama_tehran_now_ms();
+        $serverNowIso = gmdate('Y-m-d\TH:i:s', (int)floor($nowMs / 1000)) . sprintf('.%03dZ', $nowMs % 1000);
         $stmt = $pdo->prepare(
-            'SELECT e.*, c.name AS category_name, c.slug AS category_slug,
-                    COALESCE((SELECT MIN(es.price_toman) FROM event_sessions es WHERE es.event_id = e.id AND es.access_status = \'public\' AND es.status != \'cancelled\'), e.base_price_toman) AS min_price_toman,
-                    COALESCE((SELECT SUM(es.capacity - es.sold_count) FROM event_sessions es WHERE es.event_id = e.id AND es.access_status = \'public\' AND es.status != \'cancelled\'), 0) AS remaining_seats
+            'SELECT e.*, c.name AS category_name, c.slug AS category_slug
              FROM events e
              JOIN categories c ON c.id = e.category_id
              WHERE ' . implode(' AND ', $where) . '
              ORDER BY e.is_archived ASC, e.is_featured DESC, e.id DESC LIMIT 50'
         );
         $stmt->execute($params);
-        tikama_json_response(200, ['items' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $searchItems = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $sLookup = $pdo->prepare('SELECT session_date, start_time, jalali_date, price_toman, capacity, sold_count, guest_count, online_sale_status FROM event_sessions WHERE event_id = ? AND access_status = \'public\' AND status != \'cancelled\' ORDER BY session_date ASC, start_time ASC');
+        foreach ($searchItems as &$si) {
+            $sLookup->execute([(int)$si['id']]);
+            $future = array_values(array_filter(
+                $sLookup->fetchAll(PDO::FETCH_ASSOC),
+                static fn (array $sr): bool => !tikama_is_session_started($sr, $nowMs)
+            ));
+            $rem = 0;
+            $activeCnt = 0;
+            $minP = null;
+            foreach ($future as $sr) {
+                $ost = (string)($sr['online_sale_status'] ?? 'active');
+                if ($ost !== 'disabled') $activeCnt++;
+                if ($ost !== 'disabled' && $ost !== 'paused') {
+                    $rem += max(0, (int)($sr['capacity'] ?? 0) - (int)($sr['sold_count'] ?? 0) - (int)($sr['guest_count'] ?? 0));
+                }
+                $p = (int)($sr['price_toman'] ?? 0);
+                if ($minP === null || $p < $minP) $minP = $p;
+            }
+            $si['active_sessions_count'] = $activeCnt;
+            $si['remaining_seats'] = $rem;
+            $si['min_price_toman'] = $minP ?? (int)($si['base_price_toman'] ?? 0);
+            $si['last_session_jalali'] = $includeArchive ? (string)($si['last_session_jalali'] ?? '') : (!empty($future) ? (string)$future[count($future) - 1]['jalali_date'] : '');
+        }
+        unset($si);
+        tikama_json_response(200, [
+            'server_now_iso' => $serverNowIso,
+            'server_now_ms' => $nowMs,
+            'items' => $searchItems,
+        ]);
     }
 
     if ($method === 'GET' && $path === '/api/events/archive') {
@@ -359,13 +460,22 @@ function tikama_handle_public_routes(
             tikama_json_response(404, ['error' => 'رویداد یافت نشد یا هنوز منتشر نشده است.']);
         }
 
+        $nowMs = tikama_tehran_now_ms();
+        $serverNowIso = gmdate('Y-m-d\TH:i:s', (int)floor($nowMs / 1000)) . sprintf('.%03dZ', $nowMs % 1000);
         $isStaff = in_array(($authUser['role'] ?? ''), ['super_admin', 'sales_rep', 'scanner'], true);
-        $sessSql = $isStaff
+        $includeStarted = $isStaff && ((($_GET['include_started'] ?? '') === '1') || (($_GET['scope'] ?? '') === 'staff'));
+        $sessSql = $includeStarted
             ? 'SELECT * FROM event_sessions WHERE event_id = ? AND status != \'cancelled\' ORDER BY session_date ASC, start_time ASC'
             : 'SELECT * FROM event_sessions WHERE event_id = ? AND access_status = \'public\' AND status != \'cancelled\' ORDER BY session_date ASC, start_time ASC';
         $sStmt = $pdo->prepare($sessSql);
         $sStmt->execute([(int)$ev['id']]);
         $sessions = $sStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (!$includeStarted) {
+            $sessions = array_values(array_filter(
+                $sessions,
+                static fn (array $row): bool => !tikama_is_session_started($row, $nowMs)
+            ));
+        }
 
         $cfg = tikama_get_system_config($pdo);
         $cutoff = (int)($cfg['online_sale_cutoff_minutes'] ?? 0);
@@ -439,6 +549,8 @@ function tikama_handle_public_routes(
         }
 
         tikama_json_response(200, [
+            'server_now_iso' => $serverNowIso,
+            'server_now_ms' => $nowMs,
             'event' => $ev,
             'sessions' => $sessions,
             'announcements' => $announcements,
@@ -514,6 +626,25 @@ function tikama_handle_public_routes(
         $sess = $sStmt->fetch(PDO::FETCH_ASSOC);
         if (!$sess) {
             tikama_json_response(404, ['error' => 'سانس یافت نشد.']);
+        }
+        $nowMs = tikama_tehran_now_ms();
+        $serverNowIso = gmdate('Y-m-d\TH:i:s', (int)floor($nowMs / 1000)) . sprintf('.%03dZ', $nowMs % 1000);
+        if (!$authUser || ($authUser['role'] ?? '') === 'customer') {
+            if (($sess['access_status'] ?? 'public') !== 'public' || ($sess['status'] ?? '') === 'cancelled') {
+                tikama_json_response(403, [
+                    'error' => 'دسترسی عمومی برای این سانس فعال نیست.',
+                    'server_now_iso' => $serverNowIso,
+                    'server_now_ms' => $nowMs,
+                ]);
+            }
+            if (tikama_is_session_started($sess, $nowMs)) {
+                tikama_json_response(403, [
+                    'error' => 'این سانس آغاز شده است و دیگر قابل مشاهده یا خرید نیست.',
+                    'code' => 'SESSION_STARTED',
+                    'server_now_iso' => $serverNowIso,
+                    'server_now_ms' => $nowMs,
+                ]);
+            }
         }
 
         $effectiveHallMapId = !empty($sess['hall_map_id']) ? (int)$sess['hall_map_id'] : (!empty($sess['event_hall_map_id']) ? (int)$sess['event_hall_map_id'] : 0);
@@ -625,6 +756,8 @@ function tikama_handle_public_routes(
         ];
 
         tikama_json_response(200, [
+            'server_now_iso' => $avail['server_now_iso'],
+            'server_now_ms' => $avail['server_now_ms'],
             'session' => $sess,
             'hasSeatMap' => $isSeated,
             'seats' => $seats,

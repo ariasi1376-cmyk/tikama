@@ -58,6 +58,7 @@ export interface ShowcaseTabsConfig {
 
 export interface PublicSettings {
   serverNowIso: string;
+  serverNowMs?: number;
   seatColors: SeatColors;
   cutoffMinutes: number;
   prePaymentWarningText?: string;
@@ -134,8 +135,13 @@ export interface SessionAvailability {
   reason: string;
   remaining_capacity: number;
   seconds_until_sale: number;
+  remaining_ms?: number;
+  sale_starts_at_ms?: number | null;
+  session_start_ms?: number | null;
+  has_started?: boolean;
   cutoff_at_iso: string | null;
   server_now_iso: string;
+  server_now_ms?: number;
   rep_allowed?: boolean;
   online_allowed?: boolean;
 }
