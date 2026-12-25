@@ -2,9 +2,20 @@
 گزارش تغییرات پروژه تیکاما (TIKAMA) — CHANGELOG
 ====================================================================
 
-تاریخ انتشار این نسخه: 2026-12-25T09:54:37.220Z
-نسخه فعلی: 4.5.2
+تاریخ انتشار این نسخه: 2026-12-25T10:11:10.283Z
+نسخه فعلی: 4.5.2 (اصلاحیه سازگاری PDO 2014 / MariaDB 11.4)
 نسخه اسکیمای دیتابیس: 2026.12.25-v45-2
+
+--------------------------------------------------------------------
+نسخه 4.5.2 (Hotfix PDO-2014 / MariaDB 11.4) — رفع ریشه‌ای خطای Unbuffered Queries
+--------------------------------------------------------------------
+- رفع ریشه‌ای خطای SQLSTATE[HY000] Code=2014 در اجرای Migration روی PHP 8.2.37 + MariaDB 11.4.14:
+  * جایگزینی 'SELECT 1' با 'DO 0' در شاخه‌های no-op تمام دستورات PREPARE/EXECUTE در Migration 005 و Migration 006 تا هیچ Result Set باز و اضافی ایجاد نشود.
+  * بازنویسی اجرای دستورات Migration با تابع tikama_pdo_exec_sql(): برای دستورات دارای خروجی (SELECT/SHOW/EXECUTE/DESCRIBE/EXPLAIN/CALL/WITH) تمام Result Setها با fetchAll و nextRowset() تخلیه و در finally با closeCursor() آزاد می‌شوند.
+  * افزودن closeCursor() پس از تمام فراخوانی‌های fetch() / fetchAll() / fetchColumn() / execute() در install/index.php (به‌ویژه بررسی schema_migrations داخل حلقه Migrationها).
+  * فعال‌سازی صریح PDO::MYSQL_ATTR_USE_BUFFERED_QUERY = true و PDO::MYSQL_ATTR_MULTI_STATEMENTS = false در tikama_connect_pdo().
+  * افزودن بررسی وجود جدول event_sessions (TABLE_EXISTS) و نام یکتای _tkm_m06_stmt / _tkm_m05_* در Migrationهای 005 و 006 برای اجرای مجدد کاملاً ایمن روی نصب‌های ناقص یا موجود (۷۴ جدول).
+  * افزودن پیام فارسی اختصاصی برای خطای PDO 2014 در tikama_friendly_pdo_error().
 
 --------------------------------------------------------------------
 نسخه 4.5.2 — رفع ریشه‌ای زمان‌بندی شروع فروش سانس‌ها و هماهنگی کامل Asia/Tehran
@@ -14,7 +25,7 @@
 - پشتیبانی از ارقام فارسی/عربی و رد تاریخ‌های نامعتبر 0000-00-00 در ذخیره و بازیابی زمان فروش.
 - حفظ مقدار قبلی sale_starts_at و sale_ends_at هنگام ویرایش سایر فیلدهای سانس در پنل مدیریت.
 - رفع حفره امنیتی در ثبت سفارش PHP API (routes_orders_payments.php): جلوگیری از جعل channel برای دور زدن قفل زمان شروع فروش.
-- افزودن Migration افزایشی و غیرمخرب database/migrations/006_tikama_session_sale_schedule.sql سازگار با MariaDB 10.6+ و MySQL 8.0+.
+- افزودن Migration افزایشی و غیرمخرب database/migrations/006_tikama_session_sale_schedule.sql سازگار با MariaDB 10.6+ / 11.4+ و MySQL 8.0+.
 
 --------------------------------------------------------------------
 نسخه 4.5.1 — اصلاحات صفحه اصلی، بنرهای 16:9، پیشنهاد بر اساس خرید واقعی و حذف خبرنامه

@@ -1638,28 +1638,28 @@ const MYSQL_MIGRATION_005_SQL = `-- ============================================
 SET NAMES utf8mb4;
 
 SET @col_fx := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'focal_x');
-SET @sql_fx := IF(@col_fx = 0, 'ALTER TABLE hero_banners ADD COLUMN focal_x INT NOT NULL DEFAULT 50', 'SELECT 1');
-PREPARE stmt_fx FROM @sql_fx;
-EXECUTE stmt_fx;
-DEALLOCATE PREPARE stmt_fx;
+SET @sql_fx := IF(@col_fx = 0, 'ALTER TABLE hero_banners ADD COLUMN focal_x INT NOT NULL DEFAULT 50', 'DO 0');
+PREPARE _tkm_m05_fx FROM @sql_fx;
+EXECUTE _tkm_m05_fx;
+DEALLOCATE PREPARE _tkm_m05_fx;
 
 SET @col_fy := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'focal_y');
-SET @sql_fy := IF(@col_fy = 0, 'ALTER TABLE hero_banners ADD COLUMN focal_y INT NOT NULL DEFAULT 50', 'SELECT 1');
-PREPARE stmt_fy FROM @sql_fy;
-EXECUTE stmt_fy;
-DEALLOCATE PREPARE stmt_fy;
+SET @sql_fy := IF(@col_fy = 0, 'ALTER TABLE hero_banners ADD COLUMN focal_y INT NOT NULL DEFAULT 50', 'DO 0');
+PREPARE _tkm_m05_fy FROM @sql_fy;
+EXECUTE _tkm_m05_fy;
+DEALLOCATE PREPARE _tkm_m05_fy;
 
 SET @col_mfx := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'mobile_focal_x');
-SET @sql_mfx := IF(@col_mfx = 0, 'ALTER TABLE hero_banners ADD COLUMN mobile_focal_x INT NOT NULL DEFAULT 50', 'SELECT 1');
-PREPARE stmt_mfx FROM @sql_mfx;
-EXECUTE stmt_mfx;
-DEALLOCATE PREPARE stmt_mfx;
+SET @sql_mfx := IF(@col_mfx = 0, 'ALTER TABLE hero_banners ADD COLUMN mobile_focal_x INT NOT NULL DEFAULT 50', 'DO 0');
+PREPARE _tkm_m05_mfx FROM @sql_mfx;
+EXECUTE _tkm_m05_mfx;
+DEALLOCATE PREPARE _tkm_m05_mfx;
 
 SET @col_mfy := (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hero_banners' AND COLUMN_NAME = 'mobile_focal_y');
-SET @sql_mfy := IF(@col_mfy = 0, 'ALTER TABLE hero_banners ADD COLUMN mobile_focal_y INT NOT NULL DEFAULT 50', 'SELECT 1');
-PREPARE stmt_mfy FROM @sql_mfy;
-EXECUTE stmt_mfy;
-DEALLOCATE PREPARE stmt_mfy;
+SET @sql_mfy := IF(@col_mfy = 0, 'ALTER TABLE hero_banners ADD COLUMN mobile_focal_y INT NOT NULL DEFAULT 50', 'DO 0');
+PREPARE _tkm_m05_mfy FROM @sql_mfy;
+EXECUTE _tkm_m05_mfy;
+DEALLOCATE PREPARE _tkm_m05_mfy;
 
 INSERT INTO system_config (config_key, config_value) VALUES
   ('app_version', '4.5.1'),
@@ -1668,72 +1668,80 @@ ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);
 `;
 
 const MYSQL_MIGRATION_006_SQL = `-- TIKAMA Incremental Migration 006 (v4.5.2 / 2026.12.25-v45-2)
--- Fixes session sale scheduling schema compatibility on MySQL 8.0+ and MariaDB 10.6+
--- Completely idempotent and non-destructive (NO DROP TABLE, NO TRUNCATE, NO DELETE)
+-- Fixes session sale scheduling schema compatibility on MySQL 8.0+ and MariaDB 10.6+ / 11.4+
+-- Uses DO 0 (never SELECT 1) in prepared no-op branches to prevent PDO Error 2014 unbuffered query conflicts.
+-- Completely idempotent and non-destructive (NO DROP TABLE, NO TRUNCATE, NO DELETE).
+
+SET @tkm_m06_db = DATABASE();
 
 -- 1. Ensure event_sessions.sale_starts_at exists
-SET @col_exists := (
+SET @tkm_m06_tbl = (
+  SELECT COUNT(*) FROM information_schema.TABLES
+  WHERE TABLE_SCHEMA = @tkm_m06_db
+    AND TABLE_NAME = 'event_sessions'
+);
+SET @tkm_m06_col = (
   SELECT COUNT(*) FROM information_schema.COLUMNS
-  WHERE TABLE_SCHEMA = DATABASE()
+  WHERE TABLE_SCHEMA = @tkm_m06_db
     AND TABLE_NAME = 'event_sessions'
     AND COLUMN_NAME = 'sale_starts_at'
 );
-SET @sql_stmt := IF(
-  @col_exists = 0,
+SET @tkm_m06_sql = IF(
+  @tkm_m06_tbl = 1 AND @tkm_m06_col = 0,
   'ALTER TABLE event_sessions ADD COLUMN sale_starts_at DATETIME NULL',
-  'SELECT 1'
+  'DO 0'
 );
-PREPARE stmt FROM @sql_stmt;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
+PREPARE _tkm_m06_stmt FROM @tkm_m06_sql;
+EXECUTE _tkm_m06_stmt;
+DEALLOCATE PREPARE _tkm_m06_stmt;
 
 -- 2. Ensure event_sessions.sale_ends_at exists
-SET @col_exists := (
+SET @tkm_m06_col = (
   SELECT COUNT(*) FROM information_schema.COLUMNS
-  WHERE TABLE_SCHEMA = DATABASE()
+  WHERE TABLE_SCHEMA = @tkm_m06_db
     AND TABLE_NAME = 'event_sessions'
     AND COLUMN_NAME = 'sale_ends_at'
 );
-SET @sql_stmt := IF(
-  @col_exists = 0,
+SET @tkm_m06_sql = IF(
+  @tkm_m06_tbl = 1 AND @tkm_m06_col = 0,
   'ALTER TABLE event_sessions ADD COLUMN sale_ends_at DATETIME NULL',
-  'SELECT 1'
+  'DO 0'
 );
-PREPARE stmt FROM @sql_stmt;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
+PREPARE _tkm_m06_stmt FROM @tkm_m06_sql;
+EXECUTE _tkm_m06_stmt;
+DEALLOCATE PREPARE _tkm_m06_stmt;
 
 -- 3. Ensure event_sessions.online_sale_status exists
-SET @col_exists := (
+SET @tkm_m06_col = (
   SELECT COUNT(*) FROM information_schema.COLUMNS
-  WHERE TABLE_SCHEMA = DATABASE()
+  WHERE TABLE_SCHEMA = @tkm_m06_db
     AND TABLE_NAME = 'event_sessions'
     AND COLUMN_NAME = 'online_sale_status'
 );
-SET @sql_stmt := IF(
-  @col_exists = 0,
+SET @tkm_m06_sql = IF(
+  @tkm_m06_tbl = 1 AND @tkm_m06_col = 0,
   "ALTER TABLE event_sessions ADD COLUMN online_sale_status ENUM('disabled','scheduled','active','paused','sold_out') NOT NULL DEFAULT 'active'",
-  'SELECT 1'
+  'DO 0'
 );
-PREPARE stmt FROM @sql_stmt;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
+PREPARE _tkm_m06_stmt FROM @tkm_m06_sql;
+EXECUTE _tkm_m06_stmt;
+DEALLOCATE PREPARE _tkm_m06_stmt;
 
 -- 4. Ensure event_sessions.timer_enabled exists
-SET @col_exists := (
+SET @tkm_m06_col = (
   SELECT COUNT(*) FROM information_schema.COLUMNS
-  WHERE TABLE_SCHEMA = DATABASE()
+  WHERE TABLE_SCHEMA = @tkm_m06_db
     AND TABLE_NAME = 'event_sessions'
     AND COLUMN_NAME = 'timer_enabled'
 );
-SET @sql_stmt := IF(
-  @col_exists = 0,
+SET @tkm_m06_sql = IF(
+  @tkm_m06_tbl = 1 AND @tkm_m06_col = 0,
   'ALTER TABLE event_sessions ADD COLUMN timer_enabled TINYINT(1) NOT NULL DEFAULT 0',
-  'SELECT 1'
+  'DO 0'
 );
-PREPARE stmt FROM @sql_stmt;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
+PREPARE _tkm_m06_stmt FROM @tkm_m06_sql;
+EXECUTE _tkm_m06_stmt;
+DEALLOCATE PREPARE _tkm_m06_stmt;
 
 -- 5. Clean any invalid zero-date rows created under permissive SQL modes (safe under strict mode)
 UPDATE event_sessions
@@ -2335,12 +2343,56 @@ function tikama_connect_pdo(string $host, string $port, string $db, string $user
     if (defined('PDO::MYSQL_ATTR_INIT_COMMAND')) {
         $opts[PDO::MYSQL_ATTR_INIT_COMMAND] = 'SET NAMES utf8mb4';
     }
+    if (defined('PDO::MYSQL_ATTR_USE_BUFFERED_QUERY')) {
+        $opts[PDO::MYSQL_ATTR_USE_BUFFERED_QUERY] = true;
+    }
+    if (defined('PDO::MYSQL_ATTR_MULTI_STATEMENTS')) {
+        $opts[PDO::MYSQL_ATTR_MULTI_STATEMENTS] = false;
+    }
     return new PDO($dsn, $user, $pass, $opts);
+}
+
+/**
+ * Safely execute a single SQL migration statement on MySQL 8.0+ / MariaDB 10.6+ / 11.4+
+ * without ever leaving unbuffered/unfetched result sets open (prevents PDO Error 2014).
+ */
+function tikama_pdo_exec_sql(PDO $pdo, string $sql): void
+{
+    $mayReturnRows = (bool)preg_match('/^\\s*(?:SELECT|SHOW|EXECUTE|DESCRIBE|DESC|EXPLAIN|CALL|WITH)\\b/i', $sql);
+    if ($mayReturnRows) {
+        $stmt = $pdo->query($sql);
+        if ($stmt instanceof PDOStatement) {
+            try {
+                do {
+                    if ($stmt->columnCount() > 0) {
+                        $stmt->fetchAll(PDO::FETCH_NUM);
+                    }
+                    try {
+                        $hasNext = $stmt->nextRowset();
+                    } catch (Throwable) {
+                        $hasNext = false;
+                    }
+                } while ($hasNext);
+            } finally {
+                try {
+                    $stmt->closeCursor();
+                } catch (Throwable) {
+                }
+                $stmt = null;
+            }
+        }
+        return;
+    }
+
+    $pdo->exec($sql);
 }
 
 function tikama_friendly_pdo_error(Throwable $e): string
 {
     $msg = $e->getMessage();
+    if (stripos($msg, '2014') !== false || stripos($msg, 'unbuffered queries') !== false) {
+        return 'تداخل نتیجه خوانده‌نشده در اتصال دیتابیس رخ داد (کد 2014). لطفاً مجدداً تلاش کنید.';
+    }
     if (stripos($msg, '1044') !== false) {
         return 'کاربر دیتابیس مجوز دسترسی به این دیتابیس را ندارد (کد 1044). در cPanel -> MySQL Databases گزینه Add User To Database با ALL PRIVILEGES را انجام دهید.';
     }
@@ -2488,8 +2540,12 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
         try {
             $pdo = tikama_connect_pdo($host, $port, $name, $user, $pass);
-            $dbVersion = (string)$pdo->query('SELECT VERSION()')->fetchColumn();
-            $tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+            $verStmt = $pdo->query('SELECT VERSION()');
+            $dbVersion = (string)$verStmt->fetchColumn();
+            $verStmt->closeCursor();
+            $tblStmt = $pdo->query('SHOW TABLES');
+            $tables = $tblStmt->fetchAll(PDO::FETCH_COLUMN);
+            $tblStmt->closeCursor();
             $existingCount = count($tables);
 
             if ($action === 'test_db') {
@@ -2650,7 +2706,9 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'event_gallery_images.image_url',
             ];
             $sentinelPlaceholders = implode(',', array_fill(0, count($sentinelColumns), '?'));
-            $existingBefore = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+            $ebStmt = $pdo->query('SHOW TABLES');
+            $existingBefore = $ebStmt->fetchAll(PDO::FETCH_COLUMN);
+            $ebStmt->closeCursor();
             $hasAllCoreBefore = empty(array_diff($requiredTables, $existingBefore));
             $sentBeforeStmt = $pdo->prepare(
                 "SELECT COUNT(DISTINCT CONCAT(TABLE_NAME, '.', COLUMN_NAME))
@@ -2660,6 +2718,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             );
             $sentBeforeStmt->execute(array_merge([(string)$c['name']], $sentinelColumns));
             $hasAllSentinelsBefore = ((int)$sentBeforeStmt->fetchColumn() === count($sentinelColumns));
+            $sentBeforeStmt->closeCursor();
 
             $appliedMigrations = [];
             $skippedMigrations = [];
@@ -2677,6 +2736,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 $chkMig = $pdo->prepare('SELECT status, checksum FROM schema_migrations WHERE migration_name = ? LIMIT 1');
                 $chkMig->execute([$migName]);
                 $prevMig = $chkMig->fetch();
+                $chkMig->closeCursor();
 
                 if ($prevMig && $prevMig['status'] === 'applied' && $prevMig['checksum'] === $checksum && $hasAllCoreBefore && $hasAllSentinelsBefore) {
                     $skippedMigrations[] = $migName;
@@ -2692,11 +2752,12 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                      ON DUPLICATE KEY UPDATE checksum = VALUES(checksum), status = 'running', statements_total = VALUES(statements_total), statements_executed = 0, error_message = NULL, started_at = NOW(), finished_at = NULL"
                 );
                 $trackStart->execute([$migName, $checksum, $totalInFile]);
+                $trackStart->closeCursor();
 
                 $executedInFile = 0;
                 foreach ($stmts as $idx => $st) {
                     try {
-                        $pdo->exec($st);
+                        tikama_pdo_exec_sql($pdo, $st);
                         $executedInFile++;
                         $executedCount++;
                     } catch (Throwable $stmtErr) {
@@ -2704,16 +2765,20 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                         $errDetail = "Migration {$migName} failed at statement #" . ($idx + 1) . " ({$stmtPreview}): " . $stmtErr->getMessage();
                         $failStmt = $pdo->prepare("UPDATE schema_migrations SET status = 'failed', statements_executed = ?, error_message = ?, finished_at = NOW() WHERE migration_name = ?");
                         $failStmt->execute([$executedInFile, $errDetail, $migName]);
+                        $failStmt->closeCursor();
                         throw new RuntimeException($errDetail, 0, $stmtErr);
                     }
                 }
 
                 $doneStmt = $pdo->prepare("UPDATE schema_migrations SET status = 'applied', statements_executed = ?, error_message = NULL, finished_at = NOW() WHERE migration_name = ?");
                 $doneStmt->execute([$executedInFile, $migName]);
+                $doneStmt->closeCursor();
                 $appliedMigrations[] = $migName;
             }
 
-            $existingTables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+            $etStmt = $pdo->query('SHOW TABLES');
+            $existingTables = $etStmt->fetchAll(PDO::FETCH_COLUMN);
+            $etStmt->closeCursor();
             $missing = array_values(array_diff($requiredTables, $existingTables));
             if (!empty($missing)) {
                 tikama_log('Migration post-check missing tables: ' . implode(', ', $missing), $logFile, $dbSecrets);
@@ -2728,6 +2793,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             );
             $sentAfterStmt->execute(array_merge([(string)$c['name']], $sentinelColumns));
             $presentSentinels = $sentAfterStmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
+            $sentAfterStmt->closeCursor();
             $missingSentinels = array_values(array_diff($sentinelColumns, $presentSentinels));
             if (!empty($missingSentinels)) {
                 tikama_log('Migration post-check missing sentinels: ' . implode(', ', $missingSentinels), $logFile, $dbSecrets);
@@ -2738,6 +2804,7 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $idxStmt = $pdo->prepare('SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ?');
             $idxStmt->execute([(string)$c['name']]);
             $indexCount = (int)$idxStmt->fetchColumn();
+            $idxStmt->closeCursor();
 
             $state['schema'] = [
                 'tables_count' => count($existingTables),
@@ -2822,11 +2889,14 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
         try {
             $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
-            $existingAdminRow = $pdo->query("SELECT id, username, mobile FROM users WHERE role = 'super_admin' LIMIT 1")->fetch();
+            $admRowStmt = $pdo->query("SELECT id, username, mobile FROM users WHERE role = 'super_admin' LIMIT 1");
+            $existingAdminRow = $admRowStmt->fetch();
+            $admRowStmt->closeCursor();
 
             $chkStmt = $pdo->prepare('SELECT id, username, role FROM users WHERE username = ? OR mobile = ? OR email = ? LIMIT 1');
             $chkStmt->execute([$username, $mobile, $email]);
             $existingUser = $chkStmt->fetch();
+            $chkStmt->closeCursor();
 
             if (($existingAdminRow || $existingUser) && !$confirmReplaceAdmin) {
                 $targetLabel = $existingUser ? ((string)$existingUser['username']) : ((string)$existingAdminRow['username']);
@@ -3000,8 +3070,12 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $finSecrets = [(string)($c['pass'] ?? '')];
         try {
             $pdo = tikama_connect_pdo((string)$c['host'], (string)$c['port'], (string)$c['name'], (string)$c['user'], (string)$c['pass']);
-            $tablesCount = count($pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN));
-            $adminRow = $pdo->query("SELECT id, username, full_name FROM users WHERE role = 'super_admin' AND is_active = 1 LIMIT 1")->fetch();
+            $tcStmt = $pdo->query('SHOW TABLES');
+            $tablesCount = count($tcStmt->fetchAll(PDO::FETCH_COLUMN));
+            $tcStmt->closeCursor();
+            $arStmt = $pdo->query("SELECT id, username, full_name FROM users WHERE role = 'super_admin' AND is_active = 1 LIMIT 1");
+            $adminRow = $arStmt->fetch();
+            $arStmt->closeCursor();
             $frontendReady = is_file($rootDir . '/public/index.html');
             $apiReady = is_file($rootDir . '/api/index.php');
 
@@ -4034,7 +4108,7 @@ const SYSTEM_REQUIREMENTS_TXT = `===============================================
    - zip / ZipArchive (تولید فایل واقعی اکسل با پسوند .xlsx)
 
 ۳. پایگاه داده:
-   - MariaDB 10.6 یا بالاتر (توصیه‌شده در cPanel)
+   - MariaDB 10.6 / 11.4 یا بالاتر (توصیه‌شده در cPanel)
    - یا MySQL 8.0 یا بالاتر
    - موتور جداول: InnoDB با کُدبندی utf8mb4_unicode_ci
 
@@ -4054,8 +4128,19 @@ function buildChangelogText(builtAtIso: string): string {
 ====================================================================
 
 تاریخ انتشار این نسخه: ${builtAtIso}
-نسخه فعلی: 4.5.2
+نسخه فعلی: 4.5.2 (اصلاحیه سازگاری PDO 2014 / MariaDB 11.4)
 نسخه اسکیمای دیتابیس: 2026.12.25-v45-2
+
+--------------------------------------------------------------------
+نسخه 4.5.2 (Hotfix PDO-2014 / MariaDB 11.4) — رفع ریشه‌ای خطای Unbuffered Queries
+--------------------------------------------------------------------
+- رفع ریشه‌ای خطای SQLSTATE[HY000] Code=2014 در اجرای Migration روی PHP 8.2.37 + MariaDB 11.4.14:
+  * جایگزینی 'SELECT 1' با 'DO 0' در شاخه‌های no-op تمام دستورات PREPARE/EXECUTE در Migration 005 و Migration 006 تا هیچ Result Set باز و اضافی ایجاد نشود.
+  * بازنویسی اجرای دستورات Migration با تابع tikama_pdo_exec_sql(): برای دستورات دارای خروجی (SELECT/SHOW/EXECUTE/DESCRIBE/EXPLAIN/CALL/WITH) تمام Result Setها با fetchAll و nextRowset() تخلیه و در finally با closeCursor() آزاد می‌شوند.
+  * افزودن closeCursor() پس از تمام فراخوانی‌های fetch() / fetchAll() / fetchColumn() / execute() در install/index.php (به‌ویژه بررسی schema_migrations داخل حلقه Migrationها).
+  * فعال‌سازی صریح PDO::MYSQL_ATTR_USE_BUFFERED_QUERY = true و PDO::MYSQL_ATTR_MULTI_STATEMENTS = false در tikama_connect_pdo().
+  * افزودن بررسی وجود جدول event_sessions (TABLE_EXISTS) و نام یکتای _tkm_m06_stmt / _tkm_m05_* در Migrationهای 005 و 006 برای اجرای مجدد کاملاً ایمن روی نصب‌های ناقص یا موجود (۷۴ جدول).
+  * افزودن پیام فارسی اختصاصی برای خطای PDO 2014 در tikama_friendly_pdo_error().
 
 --------------------------------------------------------------------
 نسخه 4.5.2 — رفع ریشه‌ای زمان‌بندی شروع فروش سانس‌ها و هماهنگی کامل Asia/Tehran
@@ -4065,7 +4150,7 @@ function buildChangelogText(builtAtIso: string): string {
 - پشتیبانی از ارقام فارسی/عربی و رد تاریخ‌های نامعتبر 0000-00-00 در ذخیره و بازیابی زمان فروش.
 - حفظ مقدار قبلی sale_starts_at و sale_ends_at هنگام ویرایش سایر فیلدهای سانس در پنل مدیریت.
 - رفع حفره امنیتی در ثبت سفارش PHP API (routes_orders_payments.php): جلوگیری از جعل channel برای دور زدن قفل زمان شروع فروش.
-- افزودن Migration افزایشی و غیرمخرب database/migrations/006_tikama_session_sale_schedule.sql سازگار با MariaDB 10.6+ و MySQL 8.0+.
+- افزودن Migration افزایشی و غیرمخرب database/migrations/006_tikama_session_sale_schedule.sql سازگار با MariaDB 10.6+ / 11.4+ و MySQL 8.0+.
 
 --------------------------------------------------------------------
 نسخه 4.5.1 — اصلاحات صفحه اصلی، بنرهای 16:9، پیشنهاد بر اساس خرید واقعی و حذف خبرنامه
@@ -4086,14 +4171,15 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.5.2
+نسخه برنامه: 4.5.2 (Hotfix PDO-2014 / MariaDB 11.4)
 نسخه اسکیمای دیتابیس: 2026.12.25-v45-2
 زمان ساخت بسته: ${builtAtIso}
 آمار اسکیمای MariaDB / MySQL:
   - جداول پایه + همگام‌سازی v44: ${SCHEMA_SYNC_BUNDLE.tablesCount} جدول (InnoDB / utf8mb4_unicode_ci)
   - جداول افزایشی v45 (Migration 004): ۱۳ جدول جدید (مجموع ۷۴ جدول)
-  - ستون‌های افزایشی v45.1 (Migration 005): focal_x, focal_y, mobile_focal_x, mobile_focal_y روی hero_banners
-  - هماهنگی و پاک‌سازی زمان‌بندی فروش v45.2 (Migration 006): sale_starts_at, sale_ends_at, online_sale_status, timer_enabled روی event_sessions + قفل نسخه 4.5.2
+  - ستون‌های افزایشی v45.1 (Migration 005): focal_x, focal_y, mobile_focal_x, mobile_focal_y روی hero_banners (با DO 0 بدون Result Set)
+  - هماهنگی و پاک‌سازی زمان‌بندی فروش v45.2 (Migration 006): sale_starts_at, sale_ends_at, online_sale_status, timer_enabled روی event_sessions (با DO 0 و TABLE_EXISTS guard و نام یکتای _tkm_m06_stmt)
+  - موتور اجرای Migration: tikama_pdo_exec_sql() + PDO::MYSQL_ATTR_USE_BUFFERED_QUERY=true + PDO::MYSQL_ATTR_MULTI_STATEMENTS=false + closeCursor() روی تمام Statementها
   - فایل‌های PHP API بسته‌بندی‌شده: ${phpApiCount} فایل (شامل bootstrap.php، routes_admin_events.php، routes_public.php، routes_orders_payments.php، routes_engagement.php)
   - آداپتورهای Tikama Connect: ${connectCount} فایل
   - فونت‌های فارسی PDF (Vazirmatn): ${fontsCount} فایل
@@ -4102,8 +4188,8 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 امنیت و پاک‌بودن نسخه:
 - فاقد فایل‌های توسعه (.env، *.sqlite، uploads/)، داده‌های آزمایشی/Demo و رمزهای عبور پیش‌فرض ناامن.
 - حساب مدیر اصلی (super_admin) فقط در مرحله ۴ ویزارد توسط مالک سایت با هش ARGON2ID/BCRYPT ایجاد می‌شود.
-- نصب تازه و ارتقای نسخه قبلی بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL پشتیبانی می‌شوند.
-- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند و با هر دو موتور MariaDB 10.6+ و MySQL 8.0+ سازگارند.
+- نصب تازه، نصب ناقص قبلی و ارتقای دیتابیس موجود (۷۴ جدول) همگی بدون حذف اطلاعات پشتیبانی می‌شوند.
+- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند و با MariaDB 10.6+ / 11.4+ و MySQL 8.0+ سازگارند.
 
 فایل‌های کلیدی داخل بسته:
 - install/index.php و install/.htaccess
@@ -4121,34 +4207,35 @@ function buildTestReportText(builtAtIso: string, distIncluded: boolean, entriesC
 گزارش واقعی تست و بررسی فنی بسته نصاب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه: 4.5.2 | اسکیما: 2026.12.25-v45-2
+نسخه: 4.5.2 (Hotfix PDO-2014 / MariaDB 11.4) | اسکیما: 2026.12.25-v45-2
 زمان ساخت: ${builtAtIso}
 تعداد فایل‌های داخل ZIP: ${entriesCount} فایل
 فرانت‌اند dist/ شامل شده: ${distIncluded ? 'بله' : 'خیر'}
 
 توجه صادقانه درباره محدودیت محیط ساخت:
 در این کانتینر، ابزارهای خط فرمان php، mysql و mariadb نصب نیستند و کلیدهای واقعی VAPID تنظیم نشده‌اند.
-بنابراین تست‌های نیازمند اجرای واقعی PHP 8.2، MariaDB/MySQL روی cPanel، نصب واقعی از طریق مرورگر و ورود مدیر اصلی در هاست مقصد
-صریحاً در بخش «اجرانشده» فهرست شده‌اند.
+بنابراین تست‌های نیازمند اجرای واقعی PHP 8.2.37، MariaDB 11.4.14 روی cPanel، نصب واقعی از طریق مرورگر و ورود مدیر اصلی در هاست مقصد
+صریحاً در بخش «اجرانشده» فهرست شده‌اند و هیچ ادعایی درباره اجرای آن‌ها روی MariaDB زنده نشده است.
 
 ۱. بررسی‌های واقعاً اجراشده (Verified in Build Environment):
 - [PASS] کامپایل TypeScript، بررسی tsc --noEmit و بیلد کامل فرانت‌اند (dist/).
-- [PASS] تست خودکار ۸ سناریوی زمان‌بندی فروش سانس‌ها روی کپی ایزوله SQLite (بدون تغییر در دیتابیس واقعی):
-  * ذخیره و بازیابی دقیق sale_starts_at با قالب استاندارد Asia/Tehran (+03:30) و رد 0000-00-00.
-  * تبدیل صحیح ارقام فارسی/عربی و نمایش دقیق در فرم ویرایش بدون جابه‌جایی ۳٫۵ ساعته.
-  * حفظ sale_starts_at هنگام ویرایش سایر فیلدها (ظرفیت/قیمت).
-  * غیرفعال‌بودن خرید قبل از زمان شروع (شمارش معکوس > ۰) و فعال‌شدن دقیق در زمان شروع.
-- [PASS] تست خودکار پیشنهاد هوشمند (مخفی برای مهمان، رتبه‌بندی بر اساس خرید واقعی) و بنرهای 16:9 (focal_x/y).
+- [PASS] ممیزی ایستا برای رفع ریشه‌ای خطای PDO 2014:
+  * حذف کامل 'SELECT 1' از تمام شاخه‌های EXECUTE در Migration 005 و Migration 006 (جایگزینی با 'DO 0').
+  * تأیید وجود tikama_pdo_exec_sql() با تخلیه کامل Result Set (fetchAll + nextRowset + closeCursor در finally).
+  * تأیید فعال‌بودن PDO::MYSQL_ATTR_USE_BUFFERED_QUERY = true و PDO::MYSQL_ATTR_MULTI_STATEMENTS = false.
+  * تأیید فراخوانی closeCursor() پس از تمام fetch()/fetchAll()/fetchColumn()/execute() در install/index.php.
 - [PASS] بررسی نبود دستورات مخرب اجرایی DROP TABLE / TRUNCATE / DELETE در تمام فایل‌های Migration (001 تا 006).
 - [PASS] ممیزی کامل ZIP (CRC، عدم تکرار فایل، تطبیق SHA-256 بین dist->public و php_api->api، نبود .env، .sqlite، داده‌های Demo و رمز پیش‌فرض).
 - [PASS] بررسی توازن کامل آکولادهای PHP (با پشتیبانی heredoc/nowdoc) در تمام فایل‌های PHP بسته نصاب.
+- [PASS] تست خودکار پیشین ۸ سناریوی زمان‌بندی فروش سانس‌ها روی کپی ایزوله SQLite (ذخیره/بازیابی Asia/Tehran، ارقام فارسی، حفظ مقدار در ویرایش سایر فیلدها، قفل خرید قبل از شروع و بازشدن دقیق در زمان شروع).
 - [PASS] بررسی زنده HTTP 200 روی سرور توسعه پورت ۳۰۰۰ و قفل احراز هویت (HTTP 403 بدون نشست) برای مسیر دانلود بسته نصاب.
 
 ۲. تست‌های اجرانشده در این محیط (NOT RUN — Requires External Environment):
-- [NOT RUN] php -l (تأیید رسمی Syntax parser خود PHP 8.2).
-- [NOT RUN] اجرای واقعی ویزارد نصب ۶ مرحله‌ای و ایجاد مدیر اصلی روی Apache / LiteSpeed + PHP 8.2 در cPanel.
-- [NOT RUN] اجرای واقعی Migration 001..006 روی MariaDB 10.6+ یا MySQL 8.0+.
-- [NOT RUN] تست واقعی ورود مدیر اصلی و زمان‌بندی فروش روی دو دستگاه مجزا پس از نصب در cPanel.
+- [NOT RUN] php -l (تأیید رسمی Syntax parser خود PHP 8.2.37).
+- [NOT RUN] اجرای واقعی ویزارد نصب ۶ مرحله‌ای و اتصال PDO روی PHP 8.2.37 + MariaDB 11.4.14 در cPanel.
+- [NOT RUN] اجرای واقعی Migration 001..006 روی MariaDB 11.4.14 (از ابتدا و در سناریوی نصب ناقص با ۷۴ جدول موجود).
+- [NOT RUN] تست واقعی ایجاد/ورود مدیر اصلی و حفظ کامل جداول و اطلاعات قبلی پس از اتمام نصب روی MariaDB 11.4.14.
+- [NOT RUN] تست واقعی زمان‌بندی فروش روی دو دستگاه مجزا پس از نصب در cPanel.
 - [NOT RUN] ارسال واقعی اعلان Web Push (نیازمند کلیدهای VAPID_* و HTTPS واقعی).
 - [NOT RUN] تست واقعی اتصال SSL درگاه‌های پرداخت شاپرکی، وب‌سرویس‌های پیامکی و Cron Job هر ۵ دقیقه روی cPanel.
 `;

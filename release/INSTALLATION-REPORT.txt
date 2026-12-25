@@ -2,14 +2,15 @@
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.5.2
+نسخه برنامه: 4.5.2 (Hotfix PDO-2014 / MariaDB 11.4)
 نسخه اسکیمای دیتابیس: 2026.12.25-v45-2
-زمان ساخت بسته: 2026-12-25T09:54:37.220Z
+زمان ساخت بسته: 2026-12-25T10:11:10.283Z
 آمار اسکیمای MariaDB / MySQL:
   - جداول پایه + همگام‌سازی v44: 61 جدول (InnoDB / utf8mb4_unicode_ci)
   - جداول افزایشی v45 (Migration 004): ۱۳ جدول جدید (مجموع ۷۴ جدول)
-  - ستون‌های افزایشی v45.1 (Migration 005): focal_x, focal_y, mobile_focal_x, mobile_focal_y روی hero_banners
-  - هماهنگی و پاک‌سازی زمان‌بندی فروش v45.2 (Migration 006): sale_starts_at, sale_ends_at, online_sale_status, timer_enabled روی event_sessions + قفل نسخه 4.5.2
+  - ستون‌های افزایشی v45.1 (Migration 005): focal_x, focal_y, mobile_focal_x, mobile_focal_y روی hero_banners (با DO 0 بدون Result Set)
+  - هماهنگی و پاک‌سازی زمان‌بندی فروش v45.2 (Migration 006): sale_starts_at, sale_ends_at, online_sale_status, timer_enabled روی event_sessions (با DO 0 و TABLE_EXISTS guard و نام یکتای _tkm_m06_stmt)
+  - موتور اجرای Migration: tikama_pdo_exec_sql() + PDO::MYSQL_ATTR_USE_BUFFERED_QUERY=true + PDO::MYSQL_ATTR_MULTI_STATEMENTS=false + closeCursor() روی تمام Statementها
   - فایل‌های PHP API بسته‌بندی‌شده: 10 فایل (شامل bootstrap.php، routes_admin_events.php، routes_public.php، routes_orders_payments.php، routes_engagement.php)
   - آداپتورهای Tikama Connect: 12 فایل
   - فونت‌های فارسی PDF (Vazirmatn): 2 فایل
@@ -18,8 +19,8 @@
 امنیت و پاک‌بودن نسخه:
 - فاقد فایل‌های توسعه (.env، *.sqlite، uploads/)، داده‌های آزمایشی/Demo و رمزهای عبور پیش‌فرض ناامن.
 - حساب مدیر اصلی (super_admin) فقط در مرحله ۴ ویزارد توسط مالک سایت با هش ARGON2ID/BCRYPT ایجاد می‌شود.
-- نصب تازه و ارتقای نسخه قبلی بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL پشتیبانی می‌شوند.
-- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند و با هر دو موتور MariaDB 10.6+ و MySQL 8.0+ سازگارند.
+- نصب تازه، نصب ناقص قبلی و ارتقای دیتابیس موجود (۷۴ جدول) همگی بدون حذف اطلاعات پشتیبانی می‌شوند.
+- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند و با MariaDB 10.6+ / 11.4+ و MySQL 8.0+ سازگارند.
 
 فایل‌های کلیدی داخل بسته:
 - install/index.php و install/.htaccess
