@@ -2937,8 +2937,8 @@ function seedInitialDefaults() {
   ).run();
 
   // Bump stored app_version & schema_version on upgrade
-  db.prepare(`UPDATE system_config SET value = '4.5.1', updated_at = datetime('now') WHERE key = 'app_version'`).run();
-  db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('schema_version', '2026.12.25-v45-1', datetime('now'))`).run();
+  db.prepare(`UPDATE system_config SET value = '4.5.2', updated_at = datetime('now') WHERE key = 'app_version'`).run();
+  db.prepare(`INSERT OR REPLACE INTO system_config (key, value, updated_at) VALUES ('schema_version', '2026.12.25-v45-2', datetime('now'))`).run();
 
   db.prepare(`INSERT OR IGNORE INTO brand_settings (id) VALUES (1)`).run();
   db.prepare(`INSERT OR IGNORE INTO wp_bridge_config (id) VALUES (1)`).run();

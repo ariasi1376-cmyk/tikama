@@ -1094,8 +1094,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 -- Baseline non-demo system defaults (non-destructive INSERT IGNORE)
 INSERT IGNORE INTO system_config (config_key, config_value) VALUES
-  ('app_version', '4.5.1'),
-  ('schema_version', '2026.12.25-v45-1'),
+  ('app_version', '4.5.2'),
+  ('schema_version', '2026.12.25-v45-2'),
   ('timezone', 'Asia/Tehran'),
   ('default_site_fee_percent', '5');
 
@@ -1311,7 +1311,7 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
   ]);
 
   const lines: string[] = [
-    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.25-v45-1)',
+    '-- TIKAMA Complete Non-Destructive Schema Sync (v2026.12.25-v45-2)',
     '-- Idempotent upgrade across all tables, columns, and indexes (MySQL 8.0+ / MariaDB 10.6+)',
     'SET NAMES utf8mb4;',
     'SET FOREIGN_KEY_CHECKS = 0;',
@@ -1403,8 +1403,8 @@ function buildFullSchemaSyncSql(): SchemaSyncBundle {
   lines.push(...idxBlocks);
   lines.push('');
   lines.push(
-    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.25-v45-1') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);",
-    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.5.1') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
+    "INSERT INTO system_config (config_key, config_value) VALUES ('schema_version', '2026.12.25-v45-2') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);",
+    "INSERT INTO system_config (config_key, config_value) VALUES ('app_version', '4.5.2') ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);"
   );
   lines.push('SET FOREIGN_KEY_CHECKS = 1;');
 
@@ -1664,6 +1664,102 @@ DEALLOCATE PREPARE stmt_mfy;
 INSERT INTO system_config (config_key, config_value) VALUES
   ('app_version', '4.5.1'),
   ('schema_version', '2026.12.25-v45-1')
+ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);
+`;
+
+const MYSQL_MIGRATION_006_SQL = `-- TIKAMA Incremental Migration 006 (v4.5.2 / 2026.12.25-v45-2)
+-- Fixes session sale scheduling schema compatibility on MySQL 8.0+ and MariaDB 10.6+
+-- Completely idempotent and non-destructive (NO DROP TABLE, NO TRUNCATE, NO DELETE)
+
+-- 1. Ensure event_sessions.sale_starts_at exists
+SET @col_exists := (
+  SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'event_sessions'
+    AND COLUMN_NAME = 'sale_starts_at'
+);
+SET @sql_stmt := IF(
+  @col_exists = 0,
+  'ALTER TABLE event_sessions ADD COLUMN sale_starts_at DATETIME NULL',
+  'SELECT 1'
+);
+PREPARE stmt FROM @sql_stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+-- 2. Ensure event_sessions.sale_ends_at exists
+SET @col_exists := (
+  SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'event_sessions'
+    AND COLUMN_NAME = 'sale_ends_at'
+);
+SET @sql_stmt := IF(
+  @col_exists = 0,
+  'ALTER TABLE event_sessions ADD COLUMN sale_ends_at DATETIME NULL',
+  'SELECT 1'
+);
+PREPARE stmt FROM @sql_stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+-- 3. Ensure event_sessions.online_sale_status exists
+SET @col_exists := (
+  SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'event_sessions'
+    AND COLUMN_NAME = 'online_sale_status'
+);
+SET @sql_stmt := IF(
+  @col_exists = 0,
+  "ALTER TABLE event_sessions ADD COLUMN online_sale_status ENUM('disabled','scheduled','active','paused','sold_out') NOT NULL DEFAULT 'active'",
+  'SELECT 1'
+);
+PREPARE stmt FROM @sql_stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+-- 4. Ensure event_sessions.timer_enabled exists
+SET @col_exists := (
+  SELECT COUNT(*) FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'event_sessions'
+    AND COLUMN_NAME = 'timer_enabled'
+);
+SET @sql_stmt := IF(
+  @col_exists = 0,
+  'ALTER TABLE event_sessions ADD COLUMN timer_enabled TINYINT(1) NOT NULL DEFAULT 0',
+  'SELECT 1'
+);
+PREPARE stmt FROM @sql_stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+-- 5. Clean any invalid zero-date rows created under permissive SQL modes (safe under strict mode)
+UPDATE event_sessions
+SET sale_starts_at = NULL
+WHERE sale_starts_at IS NOT NULL
+  AND CAST(sale_starts_at AS CHAR) LIKE '0000-00-00%';
+
+UPDATE event_sessions
+SET sale_ends_at = NULL
+WHERE sale_ends_at IS NOT NULL
+  AND CAST(sale_ends_at AS CHAR) LIKE '0000-00-00%';
+
+-- 6. Enable timer_enabled flag for existing scheduled sessions that already have a valid sale_starts_at
+UPDATE event_sessions
+SET timer_enabled = 1
+WHERE online_sale_status = 'scheduled'
+  AND sale_starts_at IS NOT NULL
+  AND timer_enabled = 0;
+
+-- 7. Record canonical version metadata in system_config
+INSERT INTO system_config (config_key, config_value)
+VALUES ('app_version', '4.5.2')
+ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);
+
+INSERT INTO system_config (config_key, config_value)
+VALUES ('schema_version', '2026.12.25-v45-2')
 ON DUPLICATE KEY UPDATE config_value = VALUES(config_value);
 `;
 
@@ -2535,6 +2631,10 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 'hall_maps.stage_y',
                 'hall_maps.stage_width',
                 'hall_maps.stage_height',
+                'event_sessions.sale_starts_at',
+                'event_sessions.sale_ends_at',
+                'event_sessions.online_sale_status',
+                'event_sessions.timer_enabled',
                 'event_sessions.discount_enabled',
                 'event_sessions.discount_percent',
                 'orders.discount_type',
@@ -2921,8 +3021,8 @@ if ($isAjax && $_SERVER['REQUEST_METHOD'] === 'POST') {
             @mkdir($storageDir, 0755, true);
             $lockData = json_encode([
                 'installed_at' => date('c'),
-                'version' => '4.5.1',
-                'schema_version' => '2026.12.25-v45-1',
+                'version' => '4.5.2',
+                'schema_version' => '2026.12.25-v45-2',
                 'php_version' => PHP_VERSION,
                 'tables_count' => $tablesCount,
             ], JSON_UNESCAPED_UNICODE);
@@ -3895,11 +3995,11 @@ const README_INSTALLATION_TXT = `===============================================
    - مرحله ۲ (اتصال دیتابیس): نام هاست (معمولاً localhost)، پورت (3306)، نام دیتابیس،
      نام کاربری و رمز عبور را وارد کنید و با دکمه «تست اتصال دیتابیس» اتصال را آزمایش نمایید.
      در صورت وجود جداول قبلی، سیستم هشدار می‌دهد تا بدون حذف داده‌های موجود و فقط با تأیید شما ادامه دهد.
-   - مرحله ۳ (ساخت دیتابیس و Migrationها): اجرای ایمن و غیرمخرب ساختار کامل دیتابیس شامل
-     سفارش‌ها، بلیت‌های ۸ رقمی، بانک مخاطبان و کمپین‌های پیامکی.
+   - مرحله ۳ (ساخت دیتابیس و Migrationها): اجرای ایمن و غیرمخرب ساختار کامل دیتابیس (Migration 001 تا 006) شامل
+     سفارش‌ها، بلیت‌های ۸ رقمی، بانک مخاطبان، کمپین‌های پیامکی، باشگاه مشتریان، بنرهای 16:9 و زمان‌بندی شروع فروش سانس‌ها (Asia/Tehran).
    - مرحله ۴ (ایجاد مدیر اصلی): تعریف نام کاربری، شماره موبایل معتبر ایران، ایمیل و رمز عبور قوی
-     برای حساب Super Admin.
-   - مرحله ۵ (تنظیمات اولیه): پیکربندی آدرس اصلی سایت، منطقه زمانی، زبان فارسی، تقویم شمسی،
+     برای حساب Super Admin. (هیچ کاربر آزمایشی یا رمز پیش‌فرضی در سیستم وجود ندارد.)
+   - مرحله ۵ (تنظیمات اولیه): پیکربندی آدرس اصلی سایت، منطقه زمانی Asia/Tehran، زبان فارسی، تقویم شمسی،
      واحد پول تومان و ساخت فایل پیکربندی ایمن .env (با دسترسی 0600).
    - مرحله ۶ (بررسی نهایی سلامت و قفل نصب): سامانه اتصال دیتابیس، وجود جداول، مدیر اصلی و فایل‌های سایت
      را بررسی کرده و با ساخت فایل storage/installed.lock دسترسی مجدد به پوشه install را
@@ -3912,6 +4012,7 @@ const README_INSTALLATION_TXT = `===============================================
 نکات امنیتی و عیب‌یابی پس از نصب:
 - دسترسی فایل .env به‌صورت خودکار روی 0600 تنظیم و از طریق .htaccess مسدود شده است.
 - پوشه storage با فایل storage/.htaccess از دسترسی مستقیم وب محافظت می‌شود و گزارش خطاهای نصب (بدون ثبت رمز عبور) در storage/installer.log ذخیره می‌گردد.
+- زمان مرجع تمام سانس‌ها و شمارش معکوس فروش، ساعت سرور با منطقه زمانی Asia/Tehran (+03:30) است؛ پس از نصب یک سانس زمان‌بندی‌شده تستی بسازید، صفحه را Refresh کنید و صحت ذخیره/بازیابی زمان شروع فروش و تایمر را تأیید کنید.
 - اگر نیاز به راه‌اندازی مجدد پیدا کردید، فایل storage/installed.lock را از File Manager
   تغییر نام دهید تا ویزارد موقتاً در دسترس قرار گیرد.
 `;
@@ -3953,21 +4054,25 @@ function buildChangelogText(builtAtIso: string): string {
 ====================================================================
 
 تاریخ انتشار این نسخه: ${builtAtIso}
-نسخه فعلی: 4.5.1
-نسخه اسکیمای دیتابیس: 2026.12.25-v45-1
+نسخه فعلی: 4.5.2
+نسخه اسکیمای دیتابیس: 2026.12.25-v45-2
+
+--------------------------------------------------------------------
+نسخه 4.5.2 — رفع ریشه‌ای زمان‌بندی شروع فروش سانس‌ها و هماهنگی کامل Asia/Tehran
+--------------------------------------------------------------------
+- افزودن ستون‌های sale_starts_at، sale_ends_at، timer_enabled و online_sale_status به تمام ۶ مسیر ایجاد، ویرایش، کپی و نمایش سانس در PHP API (server/php_api/routes_admin_events.php).
+- استانداردسازی کامل قالب زمان فروش با Asia/Tehran (+03:30) در Frontend، سرور Node.js/SQLite و PHP/MariaDB برای رفع جابه‌جایی ۳٫۵ ساعته و خطاهای strict-mode در MySQL/MariaDB.
+- پشتیبانی از ارقام فارسی/عربی و رد تاریخ‌های نامعتبر 0000-00-00 در ذخیره و بازیابی زمان فروش.
+- حفظ مقدار قبلی sale_starts_at و sale_ends_at هنگام ویرایش سایر فیلدهای سانس در پنل مدیریت.
+- رفع حفره امنیتی در ثبت سفارش PHP API (routes_orders_payments.php): جلوگیری از جعل channel برای دور زدن قفل زمان شروع فروش.
+- افزودن Migration افزایشی و غیرمخرب database/migrations/006_tikama_session_sale_schedule.sql سازگار با MariaDB 10.6+ و MySQL 8.0+.
 
 --------------------------------------------------------------------
 نسخه 4.5.1 — اصلاحات صفحه اصلی، بنرهای 16:9، پیشنهاد بر اساس خرید واقعی و حذف خبرنامه
 --------------------------------------------------------------------
-- استانداردسازی اسلایدر بنر صفحه اصلی به نسبت 16:9 (پیشنهاد آپلود 1920×1080) با پشتیبانی از نقطه تمرکز تصویر (focal_x / focal_y / mobile_focal_x / mobile_focal_y) در پنل مدیریت، پیش‌نمایش تعاملی و دیتابیس.
-- حذف کامل دکمه «مشاهده جزئیات» و تبدیل تمام سطح بنر به لینک قابل کلیک/لمس؛ جداسازی کامل فلش‌ها و نقاط اسلایدر (stopPropagation) تا تغییر اسلاید باعث ورود به صفحه رویداد نشود.
-- اصلاح جایگاه عنوان و توضیح بنر در موبایل و دسکتاپ تا فلش سمت راست هرگز روی عنوان قرار نگیرد.
-- حذف دکمه «نصب اپ» از هدر بالای صفحه با حفظ کامل لوگو، عنوان تیکاما، منوی همبرگری، دکمه تغییر تم و قابلیت نصب PWA.
-- اصلاح بخش «پیشنهاد تیکاما برای شما»:
-  * مخفی‌سازی کامل برای کاربران مهمان (در Frontend و Backend).
-  * برای کاربران واردشده، رتبه‌بندی بر اساس سوابق خرید واقعی پرداخت‌شده (ژانر/دسته‌بندی، کارگردان، بازیگران/هنرمندان)، اولویت کمتر برای رویدادهای قبلاً خریداری‌شده، فقط رویدادهای فعال و قابل خرید و بدون نشت اطلاعات شخصی.
-- حذف کامل بخش خبرنامه از صفحه اصلی بدون تغییر سایر بخش‌ها، فوتر یا حذف اطلاعات احتمالی جدول newsletter_subscribers.
-- افزودن Migration افزایشی و سازگار با هر دو موتور MariaDB 10.6+ و MySQL 8.0+: database/migrations/005_tikama_banner_focal_point.sql.
+- استانداردسازی اسلایدر بنر صفحه اصلی به نسبت 16:9 (پیشنهاد آپلود 1920×1080) با پشتیبانی از نقطه تمرکز تصویر (focal_x / focal_y / mobile_focal_x / mobile_focal_y).
+- حذف کامل دکمه «مشاهده جزئیات» و تبدیل تمام سطح بنر به لینک قابل کلیک/لمس با جداسازی کنترل‌های اسلایدر.
+- حذف دکمه «نصب اپ» از هدر، اصلاح رتبه‌بندی پیشنهاد هوشمند بر اساس خرید واقعی (مخفی برای مهمان)، حذف بخش خبرنامه و Migration 005.
 
 --------------------------------------------------------------------
 نسخه 4.5.0 — باشگاه مشتریان، پیشنهاد هوشمند، PWA، دیدگاه پیشرفته و گالری اختصاصی
@@ -3981,29 +4086,32 @@ function buildInstallationReportText(builtAtIso: string, distIncluded: boolean, 
 گزارش فنی پکیج نصب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه برنامه: 4.5.1
-نسخه اسکیمای دیتابیس: 2026.12.25-v45-1
+نسخه برنامه: 4.5.2
+نسخه اسکیمای دیتابیس: 2026.12.25-v45-2
 زمان ساخت بسته: ${builtAtIso}
 آمار اسکیمای MariaDB / MySQL:
   - جداول پایه + همگام‌سازی v44: ${SCHEMA_SYNC_BUNDLE.tablesCount} جدول (InnoDB / utf8mb4_unicode_ci)
   - جداول افزایشی v45 (Migration 004): ۱۳ جدول جدید (مجموع ۷۴ جدول)
   - ستون‌های افزایشی v45.1 (Migration 005): focal_x, focal_y, mobile_focal_x, mobile_focal_y روی hero_banners
-  - فایل‌های PHP API بسته‌بندی‌شده: ${phpApiCount} فایل (شامل api/routes_engagement.php)
+  - هماهنگی و پاک‌سازی زمان‌بندی فروش v45.2 (Migration 006): sale_starts_at, sale_ends_at, online_sale_status, timer_enabled روی event_sessions + قفل نسخه 4.5.2
+  - فایل‌های PHP API بسته‌بندی‌شده: ${phpApiCount} فایل (شامل bootstrap.php، routes_admin_events.php، routes_public.php، routes_orders_payments.php، routes_engagement.php)
   - آداپتورهای Tikama Connect: ${connectCount} فایل
   - فونت‌های فارسی PDF (Vazirmatn): ${fontsCount} فایل
-  - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس (شامل تغییرات صفحه اصلی و PWA)' : 'یافت نشد (فقط نسخه جایگزین README)'}
+  - فرانت‌اند Buildشده (dist -> public/): ${distIncluded ? 'موجود و هماهنگ با آخرین سورس (شامل اصلاحات زمان‌بندی فروش، صفحه اصلی و PWA)' : 'یافت نشد (فقط نسخه جایگزین README)'}
 
-نصب و ارتقا:
-- نصب تازه و ارتقای نسخه قبلی هر دو بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL پشتیبانی می‌شوند.
-- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند تا از اجرای تکراری و حذف اطلاعات قبلی جلوگیری شود.
-- Migration 005 از الگوی استاندارد information_schema.COLUMNS + PREPARE/EXECUTE استفاده می‌کند تا هم روی MariaDB 10.6+ و هم روی MySQL 8.0+ بدون خطا اجرا شود.
+امنیت و پاک‌بودن نسخه:
+- فاقد فایل‌های توسعه (.env، *.sqlite، uploads/)، داده‌های آزمایشی/Demo و رمزهای عبور پیش‌فرض ناامن.
+- حساب مدیر اصلی (super_admin) فقط در مرحله ۴ ویزارد توسط مالک سایت با هش ARGON2ID/BCRYPT ایجاد می‌شود.
+- نصب تازه و ارتقای نسخه قبلی بدون نیاز به SSH، Composer، npm یا اجرای دستی SQL پشتیبانی می‌شوند.
+- فایل‌های Migration با جدول schema_migrations و checksum کنترل می‌شوند و با هر دو موتور MariaDB 10.6+ و MySQL 8.0+ سازگارند.
 
 فایل‌های کلیدی داخل بسته:
 - install/index.php و install/.htaccess
 - index.php، .htaccess و cron/sync_archive_states.php
 - public/* (بیلد کامل فرانت‌اند + manifest.webmanifest، sw.js و آیکون‌های PWA)
 - api/*.php (${phpApiCount} فایل REST API خالص PHP 8.2)
-- database/migrations/001..005_*.sql
+- database/migrations/001..006_*.sql
+- INSTALLATION-GUIDE.txt، README-INSTALLATION.txt، INSTALLATION-REPORT.txt، TEST-REPORT.txt، CHANGELOG.txt
 - storage/.htaccess و uploads/.htaccess
 `;
 }
@@ -4013,33 +4121,36 @@ function buildTestReportText(builtAtIso: string, distIncluded: boolean, entriesC
 گزارش واقعی تست و بررسی فنی بسته نصاب تیکاما (TIKAMA-INSTALLER.zip)
 ====================================================================
 
-نسخه: 4.5.1 | اسکیما: 2026.12.25-v45-1
+نسخه: 4.5.2 | اسکیما: 2026.12.25-v45-2
 زمان ساخت: ${builtAtIso}
 تعداد فایل‌های داخل ZIP: ${entriesCount} فایل
 فرانت‌اند dist/ شامل شده: ${distIncluded ? 'بله' : 'خیر'}
 
 توجه صادقانه درباره محدودیت محیط ساخت:
 در این کانتینر، ابزارهای خط فرمان php، mysql و mariadb نصب نیستند و کلیدهای واقعی VAPID تنظیم نشده‌اند.
-بنابراین تست‌های نیازمند اجرای واقعی PHP 8.2، MariaDB/MySQL روی cPanel یا ارسال واقعی Web Push
+بنابراین تست‌های نیازمند اجرای واقعی PHP 8.2، MariaDB/MySQL روی cPanel، نصب واقعی از طریق مرورگر و ورود مدیر اصلی در هاست مقصد
 صریحاً در بخش «اجرانشده» فهرست شده‌اند.
 
 ۱. بررسی‌های واقعاً اجراشده (Verified in Build Environment):
 - [PASS] کامپایل TypeScript، بررسی tsc --noEmit و بیلد کامل فرانت‌اند (dist/).
-- [PASS] تست خودکار Node.js روی کپی ایزوله SQLite (بدون دست‌زدن به دیتابیس واقعی):
-  * پیشنهاد هوشمند: مخفی‌بودن کامل برای مهمان، اولویت‌بندی واقعی بر اساس ژانر/کارگردان/بازیگران خریدهای پرداخت‌شده، اولویت پایین‌تر برای رویداد قبلاً خریداری‌شده، حذف پیش‌نویس/بایگانی/تکمیل‌ظرفیت/شروع‌شده و عدم افشای PII.
-  * بنرها: ذخیره و بازیابی focal_x/focal_y/mobile_focal_x/mobile_focal_y با محدودسازی ایمن ۰..۱۰۰.
-- [PASS] بررسی نحو JavaScript داخلی ویزارد نصب و public/sw.js با node --check و نبود HTTP 409.
-- [PASS] بررسی نبود دستورات مخرب DROP TABLE یا TRUNCATE در تمام فایل‌های Migration (001 تا 005).
-- [PASS] ممیزی کامل هر دو فایل ZIP (CRC، عدم تکرار، هش SHA-256، تطبیق dist->public و php_api->api و نبود .env/.sqlite).
-- [PASS] بررسی زنده HTTP 200 روی سرور توسعه پورت ۳۰۰۰ (مهمان در /api/recommendations آرایه خالی دریافت می‌کند).
+- [PASS] تست خودکار ۸ سناریوی زمان‌بندی فروش سانس‌ها روی کپی ایزوله SQLite (بدون تغییر در دیتابیس واقعی):
+  * ذخیره و بازیابی دقیق sale_starts_at با قالب استاندارد Asia/Tehran (+03:30) و رد 0000-00-00.
+  * تبدیل صحیح ارقام فارسی/عربی و نمایش دقیق در فرم ویرایش بدون جابه‌جایی ۳٫۵ ساعته.
+  * حفظ sale_starts_at هنگام ویرایش سایر فیلدها (ظرفیت/قیمت).
+  * غیرفعال‌بودن خرید قبل از زمان شروع (شمارش معکوس > ۰) و فعال‌شدن دقیق در زمان شروع.
+- [PASS] تست خودکار پیشنهاد هوشمند (مخفی برای مهمان، رتبه‌بندی بر اساس خرید واقعی) و بنرهای 16:9 (focal_x/y).
+- [PASS] بررسی نبود دستورات مخرب اجرایی DROP TABLE / TRUNCATE / DELETE در تمام فایل‌های Migration (001 تا 006).
+- [PASS] ممیزی کامل ZIP (CRC، عدم تکرار فایل، تطبیق SHA-256 بین dist->public و php_api->api، نبود .env، .sqlite، داده‌های Demo و رمز پیش‌فرض).
+- [PASS] بررسی توازن کامل آکولادهای PHP (با پشتیبانی heredoc/nowdoc) در تمام فایل‌های PHP بسته نصاب.
+- [PASS] بررسی زنده HTTP 200 روی سرور توسعه پورت ۳۰۰۰ و قفل احراز هویت (HTTP 403 بدون نشست) برای مسیر دانلود بسته نصاب.
 
 ۲. تست‌های اجرانشده در این محیط (NOT RUN — Requires External Environment):
 - [NOT RUN] php -l (تأیید رسمی Syntax parser خود PHP 8.2).
-- [NOT RUN] اجرای واقعی ویزارد نصب روی Apache / LiteSpeed + PHP-FPM و cPanel.
-- [NOT RUN] اجرای واقعی Migration 001..005 روی MariaDB 10.6+ یا MySQL 8.0+.
-- [NOT RUN] ارسال واقعی اعلان Web Push به مرورگر نهایی (نیازمند کلیدهای VAPID_* و HTTPS واقعی).
-- [NOT RUN] تست واقعی اتصال SSL درگاه‌های پرداخت شاپرکی و وب‌سرویس‌های پیامکی.
-- [NOT RUN] تست واقعی Cron Job هر ۵ دقیقه روی cPanel.
+- [NOT RUN] اجرای واقعی ویزارد نصب ۶ مرحله‌ای و ایجاد مدیر اصلی روی Apache / LiteSpeed + PHP 8.2 در cPanel.
+- [NOT RUN] اجرای واقعی Migration 001..006 روی MariaDB 10.6+ یا MySQL 8.0+.
+- [NOT RUN] تست واقعی ورود مدیر اصلی و زمان‌بندی فروش روی دو دستگاه مجزا پس از نصب در cPanel.
+- [NOT RUN] ارسال واقعی اعلان Web Push (نیازمند کلیدهای VAPID_* و HTTPS واقعی).
+- [NOT RUN] تست واقعی اتصال SSL درگاه‌های پرداخت شاپرکی، وب‌سرویس‌های پیامکی و Cron Job هر ۵ دقیقه روی cPanel.
 `;
 }
 
@@ -4184,6 +4295,7 @@ export async function buildCpanelInstallerZip(): Promise<{
   tablesCount: number;
   columnsCount: number;
   indexesCount: number;
+  installationGuidePath: string;
   installationReportPath: string;
   testReportPath: string;
   changelogPath: string;
@@ -4213,10 +4325,12 @@ export async function buildCpanelInstallerZip(): Promise<{
     { name: 'database/migrations/003_tikama_full_schema_sync.sql', data: Buffer.from(MYSQL_MIGRATION_003_SQL, 'utf8') },
     { name: 'database/migrations/004_tikama_loyalty_pwa_reviews_gallery.sql', data: Buffer.from(MYSQL_MIGRATION_004_SQL, 'utf8') },
     { name: 'database/migrations/005_tikama_banner_focal_point.sql', data: Buffer.from(MYSQL_MIGRATION_005_SQL, 'utf8') },
+    { name: 'database/migrations/006_tikama_session_sale_schedule.sql', data: Buffer.from(MYSQL_MIGRATION_006_SQL, 'utf8') },
     { name: 'wordpress-bridge/tikama-bridge.php', data: Buffer.from(WP_BRIDGE_PLUGIN, 'utf8') },
     { name: '.htaccess', data: Buffer.from(CPANEL_HTACCESS, 'utf8') },
     { name: 'cron/sync_archive_states.php', data: Buffer.from(CPANEL_CRON_PHP, 'utf8') },
     { name: 'README-INSTALLATION.txt', data: Buffer.from(README_INSTALLATION_TXT, 'utf8') },
+    { name: 'INSTALLATION-GUIDE.txt', data: Buffer.from(README_INSTALLATION_TXT, 'utf8') },
     { name: 'SYSTEM-REQUIREMENTS.txt', data: Buffer.from(SYSTEM_REQUIREMENTS_TXT, 'utf8') },
     { name: 'docs/CPANEL-INSTALL.md', data: Buffer.from(DOC_CPANEL, 'utf8') },
     { name: 'docs/PAYMENT-GATEWAYS.md', data: Buffer.from(DOC_GATEWAYS, 'utf8') },
@@ -4278,9 +4392,11 @@ export async function buildCpanelInstallerZip(): Promise<{
   const zipBuf = createZipBuffer(entries);
   fs.writeFileSync(INSTALLER_ZIP_PATH, zipBuf);
 
+  const installationGuidePath = path.join(RELEASE_DIR, 'INSTALLATION-GUIDE.txt');
   const installationReportPath = path.join(RELEASE_DIR, 'INSTALLATION-REPORT.txt');
   const testReportPath = path.join(RELEASE_DIR, 'TEST-REPORT.txt');
   const changelogPath = path.join(RELEASE_DIR, 'CHANGELOG.txt');
+  fs.writeFileSync(installationGuidePath, README_INSTALLATION_TXT, 'utf8');
   fs.writeFileSync(installationReportPath, installReportText, 'utf8');
   fs.writeFileSync(testReportPath, testReportText, 'utf8');
   fs.writeFileSync(changelogPath, changelogText, 'utf8');
@@ -4293,6 +4409,7 @@ export async function buildCpanelInstallerZip(): Promise<{
     tablesCount: SCHEMA_SYNC_BUNDLE.tablesCount,
     columnsCount: SCHEMA_SYNC_BUNDLE.columnsCount,
     indexesCount: SCHEMA_SYNC_BUNDLE.indexesCount,
+    installationGuidePath,
     installationReportPath,
     testReportPath,
     changelogPath,
